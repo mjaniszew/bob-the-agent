@@ -79,6 +79,10 @@ RUN /usr/local/bin/uv venv /opt/bob-harness-venv --python 3.13 \
  && /usr/local/bin/uv pip install --python /opt/bob-harness-venv/bin/python \
       -r /app/bob-harness/requirements.lock \
  && chown -R hermes:hermes /opt/bob-harness-venv
+# UI2: terminal CLI over the harness command layer
+# (`docker exec bob-the-agent bob-harness sessions`; drops to hermes via setpriv).
+COPY ./src/scripts/bob-harness-cli.sh /usr/local/bin/bob-harness
+RUN chmod 0755 /usr/local/bin/bob-harness
 
 # No entrypoint override: the image default (entrypoint-dispatch.sh -> /init)
 # stays PID 1.
