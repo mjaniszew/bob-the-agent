@@ -119,7 +119,9 @@ async def test_sessions_caps_at_20(cfg) -> None:
     assert result.text.splitlines()[-1].strip() == "… 2 more"
 
 
-@pytest.mark.parametrize("arg_form", ['"{sid}"', "{sid}", "{low}", "'{sid}'"])
+@pytest.mark.parametrize(
+    "arg_form", ['"{sid}"', "{sid}", "{low}", "'{sid}'", "\u201c{sid}\u201d", "\u2018{sid}\u2019"]
+)
 async def test_session_resume(cfg, arg_form) -> None:
     manager = SessionManager(cfg)
     sid = await make_session(manager, "Casual greeting", text="hi bob")
