@@ -284,3 +284,32 @@ async def test_multiline_command_is_still_a_command(cfg) -> None:
     result = await default_registry().dispatch("/sessions\nmore", ctx(cfg, SessionManager(cfg)))
     assert result is not None and result.ok and result.command == "sessions"
     assert result.text == "no sessions yet"
+
+
+# ----------------------------------------------------------------------
+# UI2b: declared command params (Discord slash options come from these)
+# ----------------------------------------------------------------------
+def test_session_declares_its_id_param() -> None:
+    from bob_harness.commands import Param
+
+    commands = {command.name: command for command in default_registry().commands_for("web")}
+    assert commands["session"].params == (
+        Param("id", "session id (8 chars, see /sessions)", True),
+    )
+    for name in ("help", "sessions", "new", "status"):
+        assert commands[name].params == ()
+
+
+def test_register_accepts_params() -> None:
+    from bob_harness.commands import Param
+
+    registry = CommandRegistry()
+
+    async def echo(context: CommandContext, args: str) -> CommandResult:
+        return CommandResult(text=args)
+
+    registry.register(
+        "echo", echo, usage="/echo <text>", summary="echo", params=(Param("text", "what", False),)
+    )
+    (command,) = registry.commands_for("web")
+    assert command.params == (Param("text", "what", False),)

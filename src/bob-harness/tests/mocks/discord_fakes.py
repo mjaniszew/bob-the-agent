@@ -16,6 +16,9 @@ from __future__ import annotations
 __all__ = [
     "FakeBotClient",
     "FakeChannel",
+    "FakeFollowup",
+    "FakeInteraction",
+    "FakeInteractionResponse",
     "FakeMember",
     "FakeMessage",
     "FakeRole",
@@ -105,6 +108,52 @@ class FakeMessage:
         self.mentions: list[object] = []
         self.bot = False
         self.edited: list[str] = []
+
+
+class FakeInteractionResponse:
+    """``interaction.response``: records ``defer`` / ``send_message`` calls."""
+
+    def __init__(self) -> None:
+        self.deferred: list[dict] = []
+        self.messages: list[tuple[str, bool]] = []
+
+    def is_done(self) -> bool:
+        return bool(self.deferred or self.messages)
+
+    async def defer(self, *, thinking: bool = False, ephemeral: bool = False) -> None:
+        self.deferred.append({"thinking": thinking, "ephemeral": ephemeral})
+
+    async def send_message(self, content: str, *, ephemeral: bool = False) -> None:
+        self.messages.append((content, ephemeral))
+
+
+class FakeFollowup:
+    """``interaction.followup``: records ``send`` calls (``fail`` injects errors)."""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, bool]] = []
+        self.fail = False
+
+    async def send(self, content: str, *, ephemeral: bool = False) -> None:
+        if self.fail:
+            raise RuntimeError("followup failure injected")
+        self.sent.append((content, ephemeral))
+
+    @property
+    def texts(self) -> list[str]:
+        return [text for text, _ephemeral in self.sent]
+
+
+class FakeInteraction:
+    """A slash-command interaction: ``user`` (User or Member), ``channel``,
+    ``response`` and ``followup`` recorders (discord.py 2.7 shapes)."""
+
+    def __init__(self, user: object, channel: object) -> None:
+        self.user = user
+        self.channel = channel
+        self.channel_id = getattr(channel, "id", None)
+        self.response = FakeInteractionResponse()
+        self.followup = FakeFollowup()
 
 
 class FakeBotClient:

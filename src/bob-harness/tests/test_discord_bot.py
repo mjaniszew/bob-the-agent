@@ -26,6 +26,7 @@ from bob_harness.router import RouterBrain
 from bob_harness.session_manager import SessionManager
 from tests.mocks.discord_fakes import (
     FakeBotClient,
+    FakeInteraction,
     FakeMember,
     FakeRole,
     FakeUser,
@@ -916,3 +917,202 @@ async def test_command_appends_nothing_to_channel_transcript(
     await settle(0.001)
     assert transcript.read_bytes() == before
     assert len(adapter.specs) == runs
+
+
+# ----------------------------------------------------------------------
+# UI2b: slash-command INTERACTIONS answered by the harness (never an agent)
+# ----------------------------------------------------------------------
+
+
+async def test_sessions_interaction_answers_via_followup(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    bot, bus, manager, adapter, client = await _make_bot(
+        cfg, monkeypatch, users="5101", delay_s=0.0
+    )
+    chan = client.channels[5100]
+    await _web_session(manager)
+    interaction = FakeInteraction(FakeUser(5101), chan)
+    with caplog.at_level(logging.INFO, logger="bob_harness.gateway.discord"):
+        async with bus.subscriber("probe-interaction") as queue:
+            await bot.handle_interaction_command(interaction, "/sessions")
+            await settle(0.001)
+            assert drain_probe(queue) == []  # nothing routed / published
+    assert any("sessions (newest first)" in text for text in interaction.followup.texts)
+    assert client.sent == []  # answered via the interaction, not channel.send
+    assert adapter.specs == [] and bot.turn_tasks == ()
+    assert any(
+        record.getMessage() == "command /sessions surface=discord ok=True"
+        for record in caplog.records
+    )
+
+
+async def test_session_interaction_rebinds_channel_and_continues(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, adapter, client = await _make_bot(
+        cfg,
+        monkeypatch,
+        outputs=[{"agent": "hermes", "task_title": "continue"}],
+        users="5101",
+        delay_s=0.0,
+    )
+    chan = client.channels[5100]
+    target = await _web_session(manager)
+    interaction = FakeInteraction(FakeMember(5101, roles=[]), chan)
+    await bot.handle_interaction_command(interaction, f"/session {target.id}")
+    assert interaction.followup.texts[0].startswith(f"resumed session {target.id}")
+    bound = manager.find_by_channel("discord:5100")
+    assert bound is not None and bound.id == target.id
+    assert bot._session_channels[target.id] == chan.id
+    dirs_before = session_dir_count(manager)
+    await _guild_turn(bot, client, 5100, 5101, "carry on")
+    assert session_dir_count(manager) == dirs_before
+    assert adapter.specs[-1].resume_ref == "hermes-ref-web-1"
+    users = [r for r in transcript_records(cfg, target.id) if r.get("kind") == "user"]
+    assert users[-1]["data"]["text"] == "carry on"
+
+
+async def test_session_interaction_busy_target_refused_via_followup(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, _adapter, client = await _make_bot(
+        cfg, monkeypatch, users="5101", delay_s=0.0
+    )
+    chan = client.channels[5100]
+    target = await manager.get_or_create(title="Long run")
+    await manager.move(target, "routing")
+    interaction = FakeInteraction(FakeUser(5101), chan)
+    await bot.handle_interaction_command(interaction, f"/session {target.id}")
+    assert interaction.followup.texts == ["busy (routing) — try again when the run finishes"]
+    assert manager.find_by_channel("discord:5100") is None
+
+
+async def test_interaction_not_allowed_is_refused_ephemerally(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, adapter, client = await _make_bot(
+        cfg, monkeypatch, users="5101", delay_s=0.0
+    )
+    chan = client.channels[5100]
+    intruder = FakeInteraction(FakeMember(9999, roles=[FakeRole(1)]), chan)
+    assert bot.interaction_allowed(intruder) is False
+    await bot.handle_interaction_command(intruder, "/sessions")
+    assert intruder.followup.sent == [("not allowed", True)]
+    assert client.sent == [] and adapter.specs == []
+    assert session_dir_count(manager) == 0
+    # the allowlist adapter honours roles of a guild member
+    monkeypatch.setenv("DISCORD_ALLOWED_ROLES", "707")
+    member = FakeInteraction(FakeMember(4242, roles=[FakeRole(707)]), chan)
+    assert bot.interaction_allowed(member) is True
+    assert bot.interaction_allowed(FakeInteraction(FakeUser(5101), chan)) is True
+
+
+async def test_interaction_handler_exception_ends_in_followup(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    registry = CommandRegistry()
+
+    async def boom(ctx: CommandContext, args: str) -> CommandResult:
+        raise RuntimeError("boom")
+
+    registry.register("sessions", boom, usage="/sessions", summary="explodes")
+    bot, _bus, _manager, adapter, client = await _make_bot(
+        cfg, monkeypatch, delay_s=0.0, commands=registry
+    )
+    interaction = FakeInteraction(FakeUser(5101), client.channels[5100])
+    with caplog.at_level(logging.INFO, logger="bob_harness.gateway.discord"):
+        await bot.handle_interaction_command(interaction, "/sessions")
+    assert interaction.followup.texts == ["command failed: boom"]
+    assert adapter.specs == []
+    assert any(
+        record.getMessage() == "command /sessions surface=discord ok=False"
+        for record in caplog.records
+    )
+
+
+async def test_interaction_unexpected_error_still_answers(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, _manager, _adapter, client = await _make_bot(cfg, monkeypatch, delay_s=0.0)
+
+    async def explode(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("apply exploded")
+
+    monkeypatch.setattr(bot, "_apply_command", explode)
+    interaction = FakeInteraction(FakeUser(5101), client.channels[5100])
+    await bot.handle_interaction_command(interaction, "/help")
+    assert interaction.followup.texts == ["command failed: apply exploded"]
+
+
+async def test_new_interaction_runs_new_flow_and_follows_up(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, _adapter, client = await _make_bot(cfg, monkeypatch, chunk_ms=1.0)
+    chan = client.channels[5100]
+    session_a = await _guild_turn(bot, client, 5100, 5101, "first")
+    interaction = FakeInteraction(FakeUser(5101), chan)
+    await bot.handle_interaction_command(interaction, "/new")
+    assert len(chan.threads_created) == 1
+    thread = chan.threads_created[0]
+    assert "🆕 conversation started" in client.sent_to[thread.id]
+    assert interaction.followup.texts and "conversation started" in interaction.followup.texts[0]
+    assert (await manager.get_or_create(session_a.id)).archived is True
+    session_b = manager.find_by_channel(f"discord:{thread.id}")
+    assert session_b is not None and session_b.id != session_a.id
+
+
+async def test_new_interaction_without_threads_follows_up_once(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, _manager, _adapter, client = await _make_bot(
+        cfg, monkeypatch, chunk_ms=1.0, allow_threads=False
+    )
+    chan = client.channels[5100]
+    await _guild_turn(bot, client, 5100, 5101, "first")
+    sent_before = list(client.sent_to[chan.id])
+    interaction = FakeInteraction(FakeUser(5101), chan)
+    await bot.handle_interaction_command(interaction, "/new")
+    assert interaction.followup.texts == ["🆕 conversation started"]
+    assert client.sent_to[chan.id] == sent_before  # no duplicate channel message
+
+
+async def test_long_interaction_output_max_three_followups(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, _adapter, client = await _make_bot(
+        cfg, monkeypatch, users="5101", delay_s=0.0
+    )
+    target = await manager.get_or_create(title="Wordy")
+    for index in range(6):
+        await target.append_event("user", {"text": f"{index}" + "x" * 1500})
+    interaction = FakeInteraction(FakeUser(5101), client.channels[5100])
+    await bot.handle_interaction_command(interaction, f"/session {target.id}")
+    texts = interaction.followup.texts
+    assert 2 <= len(texts) <= 3
+    assert all(len(text) <= 1900 for text in texts)
+    assert client.sent == []
+
+
+async def test_status_interaction_follows_up(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, _manager, adapter, client = await _make_bot(cfg, monkeypatch, delay_s=0.0)
+    interaction = FakeInteraction(FakeUser(5101), client.channels[5100])
+    await bot.handle_interaction_command(interaction, "/status")
+    assert len(interaction.followup.texts) == 1
+    assert 0 < len(interaction.followup.texts[0]) <= 1900
+    assert adapter.specs == []
+
+
+async def test_message_command_logs_surface_line(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    bot, _bus, _manager, _adapter, client = await _make_bot(cfg, monkeypatch, delay_s=0.0)
+    chan = client.channels[5100]
+    with caplog.at_level(logging.INFO, logger="bob_harness.gateway.discord"):
+        await bot.on_message(make_message(client, "/help", channel=chan, user=FakeUser(5101)))
+        await bot.on_message(make_message(client, "/foo", channel=chan, user=FakeUser(5101)))
+    messages = [record.getMessage() for record in caplog.records]
+    assert "command /help surface=discord ok=True" in messages
+    assert "command /foo surface=discord ok=False" in messages
