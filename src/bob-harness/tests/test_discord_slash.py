@@ -123,6 +123,23 @@ async def test_callback_refuses_disallowed_user_ephemerally_before_defer() -> No
     assert recorder.calls == []
 
 
+async def test_callback_allowlist_error_is_denied_ephemerally(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def broken(_interaction: object) -> bool:
+        raise RuntimeError("allowlist exploded")
+
+    recorder = _Recorder()
+    commands = _commands(build_tree(_client(), default_registry(), recorder, is_allowed=broken))
+    interaction = FakeInteraction(FakeUser(5101), FakeChannel(5100))
+    with caplog.at_level(logging.WARNING, logger="bob_harness.gateway.discord"):
+        await commands["sessions"].callback(interaction)
+    assert interaction.response.deferred == []
+    assert interaction.response.messages == [("not allowed", True)]
+    assert recorder.calls == []
+    assert any("allowlist exploded" in record.getMessage() for record in caplog.records)
+
+
 # ----------------------------------------------------------------------
 # sync: once per process, kill switch, never fatal (fake tree only)
 # ----------------------------------------------------------------------
