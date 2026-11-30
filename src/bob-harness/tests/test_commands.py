@@ -202,3 +202,60 @@ async def test_custom_command_registration(cfg) -> None:
     assert result.text == "pong hi" and result.command == "ping"
     with pytest.raises(ValueError):
         registry.register("ping", ping, usage="/ping", summary="dup")
+
+
+# ----------------------------------------------------------------------
+# Discord without an allowlist (untrusted): only Discord sessions visible
+# ----------------------------------------------------------------------
+def discord_ctx(cfg: HarnessConfig, manager: SessionManager, *, trusted: bool) -> CommandContext:
+    return CommandContext(cfg=cfg, manager=manager, surface="discord", trusted=trusted)
+
+
+async def test_untrusted_discord_sessions_only_lists_discord(cfg) -> None:
+    manager = SessionManager(cfg)
+    web = await make_session(manager, "Web chat")
+    task = await make_session(manager, "Task run", channel="task:T1")
+    dm = await make_session(manager, "Discord chat", channel="discord:42")
+    result = await default_registry().dispatch(
+        "/sessions", discord_ctx(cfg, manager, trusted=False)
+    )
+    assert [row["session_id"] for row in result.data["sessions"]] == [dm]
+    assert web not in result.text and task not in result.text
+
+
+async def test_untrusted_discord_session_refuses_non_discord(cfg) -> None:
+    manager = SessionManager(cfg)
+    web = await make_session(manager, "Web chat")
+    dm = await make_session(manager, "Discord chat", channel="discord:42")
+    refused = await default_registry().dispatch(
+        f"/session {web}", discord_ctx(cfg, manager, trusted=False)
+    )
+    assert refused.ok is False and refused.switch_session is None
+    assert refused.text == f"unknown session: {web}"
+    allowed = await default_registry().dispatch(
+        f"/session {dm}", discord_ctx(cfg, manager, trusted=False)
+    )
+    assert allowed.ok and allowed.switch_session == dm
+
+
+async def test_trusted_discord_sees_all_sessions(cfg) -> None:
+    manager = SessionManager(cfg)
+    web = await make_session(manager, "Web chat")
+    dm = await make_session(manager, "Discord chat", channel="discord:42")
+    listed = await default_registry().dispatch(
+        "/sessions", discord_ctx(cfg, manager, trusted=True)
+    )
+    assert {row["session_id"] for row in listed.data["sessions"]} == {web, dm}
+    resumed = await default_registry().dispatch(
+        f"/session {web}", discord_ctx(cfg, manager, trusted=True)
+    )
+    assert resumed.ok and resumed.switch_session == web
+
+
+async def test_web_and_terminal_ignore_trust_flag(cfg) -> None:
+    manager = SessionManager(cfg)
+    web = await make_session(manager, "Web chat")
+    for surface in ("web", "terminal"):
+        c = CommandContext(cfg=cfg, manager=manager, surface=surface, trusted=False)
+        result = await default_registry().dispatch("/sessions", c)
+        assert [row["session_id"] for row in result.data["sessions"]] == [web]

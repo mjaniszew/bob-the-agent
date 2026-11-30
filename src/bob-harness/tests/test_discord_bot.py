@@ -714,7 +714,7 @@ async def _web_session(manager: SessionManager, *, title: str = "Web chat") -> o
 async def test_sessions_command_lists_without_routing(
     cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    bot, _bus, manager, adapter, client = await _make_bot(cfg, monkeypatch, delay_s=0.0)
+    bot, _bus, manager, adapter, client = await _make_bot(cfg, monkeypatch, users="5101", delay_s=0.0)
     chan = client.channels[5100]
     await _web_session(manager)
     await bot.on_message(make_message(client, "/sessions", channel=chan, user=FakeUser(5101)))
@@ -728,7 +728,11 @@ async def test_session_command_rebinds_channel_and_continues(
     cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bot, _bus, manager, adapter, client = await _make_bot(
-        cfg, monkeypatch, outputs=[{"agent": "hermes", "task_title": "continue"}], delay_s=0.0
+        cfg,
+        monkeypatch,
+        outputs=[{"agent": "hermes", "task_title": "continue"}],
+        users="5101",
+        delay_s=0.0,
     )
     chan = client.channels[5100]
     own = await _guild_turn(bot, client, 5100, 5101, "channel's own conversation")
@@ -752,7 +756,7 @@ async def test_session_command_rebinds_channel_and_continues(
 async def test_session_command_refuses_busy_target(
     cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    bot, _bus, manager, adapter, client = await _make_bot(cfg, monkeypatch, delay_s=0.0)
+    bot, _bus, manager, adapter, client = await _make_bot(cfg, monkeypatch, users="5101", delay_s=0.0)
     chan = client.channels[5100]
     target = await manager.get_or_create(title="Long run")
     await manager.move(target, "routing")
@@ -769,7 +773,7 @@ async def test_session_command_refuses_busy_target(
 async def test_session_command_refuses_busy_current(
     cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    bot, _bus, manager, _adapter, client = await _make_bot(cfg, monkeypatch, delay_s=0.0)
+    bot, _bus, manager, _adapter, client = await _make_bot(cfg, monkeypatch, users="5101", delay_s=0.0)
     chan = client.channels[5100]
     own = await _guild_turn(bot, client, 5100, 5101, "start")
     await manager.move(own, "routing")  # simulate a turn in flight
@@ -808,7 +812,7 @@ async def test_help_lists_discord_commands(
 async def test_long_session_output_split_max_three(
     cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    bot, _bus, manager, _adapter, client = await _make_bot(cfg, monkeypatch, delay_s=0.0)
+    bot, _bus, manager, _adapter, client = await _make_bot(cfg, monkeypatch, users="5101", delay_s=0.0)
     chan = client.channels[5100]
     target = await manager.get_or_create(title="Wordy")
     for index in range(6):
@@ -820,3 +824,36 @@ async def test_long_session_output_split_max_three(
     assert 2 <= len(sends) <= 3
     assert all(len(text) <= 1900 for text in sends)
     assert sends[0].startswith(f"resumed session {target.id}")
+
+
+async def test_untrusted_discord_cannot_see_or_resume_web_sessions(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No user/role allowlist: anyone can talk to the bot, so /sessions and
+    /session stay scoped to Discord sessions (no web/task leak)."""
+    bot, _bus, manager, _adapter, client = await _make_bot(cfg, monkeypatch, delay_s=0.0)
+    chan = client.channels[5100]
+    web = await _web_session(manager)
+    dm = await _guild_turn(bot, client, 5100, 5101, "discord conversation")
+    await settle(0.001)
+    await bot.on_message(make_message(client, "/sessions", channel=chan, user=FakeUser(5101)))
+    listing = client.sent_to[chan.id][-1]
+    assert dm.id in listing and web.id not in listing
+    await bot.on_message(
+        make_message(client, f"/session {web.id}", channel=chan, user=FakeUser(5101))
+    )
+    assert client.sent_to[chan.id][-1] == f"unknown session: {web.id}"
+    assert manager.find_by_channel("discord:5100").id == dm.id
+    assert web.channel is None
+
+
+async def test_trusted_discord_sees_web_sessions(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, _adapter, client = await _make_bot(
+        cfg, monkeypatch, users="5101", delay_s=0.0
+    )
+    chan = client.channels[5100]
+    web = await _web_session(manager)
+    await bot.on_message(make_message(client, "/sessions", channel=chan, user=FakeUser(5101)))
+    assert web.id in client.sent_to[chan.id][-1]
