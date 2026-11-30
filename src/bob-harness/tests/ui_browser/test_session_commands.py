@@ -142,3 +142,27 @@ def test_session_switch_then_immediate_send(page, ui_server) -> None:
     types = block_types(page)
     assert types[0] == "harness"  # the switch header leads the cleared log
     assert types.index("user") < types.index("response") < len(types) - 1 - types[::-1].index("user")
+
+
+@pytest.mark.parametrize("ui_delay", [0.5], indirect=True)
+def test_new_mid_run_retires_streaming_block(page, ui_server) -> None:
+    _send(page, "hi bob")
+    page.wait_for_selector("#chatlog .msg-streaming")  # the run is mid-stream
+    _send(page, "/new")
+    page.wait_for_selector("#chatlog .msg-harness >> text=new conversation")
+    assert page.locator("#chatlog .msg-streaming").count() == 0
+    retired = page.locator("#chatlog .msg-harness >> text=stream interrupted")
+    assert retired.count() == 1
+    assert "reply not received; see /session history" in retired.inner_text()
+    _send(page, "hello again")
+    page.wait_for_selector("#chatlog .msg-streaming")
+    # the next turn's chunks feed a NEW block placed after the new [you] block
+    assert page.evaluate(
+        """() => {
+          const users = document.querySelectorAll('#chatlog .msg-user');
+          const last = users[users.length - 1];
+          const s = document.querySelector('#chatlog .msg-streaming');
+          return !!(last.compareDocumentPosition(s) & Node.DOCUMENT_POSITION_FOLLOWING);
+        }"""
+    )
+    assert "Yo!" not in retired.inner_text()
