@@ -19,9 +19,11 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 from pathlib import Path
 
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
 CHROMIUM = "/usr/bin/chromium"
@@ -34,6 +36,12 @@ def main() -> int:
     ap.add_argument("--prefix", required=True)
     ap.add_argument("--base-url", default="http://127.0.0.1:8181")
     ap.add_argument("--timeout", type=int, default=240)
+    ap.add_argument(
+        "--commands-local",
+        action="store_true",
+        help="sessions scenario: /sessions and /session are handled by the page "
+        "(after improvement 2) — wait only briefly instead of for an agent reply",
+    )
     args = ap.parse_args()
 
     key = os.environ.get("BOB_HARNESS_API_KEY")
@@ -68,6 +76,24 @@ def main() -> int:
             )
             page.wait_for_timeout(1000)
 
+        def footers() -> int:
+            return page.evaluate(
+                "document.querySelector('#chatlog').innerText.split('Messages:').length - 1"
+            )
+
+        def settle(before: int, soft_ms: int = 90000) -> None:
+            """Wait for a NEW agent reply (more footers) — soft: a client-side
+            command produces none, so time out quietly after soft_ms."""
+            try:
+                page.wait_for_function(
+                    "document.querySelector('#chatlog').innerText.split('Messages:').length - 1 > "
+                    + str(before),
+                    timeout=soft_ms,
+                )
+            except PlaywrightTimeoutError:
+                pass
+            page.wait_for_timeout(1500)
+
         def shot(suffix: str) -> None:
             page.screenshot(path=path(suffix), full_page=True)
 
@@ -80,18 +106,20 @@ def main() -> int:
         elif args.scenario == "sessions":
             send("hi bob")
             wait_reply()
-            sid = page.inner_text("#session-label").replace("session", "", 1).strip()
-            page.reload()
-            login()
+            match = re.search(r"[A-Z2-7]{8}", page.inner_text("#session-label"))
+            sid = match.group(0) if match else "UNKNOWN0"
+            page.reload()  # cookie + sessionStorage survive: no new login prompt
+            page.wait_for_selector("#chat-form")
+            page.wait_for_timeout(1000)
             shot("1-after-refresh.png")
             send("/sessions")
-            page.wait_for_timeout(5000)
+            settle(footers(), soft_ms=8000 if args.commands_local else 90000)
             shot("2-sessions.png")
             send(f'/session "{sid}"')
-            page.wait_for_timeout(5000)
+            settle(footers(), soft_ms=8000 if args.commands_local else 90000)
             shot("3-session-resume.png")
             send("what did I say first?")
-            wait_reply()
+            settle(footers(), soft_ms=timeout_ms)
             shot("4-continued.png")
         else:  # formatting
             send("hi bob")
