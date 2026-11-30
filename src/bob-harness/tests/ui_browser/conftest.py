@@ -58,7 +58,14 @@ def _free_port() -> int:
 
 
 @pytest.fixture
-def ui_server(cfg) -> Iterator[dict]:
+def ui_events(request) -> list[StreamEvent]:
+    """Adapter script; override per test with
+    @pytest.mark.parametrize("ui_events", [[...]], indirect=True)."""
+    return getattr(request, "param", None) or hermes_events()
+
+
+@pytest.fixture
+def ui_server(cfg, ui_events) -> Iterator[dict]:
     """Start the gateway on a free loopback port; yields base_url + seams."""
     if sync_api is None:
         pytest.skip("playwright not installed")
@@ -67,7 +74,7 @@ def ui_server(cfg) -> Iterator[dict]:
     app, adapter, bus, manager = make_app(
         cfg,
         outputs=[{"agent": "hermes", "task_title": "Casual greeting"}],  # fake router repeats its last output
-        events=hermes_events(),
+        events=ui_events,
         # The SSE stream opens only after the POST response and the bus does
         # not replay: the first event must come well after the subscribe.
         delay_s=0.25,
