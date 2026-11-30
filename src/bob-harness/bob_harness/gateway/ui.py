@@ -37,7 +37,10 @@ Design notes (bounded polish per D8):
   untrusted). Types: ``[you]``, ``[routed to X]``, ``[response]``
   (``meta.response``), ``[info]`` (``meta.info``, the hermes footer),
   ``[tool]`` (``meta.activity`` / ``[tool]`` chunks), a transient
-  ``[…]`` streaming block the final replaces, ``[error]`` and ``[harness]``.
+  ``[…]`` streaming block the final replaces (``retireStreaming`` turns a
+  leftover one into a ``[harness]`` "stream interrupted" notice when the
+  stream is closed/replaced or a new turn starts), ``[error]`` and
+  ``[harness]``; an empty reply shows ``[response] (empty reply)``.
   ``session.status`` transitions update the header label, not the log.
 - Harness commands (``/sessions``, ``/session "<id>"``, ``/new`` ...) are
   executed by the gateway; the page renders their ``.command-result``
@@ -251,6 +254,20 @@ PAGE: str = """<!DOCTYPE html>
     });
   }
 
+  // A streaming block whose final can no longer arrive (stream closed or
+  // replaced, or a new turn starts) is retired: an empty one is removed,
+  // otherwise it becomes a [harness] notice, so a later turn's chunks never
+  // feed an old block.
+  function retireStreaming() {
+    var streaming = el("chatlog").querySelector(".msg-streaming");
+    if (!streaming) { return; }
+    if (streaming.querySelector(".body").textContent) {
+      renderMsg("harness", "[harness]",
+        "(stream interrupted \\u2014 reply not received; see /session history)", null, streaming);
+    }
+    streaming.parentNode.removeChild(streaming);
+  }
+
   function showBanner() {
     el("fallback-banner").style.display = "block";
   }
@@ -272,6 +289,10 @@ PAGE: str = """<!DOCTYPE html>
     if (evt.detail.elt !== el("chat-form")) { return; }
     var input = el("chat-text");
     lastSent = input.value;
+    // A new chat turn retires a leftover streaming block; a harness command
+    // ("/sessions" mid-run) leaves the live one alone (/new and /session
+    // retire it through resetSession/openStream).
+    if (lastSent.charAt(0) !== "/") { retireStreaming(); }
     pendingUser = appendLine("user", "[you] " + lastSent);
     input.value = "";
     input.focus();
@@ -286,6 +307,7 @@ PAGE: str = """<!DOCTYPE html>
 
   function openStream(sid) {
     if (evtSource) { evtSource.close(); evtSource = null; }
+    retireStreaming();
     if (!sid) { setStatus("off"); return; }
     evtSource = new EventSource("/api/chat/stream?session_id=" + sid);
     el("session-label").textContent = "session " + sid;
@@ -330,6 +352,7 @@ PAGE: str = """<!DOCTYPE html>
   // starts a fresh one.
   function resetSession() {
     if (evtSource) { evtSource.close(); evtSource = null; }
+    retireStreaming();
     setStatus("off");
     sessionId = null;
     el("session-id-input").value = "";
