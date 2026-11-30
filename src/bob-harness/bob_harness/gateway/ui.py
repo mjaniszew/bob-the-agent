@@ -196,6 +196,7 @@ PAGE: str = """<!DOCTYPE html>
     (meta.activity || []).forEach(function (a) { renderMsg("tool", "[tool]", a, ts); });
     var response = (meta.response !== undefined && meta.response !== null) ? meta.response : payload.text;
     if (response) { renderMsg("response", "[response]", response, ts); }
+    else if (!meta.info) { renderMsg("response", "[response]", "(empty reply)", ts); }
     if (meta.info) { renderMsg("info", "[info]", meta.info, ts); }
   }
 

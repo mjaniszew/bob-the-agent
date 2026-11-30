@@ -17,6 +17,7 @@ _RESUME_HELP_RE = re.compile(r"^\s*Resume this session with:\s*$")
 _FOOTER_KEY_RE = re.compile(r"^(Session|Title|Duration|Messages):\s")
 _SESSION_KEY_RE = re.compile(r"^Session:\s+\S+\s*$")  # one-token hermes session id
 _MESSAGES_COUNT_RE = re.compile(r"^Messages:\s+\d+ \(")
+_HERMES_CMD_RE = re.compile(r"^\s+hermes\s")  # "  hermes --resume <id> -p simple"
 _RESUMED_RE = re.compile(r"^\s*\u21bb Resumed session ")  # "↻ Resumed session <id> (…)"
 _ACTIVITY_RE = (
     re.compile(r"^\s*\u250a"),            # "┊ 🐍 preparing execute_code…" tool progress
@@ -32,10 +33,23 @@ class SplitReply:
     activity: list[str] = field(default_factory=list)
 
 
+def _is_footer_tail(lines: list[str]) -> bool:
+    """Whether every line after a "Resume this session with:" line is a
+    hermes command line (indented ``hermes …``), a footer key or blank."""
+    return all(
+        not line.strip() or _HERMES_CMD_RE.match(line) or _FOOTER_KEY_RE.match(line)
+        for line in lines
+    )
+
+
 def _footer_start(lines: list[str]) -> int | None:
-    for index, line in enumerate(lines):
-        if _RESUME_HELP_RE.match(line):
-            return index
+    # The LAST resume-help line, and only when a real footer follows it: a
+    # quoted mid-reply occurrence followed by prose never splits.
+    for index in range(len(lines) - 1, -1, -1):
+        if _RESUME_HELP_RE.match(lines[index]):
+            if _is_footer_tail(lines[index + 1 :]):
+                return index
+            break
     start = len(lines)
     while start > 0 and _FOOTER_KEY_RE.match(lines[start - 1]):
         start -= 1
@@ -50,8 +64,18 @@ def _footer_start(lines: list[str]) -> int | None:
     return None
 
 
+def _trim_blank_lines(lines: list[str]) -> list[str]:
+    start, end = 0, len(lines)
+    while start < end and not lines[start].strip():
+        start += 1
+    while end > start and not lines[end - 1].strip():
+        end -= 1
+    return lines[start:end]
+
+
 def split_reply(text: str) -> SplitReply:
-    lines = (text or "").splitlines()
+    # Trailing blank lines are ignored before the footer scan.
+    lines = _trim_blank_lines((text or "").splitlines())
     cut = _footer_start(lines)
     body, footer = (lines, []) if cut is None else (lines[:cut], lines[cut:])
     activity: list[str] = []
@@ -76,4 +100,7 @@ def split_reply(text: str) -> SplitReply:
                 index += 1
         activity.append(" ".join(parts))
     info = "\n".join(footer).strip("\n")
-    return SplitReply(response="\n".join(kept).strip(), info=info or None, activity=activity)
+    # Only blank lines around the response go: the first line's indentation
+    # and the internal formatting stay.
+    response = "\n".join(_trim_blank_lines(kept)).rstrip()
+    return SplitReply(response=response, info=info or None, activity=activity)

@@ -143,7 +143,8 @@ async def _session(ctx: CommandContext, args: str) -> CommandResult:
     title = meta.get("title")
     state = meta.get("state")
     lines = [f"resumed session {session_id} — {title or _UNTITLED} ({state})"]
-    lines.extend(_render_event(event) for event in events)
+    # An empty agent reply renders as "" and is skipped (no blank history line).
+    lines.extend(line for line in map(_render_event, events) if line)
     return CommandResult(
         text="\n".join(lines),
         switch_session=session_id,
