@@ -284,3 +284,67 @@ async def test_meta_reload_restores_state_title_refs_parent_depth(tmp_volume: Pa
     assert reloaded.created == session.created  # created survives reload unchanged
     assert reloaded.meta_path == directory / "meta.json"
     assert reloaded.transcript_path == directory / "transcript.jsonl"
+
+
+# ----------------------------------------------------------------------
+# Channel binding (``/session`` on channel surfaces, e.g. Discord)
+# ----------------------------------------------------------------------
+def test_set_channel_persists_and_clears(tmp_volume: Path, cfg) -> None:
+    directory = _session_dir(tmp_volume)
+    session = Session.create(directory, cfg)
+    session.set_channel("discord:1")
+    assert session.channel == "discord:1"
+    assert json.loads((directory / "meta.json").read_text(encoding="utf-8"))["channel"] == "discord:1"
+    assert Session.load(directory, cfg).channel == "discord:1"
+    session.set_channel(None)
+    assert session.channel is None
+    assert Session.load(directory, cfg).channel is None
+
+
+async def test_find_by_channel_never_creates(tmp_volume: Path, cfg) -> None:
+    from bob_harness.session_manager import SessionManager
+
+    manager = SessionManager(cfg)
+    assert manager.find_by_channel("discord:1") is None
+    assert not manager.sessions_root.exists() or not any(manager.sessions_root.iterdir())
+    bound = await manager.get_or_create(channel_handle="discord:1")
+    assert manager.find_by_channel("discord:1") is bound
+    # a fresh manager finds it through the disk scan
+    assert SessionManager(cfg).find_by_channel("discord:1").id == bound.id
+    assert manager.find_by_channel("discord:2") is None
+    assert len(list(manager.sessions_root.iterdir())) == 1
+
+
+async def test_bind_channel_moves_handle_to_target(tmp_volume: Path, cfg) -> None:
+    from bob_harness.session_manager import SessionManager
+
+    manager = SessionManager(cfg)
+    previous = await manager.get_or_create(channel_handle="discord:1")
+    target = await manager.get_or_create()
+    assert target.id != previous.id
+    result = await manager.bind_channel(target.id, "discord:1")
+    assert result is target
+    assert target.channel == "discord:1"
+    assert previous.channel is None
+    assert Session.load(previous.session_dir, cfg).channel is None
+    assert (await manager.get_or_create(channel_handle="discord:1")) is target
+    fresh = SessionManager(cfg)
+    assert (await fresh.get_or_create(channel_handle="discord:1")).id == target.id
+    # rebinding to the already-bound session is a no-op
+    assert (await manager.bind_channel(target.id, "discord:1")) is target
+    assert target.channel == "discord:1"
+
+
+async def test_bind_channel_rejects_unknown_and_archived(tmp_volume: Path, cfg) -> None:
+    from bob_harness.session_manager import SessionManager
+
+    manager = SessionManager(cfg)
+    with pytest.raises(ValueError):
+        await manager.bind_channel("ABCDEFGH", "discord:1")
+    archived = await manager.get_or_create()
+    for new_state in ("routing", "agent_running", "relaying", "idle"):
+        await archived.transition(new_state)
+    archived.archive()
+    with pytest.raises(ValueError):
+        await manager.bind_channel(archived.id, "discord:1")
+    assert archived.channel is None
