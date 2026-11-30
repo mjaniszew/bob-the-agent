@@ -1012,9 +1012,13 @@ async def test_session_interaction_busy_target_refused_via_followup(
     assert manager.find_by_channel("discord:5100") is None
 
 
-async def test_interaction_not_allowed_is_refused_ephemerally(
+async def test_interaction_not_allowed_after_defer_is_refused_plainly(
     cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Defence in depth: handle_interaction_command runs AFTER the public
+    ``defer(thinking=True)``, where Discord ignores ``ephemeral`` — so the
+    refusal is a plain followup. The ephemeral pre-defer refusal lives in the
+    tree callback (tests/test_discord_slash.py)."""
     bot, _bus, manager, adapter, client = await _make_bot(
         cfg, monkeypatch, users="5101", delay_s=0.0
     )
@@ -1022,7 +1026,7 @@ async def test_interaction_not_allowed_is_refused_ephemerally(
     intruder = FakeInteraction(FakeMember(9999, roles=[FakeRole(1)]), chan)
     assert bot.interaction_allowed(intruder) is False
     await bot.handle_interaction_command(intruder, "/sessions")
-    assert intruder.followup.sent == [("not allowed", True)]
+    assert intruder.followup.sent == [("not allowed", False)]
     assert client.sent == [] and adapter.specs == []
     assert session_dir_count(manager) == 0
     # the allowlist adapter honours roles of a guild member
