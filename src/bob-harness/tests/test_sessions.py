@@ -294,7 +294,8 @@ def test_set_channel_persists_and_clears(tmp_volume: Path, cfg) -> None:
     session = Session.create(directory, cfg)
     session.set_channel("discord:1")
     assert session.channel == "discord:1"
-    assert json.loads((directory / "meta.json").read_text(encoding="utf-8"))["channel"] == "discord:1"
+    meta = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
+    assert meta["channel"] == "discord:1"
     assert Session.load(directory, cfg).channel == "discord:1"
     session.set_channel(None)
     assert session.channel is None

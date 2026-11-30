@@ -141,7 +141,7 @@ class SessionManager:
         _LOG.info("created session %s (channel=%s)", session.id, channel_handle)
         return session
 
-    def _find_live_by_channel(self, channel_handle: str) -> Session | None:
+    def find_by_channel(self, channel_handle: str) -> Session | None:
         """Registry-first, then a sorted meta.json disk scan: the first live
         (non-archived) session bound to ``channel_handle``, else ``None``.
         Unreadable metas are skipped silently (the scan is best-effort)."""
@@ -166,6 +166,26 @@ class SessionManager:
                 self._sessions[session.id] = session
                 return session
         return None
+
+    # Kept for existing callers.
+    _find_live_by_channel = find_by_channel
+
+    async def bind_channel(self, session_id: str, channel_handle: str) -> Session:
+        """Rebind ``channel_handle`` to the live session ``session_id``: any
+        other live session holding the handle is unbound (``channel=None``),
+        so later channel-mapped :meth:`get_or_create` calls resolve to the
+        target. Unknown/malformed ids and archived targets raise
+        :class:`ValueError`. Never creates a session."""
+        target = await self.get_or_create(session_id)
+        if target.archived:
+            raise ValueError(f"session {session_id!r} is archived")
+        previous = self.find_by_channel(channel_handle)
+        if previous is not None and previous.id != target.id:
+            previous.set_channel(None)
+        if target.channel != channel_handle:
+            target.set_channel(channel_handle)
+        _LOG.info("bound channel %s to session %s", channel_handle, target.id)
+        return target
 
     # ------------------------------------------------------------------
     # Handoff children (section 3.2) + transitions with bus fan-out

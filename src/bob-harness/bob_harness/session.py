@@ -390,6 +390,12 @@ class Session:
         self._data["title"] = title
         self._write_meta()
 
+    def set_channel(self, channel_handle: str | None) -> None:
+        """Bind (or with ``None`` unbind) the channel handle and atomically
+        rewrite meta.json (sync; mirrors :meth:`rename`)."""
+        self._data["channel"] = channel_handle
+        self._write_meta()
+
     def archive(self) -> None:
         """``idle -> archived`` terminal move: meta ``archived=true`` plus a
         final ``state_change`` line with ``data={"from": "idle", "archived":
