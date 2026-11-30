@@ -97,11 +97,11 @@ def main() -> int:
             page.wait_for_timeout(1500)
 
         def results() -> int:
-            return page.locator("#chatlog .command-result").count()
+            return page.locator("#chatlog .command-result, #chatlog .msg-harness, #chatlog .msg-error").count()
 
         def wait_result(before: int) -> None:
             page.wait_for_function(
-                "document.querySelectorAll('#chatlog .command-result').length > "
+                "document.querySelectorAll('#chatlog .command-result, #chatlog .msg-harness, #chatlog .msg-error').length > "
                 + str(before),
                 timeout=30000,
             )
@@ -126,7 +126,7 @@ def main() -> int:
             page.wait_for_timeout(1000)
             shot("1-after-refresh.png")
             before = results()
-            send("/sessions")  # answered server-side: a .command-result, no agent run
+            send("/sessions")  # answered server-side: a .command-result (pre-ui3) or a [harness]/[error] block, no agent run
             wait_result(before)
             shot("2-sessions.png")
             before = results()
