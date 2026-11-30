@@ -11,7 +11,7 @@ import re
 import pytest
 
 from bob_harness.adapters.base import StreamEvent
-from tests.ui_browser.conftest import shot
+from tests.ui_browser.conftest import block_types, delay_chat_answers, hermes_events, shot
 
 pytestmark = pytest.mark.browser
 TS = re.compile(r"^\d\d:\d\d:\d\d$")
@@ -71,7 +71,7 @@ def test_no_duplicates_on_second_turn(page) -> None:
 
 def test_types_are_color_coded(page) -> None:
     _turn(page)
-    color = lambda sel: page.eval_on_selector(f"#chatlog {sel} .tag", "e => getComputedStyle(e).color")  # noqa: E731
+    color = lambda sel: page.eval_on_selector(f"#chatlog {sel} .tag", "e => getComputedStyle(e).color")
     colors = {color(s) for s in (".msg-user", ".msg-router", ".msg-response", ".msg-info")}
     assert len(colors) == 4
 
@@ -146,3 +146,43 @@ def test_empty_reply_is_visible(page) -> None:
     page.wait_for_selector("#chatlog .msg-response", timeout=5000)
     assert page.inner_text("#chatlog .msg-response .body") == "(empty reply)"
     assert page.locator("#chatlog .msg-info").count() == 0
+
+
+def _turn_types(page) -> list[list[str]]:
+    """Block types per turn (a turn starts at each [you] block), sign-in
+    notice and streaming blocks dropped."""
+    turns: list[list[str]] = []
+    for kind in block_types(page):
+        if kind == "user":
+            turns.append([kind])
+        elif turns and kind not in ("streaming", "tool"):
+            turns[-1].append(kind)
+    return turns
+
+
+@pytest.mark.parametrize("ui_delay", [0], indirect=True)
+@pytest.mark.parametrize(
+    ("ui_events", "last"),
+    [
+        ([StreamEvent(kind="failed", error="boom")], "error"),
+        (hermes_events(), "response"),
+    ],
+    indirect=["ui_events"],
+)
+def test_route_line_follows_its_user_block(page, last) -> None:
+    # A run without delay may finish before the POST answer (the route-line
+    # source) arrives: the route line still goes right after its [you] block.
+    _send(page, "one")
+    page.wait_for_selector("#chatlog .msg-router")
+    page.wait_for_timeout(500)  # let the EventSource connect (turn 1's run is already over)
+    delay_chat_answers(page, 0.6)  # turn 2: the SSE final lands before the POST answer
+    _send(page, "two")
+    page.wait_for_function("document.querySelectorAll('#chatlog .msg-router').length >= 2")
+    page.wait_for_selector(f"#chatlog .msg-{last}")
+    turns = _turn_types(page)
+    assert len(turns) == 2
+    for turn in turns:
+        assert turn[:2] == ["user", "router"], turns
+    assert turns[1][2] == last, turns
+    if turns[0][2:]:
+        assert turns[0][2] == last, turns
