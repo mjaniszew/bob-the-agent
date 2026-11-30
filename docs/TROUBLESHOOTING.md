@@ -349,13 +349,24 @@ ls -la volumes/agent/profiles/<name>/
 
 #### Commands Not Working
 
-**Symptoms**: Bot doesn't respond to commands
+**Symptoms**: Picking a slash command shows "The application did not respond", or the `/` menu lists old Hermes commands (`/model`, `/yolo`, `/resume`, ...)
+
+**Cause**: the bot application's global slash commands are stale (registered by the legacy Hermes Discord gateway) and nothing answers them. bob-harness replaces them with its own commands (`/help /sessions /session /new /status`) on every start.
 
 **Solutions**:
-1. Check that Discord toolset is enabled in the agent's config
-2. Re-invite bot with correct permissions
-3. Verify `DISCORD_BOT_TOKEN` in `.env`
-4. Check Discord Developer Portal for errors
+1. Check the sync in the logs:
+   ```bash
+   docker compose logs agent | grep -i "slash command"
+   ```
+   Expect `discord slash commands synced: help, new, session, sessions, status`. `sync failed` usually means the bot was invited without the `applications.commands` scope — re-invite it with that scope.
+2. Make sure `BOB_HARNESS_DISCORD_SYNC_COMMANDS` is not `false` in `.env` (default `true`), then `docker compose restart agent`.
+3. Reload the Discord client (Ctrl/Cmd+R) — it caches the command list.
+4. Each handled command logs `command /<name> surface=discord ok=<bool>`; a missing line means the interaction never reached bob-harness (check `DISCORD_BOT_TOKEN` and the allowlist).
+5. Without `DISCORD_ALLOWED_USERS`/`DISCORD_ALLOWED_ROLES`, `/sessions` and `/session` only list/resume Discord sessions (web sessions stay hidden) — by design.
+
+#### Commands Typed As Text
+
+Text messages starting with a registered command (e.g. `/sessions` sent as a plain message) are handled by the same harness command layer; any other `/word` gets "unknown command — try /help" and is never sent to an agent. Text like `/etc/hosts what is this?` is not command-shaped and goes to the agent as usual.
 
 ### Network Issues
 

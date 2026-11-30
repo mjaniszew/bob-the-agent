@@ -6,7 +6,7 @@ This project purpose is to build containerized AI agent which can be run via Doc
 
 The project uses a **single-container architecture**. The orchestrator is a **custom Python bob-harness** (thin, pydantic-AI based, `src/bob-harness/`) replacing the former "main"-profile Hermes gateway for orchestration. One `agent` container runs:
 
-- **bob-harness** (Python) — gateway/UI (`:8181`, API-key secured), pydantic-AI **router brain** (picks agent + hermes profile per turn/task with keyword fallbacks), **Discord bot** (single identity, bob-harness-owned), **task loop** (inbox queue with gates) and **cron scheduler**
+- **bob-harness** (Python) — gateway/UI (`:8181`, API-key secured), pydantic-AI **router brain** (picks agent + hermes profile per turn/task with keyword fallbacks), **Discord bot** (single identity, bob-harness-owned), **task loop** (inbox queue with gates), **cron scheduler** and the **harness command layer** (`/help`, `/sessions`, `/session "<id>"`, `/new`, `/status` — executed by the harness itself, never routed to an agent; available in the web chat, as Discord slash commands and via the terminal CLI `docker exec bob-the-agent bob-harness <command>`)
 - **Hermes profiles** (`/opt/data/hermes/profiles/`) — one-shot CLI workers invoked by the bob-harness adapters, always with a provisioned profile (`hermes -p <profile>`):
   - **researcher** — deep research and analysis specialist
   - **simple** — lightweight handler for simple tasks (the default chat fallback profile)

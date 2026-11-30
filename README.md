@@ -219,6 +219,7 @@ The bob-harness gateway listens on `8181` (bound to `127.0.0.1` by default). It 
 | `BOB_HARNESS_DATA_DIR` | bob-harness state dir (in-container) | `/opt/data/bob-harness` |
 | `BOB_HARNESS_WORKDIR` | bob-harness working directory (in-container) | `/app/projects` |
 | `BOB_HARNESS_DISCORD_HOME_CHANNEL` | Pinned Discord notices/home channel for the bot | (unset) |
+| `BOB_HARNESS_DISCORD_SYNC_COMMANDS` | Register the harness commands as the bot's Discord slash commands on start (replaces the app's previous global list); `false` to skip | `true` |
 | `LOGFIRE_TOKEN` | Optional Logfire ingest token for bob-harness observability (telemetry export token). Enablement is gated by `logfire.enabled` in the bob-harness config (`/opt/data/bob-harness/config.yaml`, template default `true`) | (unset = no remote export) |
 | `USER_X_COM_API_TOKEN` | X.com API token | - |
 | `USER_XAI_SEARCH_API_KEY` | xAI API key for Grok search | - |

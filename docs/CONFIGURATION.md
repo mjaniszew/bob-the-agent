@@ -155,7 +155,8 @@ The OpenCode config defines (see `src/config/opencode.template.jsonc` for the fu
 | `OPENCODE_CONFIG` | path | `/opt/data/opencode/opencode.jsonc` | Where bootstrap writes the generated OpenCode config |
 | `USER_PROJECTS_FOLDER` | string | - | Host-side source override for the `/app/projects` bind mount |
 | `BOB_HARNESS_DISCORD_HOME_CHANNEL` | string | - | Discord home channel (numeric id) for harness notices with no originating thread (task state changes, gate questions); fallback env `DISCORD_HOME_CHANNEL`; unset = notices dropped with a rate-limited log |
-| `DISCORD_ALLOWED_USERS` / `DISCORD_ALLOWED_ROLES` | string | - | Optional comma/space-separated allowlists (user/role ids); unset/empty = allow-all (PoC single-user default) |
+| `BOB_HARNESS_DISCORD_SYNC_COMMANDS` | bool | `true` | On start, register the harness commands (`/help /sessions /session /new /status`) as the bot application's global Discord slash commands (bulk overwrite — replaces e.g. the legacy Hermes list). `false`/`0`/`no` leaves the application's commands untouched. Passed through by compose |
+| `DISCORD_ALLOWED_USERS` / `DISCORD_ALLOWED_ROLES` | string | - | Optional comma/space-separated allowlists (user/role ids); unset/empty = allow-all (PoC single-user default). Without an allowlist the Discord `/sessions` / `/session` commands only see Discord sessions |
 
 ### bob-harness (python orchestrator)
 
