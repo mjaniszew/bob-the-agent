@@ -8,7 +8,7 @@ reach the router or the adapter.
 
 import pytest
 
-from tests.ui_browser.conftest import HERMES_SESSION_REF, shot
+from tests.ui_browser.conftest import HERMES_SESSION_REF, block_types, shot
 
 pytestmark = pytest.mark.browser
 
@@ -118,3 +118,27 @@ def test_path_text_still_routed(page, ui_server) -> None:
     assert [text for text in blocks if "signed in: cookie issued" not in text] == []
     page.wait_for_selector("#chatlog >> text=Messages:")
     assert len(ui_server["adapter"].specs) == 1
+
+
+def test_session_switch_then_immediate_send(page, ui_server) -> None:
+    # /session <current id> right after a turn, then a send without waiting
+    # for the history replay: the log shows only the target session, once,
+    # and the replayed history comes before the new [you] block.
+    sid = _first_turn(page)
+    _send(page, f"/session {sid}")
+    _send(page, "again")
+    page.wait_for_function(
+        "Array.from(document.querySelectorAll('#chatlog .msg-user .body'))"
+        ".some(e => e.textContent === 'again')"
+    )
+    page.wait_for_function("document.querySelectorAll('#chatlog .msg-router').length >= 2")
+    page.wait_for_function("document.querySelectorAll('#chatlog .msg-info').length >= 2")
+    users = page.locator("#chatlog .msg-user .body").all_inner_texts()
+    assert users == ["hi bob", "again"]
+    for cls in ("msg-router", "msg-response", "msg-info"):
+        assert page.locator(f"#chatlog .{cls}").count() == 2, cls
+    headers = page.locator("#chatlog .msg-harness >> text=resumed session").count()
+    assert headers == 1
+    types = block_types(page)
+    assert types[0] == "harness"  # the switch header leads the cleared log
+    assert types.index("user") < types.index("response") < len(types) - 1 - types[::-1].index("user")

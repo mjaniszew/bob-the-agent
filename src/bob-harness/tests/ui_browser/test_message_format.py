@@ -108,9 +108,9 @@ def test_replayed_session_uses_same_format(page) -> None:
     harness = page.locator("#chatlog .msg-harness")
     assert harness.count() == 1
     assert harness.locator(".body").inner_text().startswith(f"resumed session {sid}")
-    # [you] blocks: the "/session" echo + the ONE replayed user message
+    # the switch clears the log: only the ONE replayed user message remains
     users = page.locator("#chatlog .msg-user .body").all_inner_texts()
-    assert users == [f"/session {sid}", "hi bob"]
+    assert users == ["hi bob"]
     for cls in ("msg-router", "msg-response", "msg-info"):
         assert page.locator(f"#chatlog .{cls}").count() == 1, cls
     assert "Resume this session" not in page.inner_text("#chatlog .msg-response")
