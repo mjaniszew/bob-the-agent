@@ -9,6 +9,7 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 markers = [
     "smoke: requires real CLI/network; skipped unless BOB_HARNESS_SMOKE_* set",
+    "browser: drives the gateway page in headless Chromium (Playwright); skipped when playwright/chromium missing",
 ]
 
 [tool.ruff]

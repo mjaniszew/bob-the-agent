@@ -3,3 +3,5 @@ pytest
 pytest-asyncio
 pytest-cov
 ruff
+# browser UI tests drive the image's /usr/bin/chromium; no `playwright install` needed
+playwright
