@@ -144,3 +144,60 @@ def test_placeholder_from_route_title() -> None:
     assert placeholder("Casual greeting") == "-# ⏳ working on: Casual greeting"
     assert placeholder(None) == "-# ⏳ working…"
     assert placeholder("  ") == "-# ⏳ working…"
+
+
+# ----------------------------------------------------------------------
+# split_for_discord: empty code-block parts, limit clamping
+# ----------------------------------------------------------------------
+
+
+def _is_opener_only(part: str) -> bool:
+    """A part that holds nothing but a fence opener (and the close we add)."""
+    lines = [line for line in part.split("\n") if line.strip()]
+    return bool(lines) and all(line.strip().startswith("```") for line in lines)
+
+
+def test_split_never_yields_an_empty_code_block_part() -> None:
+    fenced = "```python\n" + "y" * 5000 + "\n```"
+    for text in (fenced, "Intro paragraph.\n\n" + fenced):
+        parts = split_for_discord(text)
+        assert all(part != "```python\n```" for part in parts), parts[:2]
+        assert not any(_is_opener_only(part) for part in parts), [p[:40] for p in parts]
+        assert all(len(part) <= 1900 for part in parts)
+        assert "".join(_unmark(parts, "python")) == text
+
+
+def test_split_paragraph_then_fence_cuts_before_the_opener() -> None:
+    text = "Intro paragraph.\n\n```python\n" + "y" * 5000 + "\n```"
+    parts = split_for_discord(text)
+    assert parts[0] == "Intro paragraph.\n\n"
+    assert parts[1].startswith("```python\nyyy")
+
+
+def _split_guarded(text: str, limit: int) -> list[str]:
+    """split_for_discord in a daemon thread: a regression must fail, not hang."""
+    import threading
+
+    box: list[list[str]] = []
+    worker = threading.Thread(target=lambda: box.append(split_for_discord(text, limit)), daemon=True)
+    worker.start()
+    worker.join(timeout=5)
+    assert box, f"split_for_discord(limit={limit}) did not terminate"
+    return box[0]
+
+
+def test_split_long_language_tag_parts_fit_the_limit() -> None:
+    tag = "averyveryverylonglanguagetagname"
+    text = "Intro.\n\n```" + tag + "\n" + "\n".join(f"line {i:03d} " + "k" * 40 for i in range(60)) + "\n```"
+    for limit in (64, 100, 300, 1900):
+        parts = _split_guarded(text, limit)
+        assert parts and all(len(part) <= limit for part in parts), (limit, max(map(len, parts)))
+
+
+def test_split_tiny_limit_is_clamped_to_a_sane_minimum() -> None:
+    tag = "averyveryverylonglanguagetagname"
+    text = "```" + tag + "\n" + "\n".join(f"row {i:03d} " + "m" * 30 for i in range(30)) + "\n```"
+    for limit in (0, 5, 20, 27):
+        parts = _split_guarded(text, limit)
+        assert parts and all(len(part) <= 64 for part in parts), (limit, max(map(len, parts)))
+        assert not any(_is_opener_only(part) for part in parts)
