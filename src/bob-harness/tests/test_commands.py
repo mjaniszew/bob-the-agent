@@ -166,6 +166,21 @@ async def test_session_history_shows_response_part_only(cfg) -> None:
     assert "Resume this session with" not in result.text
 
 
+async def test_session_history_splits_legacy_final_footer(cfg) -> None:
+    # A final recorded before the split existed (no meta.response) still
+    # shows only the response part: the hermes footer is split off on the fly.
+    manager = SessionManager(cfg)
+    session = await manager.get_or_create()
+    footer = "Resume this session with:\n  hermes --resume X1 -p simple\nSession:        X1"
+    await session.append_event(
+        "agent_final", {"text": f"Yo!\n{footer}", "meta": {"agent": "hermes"}}
+    )
+    result = await default_registry().dispatch(f"/session {session.id}", ctx(cfg, manager))
+    assert result.text.splitlines()[1:] == ["Yo!"]
+    assert "Resume this session with" not in result.text
+    assert "Session:" not in result.text
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
