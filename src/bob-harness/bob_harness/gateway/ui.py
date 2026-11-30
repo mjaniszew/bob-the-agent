@@ -147,11 +147,12 @@ PAGE: str = """<!DOCTYPE html>
   // collected the form values when htmx:beforeRequest fires, so the request
   // still carries the text. The sent text is kept for restoreUnsent().
   var lastSent = "";
-  el("chat-form").addEventListener("htmx:beforeRequest", function () {
+  el("chat-form").addEventListener("htmx:beforeRequest", function (evt) {
+    if (evt.detail.elt !== el("chat-form")) { return; }
     var input = el("chat-text");
     lastSent = input.value;
     appendLine("user", "[you] " + lastSent);
-    el("chat-text").value = "";
+    input.value = "";
     input.focus();
   });
 
@@ -212,6 +213,7 @@ PAGE: str = """<!DOCTYPE html>
   }
 
   el("chat-form").addEventListener("htmx:afterRequest", function (evt) {
+    if (evt.detail.elt !== el("chat-form")) { return; }
     var detail = evt.detail;
     var xhr = detail.xhr;
     if (!xhr) { return; }
@@ -222,8 +224,8 @@ PAGE: str = """<!DOCTYPE html>
       askKey();
       return;
     }
-    if (detail.successful === false) {
-      appendLine("error", "request failed: " + xhr.status);
+    if (detail.successful !== true) {
+      appendLine("error", "request failed: " + (xhr.status || "network"));
       restoreUnsent();
       return;
     }

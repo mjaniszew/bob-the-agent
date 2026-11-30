@@ -114,5 +114,5 @@ def test_tasks_fragment_roundtrip(tmp_volume: Path, cfg: HarnessConfig) -> None:
 
 def test_input_clear_hooks_present() -> None:
     assert 'addEventListener("htmx:beforeRequest"' in PAGE
-    assert 'el("chat-text").value = ""' in PAGE
+    assert "evt.detail.elt" in PAGE
     assert "restoreUnsent" in PAGE
