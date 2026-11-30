@@ -615,11 +615,9 @@ class DiscordBot:
             self._log.warning("discord command not handled by the registry: %.40r", text)
             await self._send(channel, "command failed: not handled")
             return
-        await self._apply_command(message, result, current)
+        await self._apply_command(message, result)
 
-    async def _apply_command(
-        self, message: object, result: CommandResult, current: Session | None
-    ) -> None:
+    async def _apply_command(self, message: object, result: CommandResult) -> None:
         channel = message.channel
         if result.new_session:
             await self._handle_new(message)  # unchanged /new flow (archive + thread)
@@ -628,15 +626,13 @@ class DiscordBot:
             await self._send(channel, result.text[:_STATUS_MAX])
             return
         if result.switch_session and not await self._switch_session(
-            channel, result.switch_session, current
+            channel, result.switch_session
         ):
             return
         for part in _chunks(result.text, _COMMAND_CHUNK_CHARS, _COMMAND_MAX_PARTS):
             await self._send(channel, part)
 
-    async def _switch_session(
-        self, channel: object, session_id: str, current: Session | None
-    ) -> bool:
+    async def _switch_session(self, channel: object, session_id: str) -> bool:
         """Rebind this channel to ``session_id``; refused (with a reply) while
         either the channel's current session or the target is busy."""
         handle = f"discord:{channel.id}"
@@ -645,6 +641,9 @@ class DiscordBot:
         except ValueError as exc:
             await self._send(channel, f"cannot resume {session_id}: {exc}")
             return False
+        # Resolve the channel's session right before the busy check: one
+        # captured before dispatch may be stale (rebound or /new'd meanwhile).
+        current = self._manager.find_by_channel(handle)
         for session in (current, target):
             if session is not None and session.state not in _SWITCHABLE_STATES:
                 await self._send(
