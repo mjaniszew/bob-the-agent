@@ -1338,3 +1338,175 @@ async def test_pump_renders_response_only_for_hermes_footer(
     for text in shown:
         assert "Resume this session" not in text and "Session:" not in text
         assert "[routed to" not in text and "Resumed session" not in text
+
+
+# ----------------------------------------------------------------------
+# Review fixes: final delivery robustness, placeholder races, command blocks
+# ----------------------------------------------------------------------
+
+
+async def _placeholder_up(bot: DiscordBot, client: FakeBotClient, sid: str, cid: int = 5100):
+    bot._session_channels[sid] = cid
+    await bot.handle_chunk(sid, "[routed to hermes] Do it", source="router")
+    await settle(1.0)
+    assert client.sent_to[cid] == ["-# ⏳ working on: Do it"]
+    return bot._stream[sid].message
+
+
+async def test_failed_final_edit_still_delivers_the_response(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, _manager, _adapter, client = await _make_bot(cfg, monkeypatch, chunk_ms=1.0)
+    await _placeholder_up(bot, client, "IIII2222")
+
+    async def broken_edit(message: object, text: str) -> object:
+        raise RuntimeError("edit failure injected")
+
+    monkeypatch.setattr(client, "edit_message", broken_edit)
+    response = "\n\n".join(f"Paragraph {index}. " + "word " * 150 for index in range(4))
+    await bot.handle_final("IIII2222", response, failed=False, meta={"response": response})
+    sent = client.sent_to[5100][1:]  # after the placeholder
+    assert len(sent) >= 2 and "".join(sent) == response  # every slice arrives
+
+
+async def test_final_during_inflight_placeholder_send_edits_that_placeholder(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Discord has created the placeholder but the send has not returned yet
+    when the final arrives: the final must edit it, not leave it stale."""
+    bot, _bus, _manager, _adapter, client = await _make_bot(cfg, monkeypatch, chunk_ms=1.0)
+    sid = "JJJJ3333"
+    bot._session_channels[sid] = 5100
+    started, release = asyncio.Event(), asyncio.Event()
+    real_send = client.send_message
+
+    async def slow_send(channel: object, text: str) -> object:
+        message = await real_send(channel, text)  # Discord created it...
+        started.set()
+        await release.wait()  # ...but the HTTP response is still in flight
+        return message
+
+    monkeypatch.setattr(client, "send_message", slow_send)
+    await bot.handle_chunk(sid, "[routed to hermes] Slow one", source="router")
+    await asyncio.wait_for(started.wait(), 2.0)
+    final = asyncio.create_task(bot.handle_final(sid, "RESPONSE", failed=False))
+    await asyncio.sleep(0.02)
+    release.set()
+    await asyncio.wait_for(final, 2.0)
+    await settle(1.0)
+    assert client.sent_to[5100] == ["-# ⏳ working on: Slow one"]  # no second message
+    assert [text for _msg, text in client.edits] == ["RESPONSE"]
+    assert client.edits[0][0].edited == ["RESPONSE"]  # the placeholder became the reply
+
+
+async def test_placeholder_send_failure_is_not_retried_per_chunk(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, _manager, _adapter, client = await _make_bot(cfg, monkeypatch, chunk_ms=1.0)
+    sid = "KKKK4444"
+    bot._session_channels[sid] = 5100
+    attempts: list[str] = []
+    real_send = client.send_message
+
+    async def counting_send(channel: object, text: str) -> object:
+        attempts.append(text)
+        return await real_send(channel, text)
+
+    monkeypatch.setattr(client, "send_message", counting_send)
+    client.send_fail_for.add(5100)
+    await bot.handle_chunk(sid, "[routed to hermes] First", source="router")
+    await settle(1.0)
+    await bot.handle_chunk(sid, "[routed to hermes] Second", source="router")
+    await settle(1.0)
+    await bot.handle_chunk(sid, "more", source="agent")
+    await settle(1.0)
+    assert attempts == ["-# ⏳ working on: First"]  # one placeholder attempt per run
+    client.send_fail_for.discard(5100)
+    await bot.handle_final(sid, "RESPONSE", failed=False)
+    assert client.sent_to[5100] == ["RESPONSE"]  # the final still goes out fresh
+    assert client.edits == []
+
+
+async def test_title_change_during_inflight_send_is_shown(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, _manager, _adapter, client = await _make_bot(cfg, monkeypatch, chunk_ms=1.0)
+    sid = "LLLL5555"
+    bot._session_channels[sid] = 5100
+    started, release = asyncio.Event(), asyncio.Event()
+    real_send = client.send_message
+
+    async def slow_send(channel: object, text: str) -> object:
+        started.set()
+        await release.wait()
+        return await real_send(channel, text)
+
+    monkeypatch.setattr(client, "send_message", slow_send)
+    await bot.handle_chunk(sid, "routing", source="agent")
+    await asyncio.wait_for(started.wait(), 2.0)
+    await bot.handle_chunk(sid, "[routed to hermes] Late title", source="router")
+    release.set()
+    await settle(1.0)
+    await settle(1.0)
+    assert client.sent_to[5100] == ["-# ⏳ working…"]
+    assert [text for _msg, text in client.edits] == ["-# ⏳ working on: Late title"]
+
+
+async def test_final_chunk_chars_is_clamped(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, _manager, _adapter, client = await _make_bot(cfg, monkeypatch, chunk_ms=1.0)
+    for chars, low, high in ((5000, 1, 1900), (10, 150, 200)):
+        discord = bot._cfg.discord.model_copy(update={"chunk_chars": chars})
+        bot._cfg = bot._cfg.model_copy(update={"discord": discord})
+        cid = 7000 + chars
+        client.text_channel(cid)
+        bot._session_channels[f"MMMM{chars}"] = cid
+        response = "\n".join(f"line {index:04d} " + "z" * 40 for index in range(120))
+        await bot.handle_final(f"MMMM{chars}", response, failed=False, meta={"response": response})
+        sent = client.sent_to[cid]
+        assert all(len(part) <= high for part in sent), (chars, max(map(len, sent)))
+        assert max(map(len, sent)) >= low
+        assert "".join(sent) == response
+
+
+async def test_help_and_sessions_wrapped_errors_plain(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, _adapter, client = await _make_bot(cfg, monkeypatch, users="5101", delay_s=0.0)
+    chan = client.channels[5100]
+    await _web_session(manager)
+    for command in ("/help", "/sessions"):
+        await bot.on_message(make_message(client, command, channel=chan, user=FakeUser(5101)))
+        reply = client.sent_to[chan.id][-1]
+        assert reply.startswith("```text\n") and reply.endswith("\n```"), (command, reply[:40])
+    await bot.on_message(make_message(client, "/foo", channel=chan, user=FakeUser(5101)))
+    error = client.sent_to[chan.id][-1]
+    assert error == "unknown command /foo — try /help"
+    assert "```" not in error
+
+
+async def test_concurrent_sessions_get_their_own_responses(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, _manager, _adapter, client = await _make_bot(cfg, monkeypatch, chunk_ms=1.0)
+    client.text_channel(5200)
+    bot._session_channels["NNNN1111"] = 5100
+    bot._session_channels["PPPP2222"] = 5200
+    await asyncio.gather(
+        bot.handle_chunk("NNNN1111", "[routed to hermes] Task A", source="router"),
+        bot.handle_chunk("PPPP2222", "[routed to opencode] Task B", source="router"),
+    )
+    await bot.handle_chunk("NNNN1111", "a1", source="agent")
+    await settle(1.0)
+    await bot.handle_chunk("PPPP2222", "b1", source="agent")
+    await asyncio.gather(
+        bot.handle_final("PPPP2222", "RESPONSE B", failed=False),
+        bot.handle_final("NNNN1111", "RESPONSE A", failed=False),
+    )
+    await settle(1.0)
+    assert client.sent_to[5100] == ["-# ⏳ working on: Task A"]
+    assert client.sent_to[5200] == ["-# ⏳ working on: Task B"]
+    by_channel = {msg.channel.id: text for msg, text in client.edits}
+    assert by_channel == {5100: "RESPONSE A", 5200: "RESPONSE B"}
+    assert bot._stream == {}
