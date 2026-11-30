@@ -19,6 +19,7 @@ from bob_harness.commands.registry import (
     Param,
 )
 from bob_harness.commands.status import build_status
+from bob_harness.gateway.reply_format import split_reply
 from bob_harness.persist import read_jsonl
 
 __all__ = ["default_registry"]
@@ -115,8 +116,9 @@ def _render_event(event: dict) -> str:
         return f"[error] {text}"
     # UI improvement 3: show only the user-facing part when the final carries
     # the split (the hermes footer/activity stay out of chat history).
+    # Legacy finals (recorded before the split) are split on the fly.
     response = meta.get("response")
-    return response if isinstance(response, str) else text
+    return response if isinstance(response, str) else split_reply(text).response
 
 
 async def _session(ctx: CommandContext, args: str) -> CommandResult:
