@@ -39,6 +39,7 @@ describe('container wiring contracts', () => {
     expect(c).toContain('BOB_HARNESS_DATA_DIR');
     expect(c).toContain('BOB_HARNESS_WORKDIR');
     expect(c).toContain('BOB_HARNESS_DISCORD_HOME_CHANNEL');
+    expect(c).toContain('BOB_HARNESS_DISCORD_SYNC_COMMANDS');
     // No legacy HARNESS_* names may remain anywhere (renamed at task 23).
     expect(c).not.toMatch(/[^_A-Z]HARNESS_/);
     expect(c).not.toMatch(/HERMES_DASHBOARD/);
@@ -146,7 +147,7 @@ describe('main profile removed', () => {
 });
 
 describe('BOB_HARNESS_* env names + per-agent folder split (single source of truth)', () => {
-  test('compose agent env exposes exactly the seven BOB_HARNESS_ keys', () => {
+  test('compose agent env exposes exactly the eight BOB_HARNESS_ keys', () => {
     const compose = yaml.load(read('compose.yaml')) as any;
     const env = compose.services.agent.environment;
     const harnessKeys = Object.keys(env).filter((k) => k.startsWith('BOB_HARNESS_')).sort();
@@ -155,6 +156,7 @@ describe('BOB_HARNESS_* env names + per-agent folder split (single source of tru
       'BOB_HARNESS_CONFIG',
       'BOB_HARNESS_DATA_DIR',
       'BOB_HARNESS_DISCORD_HOME_CHANNEL',
+      'BOB_HARNESS_DISCORD_SYNC_COMMANDS',
       'BOB_HARNESS_ROUTER_BASE_URL',
       'BOB_HARNESS_ROUTER_MODEL',
       'BOB_HARNESS_WORKDIR',
@@ -165,8 +167,11 @@ describe('BOB_HARNESS_* env names + per-agent folder split (single source of tru
     // falls back to built-in defaults, discarding every YAML-only setting
     // (e.g. logfire.enabled).
     expect(env.BOB_HARNESS_CONFIG).toBe('/opt/data/bob-harness/config.yaml');
+    // Discord slash-command sync kill switch: passed through from .env with the
+    // default ON (bob-harness bulk-overwrites the app's global commands on start).
+    expect(env.BOB_HARNESS_DISCORD_SYNC_COMMANDS).toBe('${BOB_HARNESS_DISCORD_SYNC_COMMANDS:-true}');
     // No legacy HARNESS_* names and no extra BOB_HARNESS_* keys beyond the
-    // seven above, and no dashboard-era HERMES_ keys in the agent env.
+    // eight above, and no dashboard-era HERMES_ keys in the agent env.
     const banned = Object.keys(env).filter(
       (k) => /^(?!BOB_HARNESS_(API_KEY|CONFIG|DATA_DIR|DISCORD_HOME_CHANNEL|ROUTER_BASE_URL|ROUTER_MODEL|WORKDIR)$)BOB_HARNESS_/.test(k) ||
              (/(?<![A-Z_])HARNESS_/.test(k)) ||
