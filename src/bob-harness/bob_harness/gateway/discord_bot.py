@@ -84,14 +84,15 @@ _LOG = logging.getLogger("bob_harness.gateway.discord")
 
 _SINK = "discord-bot"
 _TITLE_MAX = 80
-_STATUS_MAX = 1900  # Discord message ceiling the /status report targets
-_COMMAND_CHUNK_CHARS = 1900  # per-message ceiling for command replies
+_COMMAND_CHUNK_CHARS = 1900  # per-message ceiling for command replies (and /status)
 _COMMAND_MAX_PARTS = 3  # command replies never exceed three Discord messages
 # successful output of these commands is shown in a ```text code block
 _CODE_BLOCK_COMMANDS = frozenset({"sessions", "session", "status", "help"})
 _COMMAND_HISTORY_LIMIT = 6  # /session history events shown in Discord
 _SWITCHABLE_STATES = frozenset({"created", "idle", "failed"})
 _ROUTE_CHUNK_CHARS = 1900  # chunk_chars fallback mirror == cfg.discord.chunk_chars default
+_CHUNK_CHARS_MIN = 200  # cfg.discord.chunk_chars is clamped into [200, 1900]
+_CHUNK_CHARS_MAX = 1900
 _NOTICE_DROP_LOG_INTERVAL_S = 60.0
 _FIRST_CONNECT_GRACE_S = 15.0
 _HOME_CHANNEL_ENVS: tuple[str, ...] = ("BOB_HARNESS_DISCORD_HOME_CHANNEL", "DISCORD_HOME_CHANNEL")
@@ -117,9 +118,19 @@ class _InteractionAsMessage:
 
 class _StreamState:
     """Per-session edit-in-place placeholder (route title + message + timing).
-    The raw stream chunks are never shown in Discord."""
+    The raw stream chunks are never shown in Discord. ``sending`` is set while
+    the edit round talks to Discord (no longer cancellable: the placeholder
+    may already exist); ``send_failed`` stops further placeholder attempts."""
 
-    __slots__ = ("edit_task", "message", "next_edit_at", "shown", "title")
+    __slots__ = (
+        "edit_task",
+        "message",
+        "next_edit_at",
+        "send_failed",
+        "sending",
+        "shown",
+        "title",
+    )
 
     def __init__(self) -> None:
         self.title: str | None = None
@@ -127,6 +138,8 @@ class _StreamState:
         self.message: object | None = None
         self.next_edit_at: float = 0.0
         self.edit_task: asyncio.Task[None] | None = None
+        self.sending: bool = False
+        self.send_failed: bool = False
 
 
 class DiscordBot:
@@ -696,11 +709,10 @@ class DiscordBot:
         text = result.text
         max_parts = _COMMAND_MAX_PARTS
         if result.command == "status" and result.ok:
-            max_parts = 1  # one /status message (capped to _STATUS_MAX)
+            max_parts = 1  # one /status message (capped to _COMMAND_CHUNK_CHARS)
         if result.ok and result.command in _CODE_BLOCK_COMMANDS:
             text = code_block(text)  # aligned columns; errors stay plain
-        limit = _STATUS_MAX if max_parts == 1 else _COMMAND_CHUNK_CHARS
-        for part in split_for_discord(text, limit, max_parts=max_parts):
+        for part in split_for_discord(text, _COMMAND_CHUNK_CHARS, max_parts=max_parts):
             await reply(part)
         return True
 
@@ -838,14 +850,18 @@ class DiscordBot:
             title = route_title(text)
             if title is not None:
                 state.title = title
+        if state.send_failed:
+            return  # one placeholder attempt per run; the final sends fresh
         if state.shown == placeholder(state.title):
             return  # nothing new to show
-        now = self._clock()
         if state.edit_task is None:
-            delay = max(0.0, state.next_edit_at - now)
-            state.edit_task = asyncio.get_running_loop().create_task(
-                self._edit_later(session_id, channel, delay)
-            )
+            self._schedule_edit(session_id, channel, state)
+
+    def _schedule_edit(self, session_id: str, channel_id: int, state: _StreamState) -> None:
+        delay = max(0.0, state.next_edit_at - self._clock())
+        state.edit_task = asyncio.get_running_loop().create_task(
+            self._edit_later(session_id, channel_id, delay)
+        )
 
     async def _edit_later(self, session_id: str, channel_id: int, delay: float) -> None:
         """One coalesced edit round: sleep, resolve the channel, send-or-edit."""
@@ -853,29 +869,47 @@ class DiscordBot:
         state = self._stream.get(session_id)
         if state is None or self._stopping:
             return
+        state.sending = True  # from here on handle_final awaits instead of cancelling
+        try:
+            if not await self._show_placeholder(session_id, channel_id, state):
+                return
+        finally:
+            state.sending = False
+            state.edit_task = None
+        state.next_edit_at = self._clock() + (self._cfg.discord.chunk_ms / 1000)
+        if (
+            not self._stopping
+            and self._stream.get(session_id) is state
+            and placeholder(state.title) != state.shown
+        ):
+            self._schedule_edit(session_id, channel_id, state)  # title changed mid-send
+
+    async def _show_placeholder(
+        self, session_id: str, channel_id: int, state: _StreamState
+    ) -> bool:
+        """Send (first round) or edit the placeholder; False on failure."""
         channel = await self._resolve_channel(channel_id)
         if channel is None:
             self._log.warning("discord stream channel %s vanished for %s", channel_id, session_id)
             self._stream.pop(session_id, None)
-            return
+            return False
         preview = placeholder(state.title)
         if state.message is None:
             try:
                 state.message = await self._client.send_message(channel, preview)
             except Exception as exc:  # noqa: BLE001 — F8: the web stays unaffected
                 self._log.warning("discord stream send failed for %s: %s", session_id, exc)
-                self._stream.pop(session_id, None)
-                return
+                state.send_failed = True  # no retry per chunk; the final sends fresh
+                return False
         elif preview != state.shown:
             try:
                 await self._client.edit_message(state.message, preview)
             except Exception as exc:  # noqa: BLE001 — F8
                 self._log.warning("discord stream edit failed for %s: %s", session_id, exc)
                 self._stream.pop(session_id, None)
-                return
+                return False
         state.shown = preview
-        state.next_edit_at = self._clock() + (self._cfg.discord.chunk_ms / 1000)
-        state.edit_task = None
+        return True
 
     async def _resolve_channel(self, channel_id: int) -> object | None:
         """get_channel-first, fetch-as-fallback; failures -> None (2.8)."""
@@ -898,29 +932,39 @@ class DiscordBot:
     ) -> None:
         """Terminal reply: Discord shows the response only (``meta.response``,
         else the split of ``text``; failed runs as ``⚠️ run failed: …``). The
-        placeholder is edited into the first part, the rest is sent in order.
-        Failures are logged only."""
+        placeholder is edited into the first part, the rest is sent in order
+        (all parts are sent fresh when that edit fails). A placeholder send
+        already in flight is awaited, never cancelled, so it is the message
+        edited. Failures are logged only."""
         rendered = render_final(text, {**(meta or {}), **({"failed": True} if failed else {})})
         channel = self._channel_for(session_id)
         if channel is None:
             self._stream.pop(session_id, None)
             return
         state = self._stream.pop(session_id, None)
-        if state is not None and state.edit_task is not None and not state.edit_task.done():
-            state.edit_task.cancel()
-            try:
-                await state.edit_task
-            except asyncio.CancelledError:
-                pass
+        task = state.edit_task if state is not None else None
+        if task is not None and not task.done():
+            if state.sending:  # Discord may already hold the placeholder: wait for it
+                try:
+                    await asyncio.shield(task)
+                except Exception as exc:  # noqa: BLE001 — F8: the final still goes out
+                    self._log.warning("discord stream round failed for %s: %s", session_id, exc)
+            else:  # still sleeping: nothing sent yet
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
         chars = getattr(self._cfg.discord, "chunk_chars", _ROUTE_CHUNK_CHARS) or _ROUTE_CHUNK_CHARS
-        slices = split_for_discord(rendered, chars)
+        chars = max(_CHUNK_CHARS_MIN, min(chars, _CHUNK_CHARS_MAX))
+        slices = split_for_discord(rendered, chars) or ["(empty reply)"]
         if state is not None and state.message is not None:
             try:
                 await self._client.edit_message(state.message, slices[0])
-            except Exception as exc:  # noqa: BLE001 — F8
+            except Exception as exc:  # noqa: BLE001 — F8: fall through, send every part
                 self._log.warning("discord final edit failed for %s: %s", session_id, exc)
-                return
-            slices = slices[1:]
+            else:
+                slices = slices[1:]
         for piece in slices:
             channel_obj = await self._resolve_channel(channel)
             if channel_obj is None:
