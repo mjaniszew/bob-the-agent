@@ -186,3 +186,20 @@ def test_route_line_follows_its_user_block(page, last) -> None:
     assert turns[1][2] == last, turns
     if turns[0][2:]:
         assert turns[0][2] == last, turns
+
+
+_FALLBACK_AFTER_ROUTE = """() => Array.from(document.querySelectorAll('#chatlog .msg-harness'))
+  .filter(e => e.textContent.includes('routed by fallback rules'))
+  .map(e => (e.previousElementSibling || {className: ''}).className)"""
+
+
+@pytest.mark.parametrize("ui_outputs", [["garbage-not-json"]], indirect=True)
+def test_fallback_notice_from_post_answer(page) -> None:
+    # The router falls back on turn 1, before any SSE stream is open: the
+    # notice comes from the POST answer, right after the route line, once.
+    _turn(page, "hi bob", 1)
+    assert page.locator("#fallback-banner").is_visible()
+    assert page.evaluate(_FALLBACK_AFTER_ROUTE) == ["msg msg-router"]
+    _turn(page, "again", 2)
+    assert page.evaluate(_FALLBACK_AFTER_ROUTE) == ["msg msg-router", "msg msg-router"]
+    shot(page, "ui3-after-fallback")

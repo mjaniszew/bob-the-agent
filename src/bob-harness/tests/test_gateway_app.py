@@ -415,6 +415,22 @@ def test_fallback_banner_marker(tmp_volume: Path, cfg: HarnessConfig) -> None:
         assert len(banners) >= 2  # the R5 ledger-backed transcript banner, both turns
 
 
+def test_chat_json_answer_carries_fallback_flag(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    # The page sources the fallback notice from the POST answer (htmx:
+    # data-fallback, JSON: "fallback"), like the route line.
+    final = [StreamEvent(kind="final", final_text="ok")]
+    app, *_ = make_app(cfg, outputs=["garbage-not-json"], events=final, delay_s=0)
+    with TestClient(app) as client:
+        fell_back = client.post("/api/chat", json={"text": "deploy the server"}, headers=HEADERS)
+        assert fell_back.status_code == 200
+        assert fell_back.json()["fallback"] is True
+    app, *_ = make_app(cfg, events=final, delay_s=0)
+    with TestClient(app) as client:
+        normal = client.post("/api/chat", json={"text": "refactor"}, headers=HEADERS)
+        assert normal.status_code == 200
+        assert normal.json()["fallback"] is False
+
+
 # ----------------------------------------------------------------------
 # Handoff proxy
 # ----------------------------------------------------------------------
