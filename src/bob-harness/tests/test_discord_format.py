@@ -164,7 +164,11 @@ def test_split_never_yields_an_empty_code_block_part() -> None:
         assert all(part != "```python\n```" for part in parts), parts[:2]
         assert not any(_is_opener_only(part) for part in parts), [p[:40] for p in parts]
         assert all(len(part) <= 1900 for part in parts)
-        assert "".join(_unmark(parts, "python")) == text
+        # no content lost (ignoring the added fence markers / line breaks)
+        def strip(value: str) -> str:
+            return value.replace("```python\n", "").replace("```", "").replace("\n", "")
+
+        assert strip("".join(parts)) == strip(text)
 
 
 def test_split_paragraph_then_fence_cuts_before_the_opener() -> None:

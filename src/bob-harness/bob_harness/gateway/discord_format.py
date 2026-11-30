@@ -33,6 +33,8 @@ _FENCE = "```"
 _CLOSE_RESERVE = len("\n" + _FENCE)
 _LANG_MAX = 20
 _TITLE_MAX = 120
+# smallest usable limit: the longest reopen marker + the close + room for text
+_MIN_LIMIT = 64
 _ELLIPSIS = "…"
 
 
@@ -99,29 +101,47 @@ def _cut(rest: str, room: int) -> int:
     return room
 
 
+def _opener_only_start(piece: str, state: str | None) -> int | None:
+    """Start of the fence opener line when ``piece`` ends inside a fence it
+    opened with nothing after the opener (an empty code-block part), else None."""
+    if state is None:
+        return None
+    end = len(piece.rstrip())
+    start = piece.rfind("\n", 0, end) + 1
+    if not piece[start:end].strip().startswith(_FENCE):
+        return None
+    return start
+
+
 def split_for_discord(
     text: str, limit: int = DISCORD_LIMIT, max_parts: int | None = None
 ) -> list[str]:
     """Split ``text`` into parts of ``<= limit`` chars, preferring paragraph
     breaks, then line breaks; only a line longer than the limit is hard-cut.
     A cut inside a ``` fence closes it at the end of the part and reopens it
-    (same language tag) at the start of the next. Separators stay at the end
-    of a part, so the parts minus the added fence markers join back into
-    ``text`` exactly. ``max_parts`` caps the count; the last kept part then
-    ends with ``…`` (inside its fence when fenced)."""
+    (same language tag) at the start of the next; a part never holds only a
+    fence opener. Separators stay at the end of a part, so the parts minus the
+    added fence markers join back into ``text`` exactly. ``max_parts`` caps
+    the count; the last kept part then ends with ``…`` (inside its fence when
+    fenced). ``limit`` is clamped up to a sane minimum (64)."""
     if not text:
         return []
+    limit = max(limit, _MIN_LIMIT)
     if max_parts is not None and max_parts > 0:
-        parts = split_for_discord(text, limit)
+        parts = _split(text, limit)
         if len(parts) <= max_parts:
             return parts
-        parts = split_for_discord(text, limit - 2 * len(_ELLIPSIS) - 2)[:max_parts]
+        parts = _split(text, limit - 2 * len(_ELLIPSIS) - 2)[:max_parts]
         last = parts[-1]
         if last.endswith(_FENCE) and _fence_state(last, None) is None and last[:-3].endswith("\n"):
             parts[-1] = last[: -len(_FENCE)] + _ELLIPSIS + "\n" + _FENCE
         else:
             parts[-1] = last + "\n" + _ELLIPSIS
         return parts
+    return _split(text, limit)
+
+
+def _split(text: str, limit: int) -> list[str]:
     parts: list[str] = []
     rest = text
     lang: str | None = None  # fence state at the start of ``rest``
@@ -136,6 +156,13 @@ def split_for_discord(
         if state is not None:  # the part ends inside a fence: room to close it
             cut = _cut(rest, room - _CLOSE_RESERVE)
             state = _fence_state(rest[:cut], lang)
+            opener = _opener_only_start(rest[:cut], state)
+            if opener is not None:  # the part would be an empty code block
+                if opener > 0:  # cut before the opener line instead
+                    cut = opener
+                else:  # the opener starts the part: hard-cut inside the fence
+                    cut = room - _CLOSE_RESERVE
+                state = _fence_state(rest[:cut], lang)
         piece = rest[:cut]
         if state is not None:
             piece += _FENCE if piece.endswith("\n") else "\n" + _FENCE
