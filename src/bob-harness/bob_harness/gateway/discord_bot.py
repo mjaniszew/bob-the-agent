@@ -738,11 +738,11 @@ class DiscordBot:
         the interaction is never left unanswered."""
         sent = 0
 
-        async def reply(part: str, *, ephemeral: bool = False) -> None:
+        async def reply(part: str) -> None:
             nonlocal sent
             sent += 1
             try:
-                await interaction.followup.send(part, ephemeral=ephemeral)  # type: ignore[attr-defined]
+                await interaction.followup.send(part)  # type: ignore[attr-defined]
             except Exception as exc:  # noqa: BLE001 — F8: Discord drops never crash
                 self._log.warning("discord interaction followup failed: %s", exc)
 
@@ -755,10 +755,13 @@ class DiscordBot:
             getattr(user, "id", "?"),
         )
         if not self.interaction_allowed(interaction):
+            # Defence in depth: the tree callback already refused ephemerally
+            # BEFORE deferring. Here the public defer(thinking=True) has
+            # happened, so Discord would ignore ephemeral=True — say it plainly.
             self._log.info(
                 "discord interaction denied by allowlist: user=%s", getattr(user, "id", "?")
             )
-            await reply("not allowed", ephemeral=True)
+            await reply("not allowed")
             return
         try:
             if channel is None or getattr(channel, "id", None) is None:
