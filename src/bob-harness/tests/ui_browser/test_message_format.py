@@ -138,3 +138,11 @@ def test_failed_run_is_error_block(page) -> None:
     _send(page, "hi")
     page.wait_for_selector("#chatlog .msg-error")
     assert "boom" in page.inner_text("#chatlog .msg-error")
+
+
+@pytest.mark.parametrize("ui_events", [[StreamEvent(kind="final", final_text="  \n")]], indirect=True)
+def test_empty_reply_is_visible(page) -> None:
+    _send(page, "hi")
+    page.wait_for_selector("#chatlog .msg-response", timeout=5000)
+    assert page.inner_text("#chatlog .msg-response .body") == "(empty reply)"
+    assert page.locator("#chatlog .msg-info").count() == 0

@@ -348,3 +348,16 @@ def test_register_accepts_params() -> None:
     )
     (command,) = registry.commands_for("web")
     assert command.params == (Param("text", "what", False),)
+
+
+async def test_session_history_skips_empty_final(cfg) -> None:
+    manager = SessionManager(cfg)
+    session = await manager.get_or_create()
+    await session.append_event("user", {"text": "hi"})
+    await session.append_event(
+        "agent_final",
+        {"text": "", "meta": {"agent": "hermes", "response": "", "info": None, "activity": []}},
+    )
+    await session.append_event("user", {"text": "again"})
+    result = await default_registry().dispatch(f"/session {session.id}", ctx(cfg, manager))
+    assert result.text.split("\n")[1:] == ["[you] hi", "[you] again"]

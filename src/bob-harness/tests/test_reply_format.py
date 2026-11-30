@@ -109,3 +109,27 @@ def test_closed_resume_line_absorbs_nothing() -> None:
     result = split_reply(text)
     assert result.activity == ["↻ Resumed session X1 (1 user message, 2 total messages)"]
     assert result.response == "(aside) answer"
+
+
+def test_quoted_resume_help_followed_by_prose_is_not_split() -> None:
+    text = "When done, hermes prints:\nResume this session with:\nand then the command lines."
+    assert split_reply(text) == SplitReply(text, None, [])
+
+
+def test_last_resume_help_is_the_footer() -> None:
+    body = "hermes prints:\nResume this session with:\nand then the command lines."
+    result = split_reply(f"{body}\n{FOOTER}")
+    assert result.response == body
+    assert result.info == FOOTER
+
+
+def test_trailing_blank_lines_before_footer_scan() -> None:
+    footer = "Session:        X1\nDuration:       9s\nMessages:       2 (1 user, 0 tool calls)"
+    result = split_reply(f"answer line\n{footer}\n\n  \n")
+    assert result.response == "answer line"
+    assert result.info == footer
+
+
+def test_response_keeps_first_line_indentation() -> None:
+    body = "    indented code\n  more\n\ntext"
+    assert split_reply(f"\n\n{body}  \n\n{FOOTER}").response == body
