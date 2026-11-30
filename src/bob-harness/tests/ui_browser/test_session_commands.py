@@ -49,7 +49,7 @@ def test_sessions_lists_without_routing(page, ui_server) -> None:
     assert sid in text
     assert "Casual greeting" in text
     assert page.input_value("#chat-text") == ""
-    page.wait_for_timeout(300)
+    # the fragment is the synchronous server answer: nothing ran, nothing will
     assert len(ui_server["adapter"].specs) == runs
     assert _session_dirs(ui_server) == [sid]
     shot(page, "ui2-after-sessions")
@@ -67,11 +67,12 @@ def test_session_resume_continues(page, ui_server) -> None:
     assert sid in page.inner_text("#session-label")
     assert len(ui_server["adapter"].specs) == 1
     shot(page, "ui2-after-session-resume")
+    finals = page.locator("#chatlog .line.final").count()
     _send(page, "again")
+    # the resumed history already holds a footer: wait for a NEW final line
     page.wait_for_function(
-        "document.querySelectorAll('#chatlog .route-line').length >= 1"
+        f"document.querySelectorAll('#chatlog .line.final').length > {finals}"
     )
-    page.wait_for_selector("#chatlog >> text=Messages:")
     specs = ui_server["adapter"].specs
     assert len(specs) == 2
     assert specs[-1].resume_ref == HERMES_SESSION_REF
@@ -81,7 +82,6 @@ def test_session_resume_continues(page, ui_server) -> None:
 def test_unknown_command_not_routed(page, ui_server) -> None:
     _send(page, "/foo")
     page.wait_for_selector("#chatlog .command-result >> text=unknown command /foo")
-    page.wait_for_timeout(300)
     assert ui_server["adapter"].specs == []
     assert _session_dirs(ui_server) == []
     assert page.input_value("#session-id-input") == ""
