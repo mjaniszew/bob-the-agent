@@ -1,6 +1,8 @@
 """split_reply: hermes reply -> user response / technical info / activity."""
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from bob_harness.gateway.reply_format import SplitReply, split_reply
@@ -74,3 +76,36 @@ def test_multiline_response_kept_verbatim() -> None:
 @pytest.mark.parametrize("text", ["", "   \n  "])
 def test_empty(text: str) -> None:
     assert split_reply(text) == SplitReply("", None, [])
+
+
+_FIXTURES = Path(__file__).parent / "fixtures"
+WRAPPED_RESUME = (
+    '↻ Resumed session 20261130_212004_fd251f "Friendly greeting to Bob"'
+    " (1 user message, 2 total messages)"
+)
+
+
+def test_wrapped_resume_line_fixture_is_one_activity_entry() -> None:
+    # Live hermes output wraps the long "↻ Resumed session" line: the
+    # continuation must not leak into the response.
+    text = (_FIXTURES / "hermes-resume-wrapped.txt").read_text(encoding="utf-8")
+    result = split_reply(text)
+    assert result.activity == [WRAPPED_RESUME]
+    assert result.response == 'Your first message was: "hi bob"'
+    assert result.info is not None and result.info.startswith("Resume this session with:")
+    assert result.info.endswith("Messages:       4 (2 user, 0 tool calls)")
+
+
+def test_wrapped_resume_line_over_three_lines() -> None:
+    text = "↻ Resumed session X1 (1\nuser message,\n2 total\nmessages)\nOK"
+    result = split_reply(text)
+    # at most 3 lines are absorbed even if the parenthesis never closes
+    assert result.activity == ["↻ Resumed session X1 (1 user message, 2 total"]
+    assert result.response == "messages)\nOK"
+
+
+def test_closed_resume_line_absorbs_nothing() -> None:
+    text = "↻ Resumed session X1 (1 user message, 2 total messages)\n(aside) answer"
+    result = split_reply(text)
+    assert result.activity == ["↻ Resumed session X1 (1 user message, 2 total messages)"]
+    assert result.response == "(aside) answer"
