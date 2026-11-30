@@ -109,15 +109,13 @@ Reply = Callable[[str], Awaitable[None]]
 
 class _InteractionAsMessage:
     """Message-shaped view of an interaction for :meth:`DiscordBot.is_allowed`:
-    ``author`` = ``interaction.user``; ``member`` = that user when it carries
-    roles (guild Member), else None (DM) — so the R-6 rules are not duplicated."""
+    ``author`` = ``interaction.user`` (a guild Member with ``.roles`` or a DM
+    User), exactly like ``discord.Message.author`` — one R-6 rule for both."""
 
-    __slots__ = ("author", "channel", "member")
+    __slots__ = ("author", "channel")
 
     def __init__(self, interaction: object) -> None:
-        user = getattr(interaction, "user", None)
-        self.author = user
-        self.member = user if hasattr(user, "roles") else None
+        self.author = getattr(interaction, "user", None)
         self.channel = getattr(interaction, "channel", None)
 
 
@@ -259,8 +257,10 @@ class DiscordBot:
 
     def is_allowed(self, message: object) -> bool:
         """R-6 semantics: other bots always denied; user-id check always runs;
-        roles only when a real member object is present (DM -> honest INFO
-        note + denial unless the user id matched)."""
+        roles come from ``message.author.roles`` — a guild author is a
+        ``discord.Member`` (``discord.Message`` has no ``.member``); a DM
+        author is a role-less ``discord.User`` (honest INFO note + denial
+        unless the user id matched)."""
         author = getattr(message, "author", None)
         if author is not None and getattr(author, "bot", False):
             return False
@@ -269,12 +269,12 @@ class DiscordBot:
             return True
         if str(getattr(author, "id", "")) in users:
             return True
-        member = getattr(message, "member", None)
-        if member is not None:
-            return any(str(role.id) in roles for role in member.roles)
+        author_roles = getattr(author, "roles", None)
+        if author_roles is not None:
+            return any(str(role.id) in roles for role in author_roles)
         if roles:
             self._log.info(
-                "role allowlist configured but no member object (DM) — user-id allowlist only"
+                "role allowlist configured but author has no roles (DM) — user-id allowlist only"
             )
         return False
 
