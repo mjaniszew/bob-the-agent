@@ -22,6 +22,8 @@ _SESSION_ID_RE = re.compile(r"[A-Z2-7]{8}")
 _SESSIONS_SHOWN = 20
 _HISTORY_KINDS = frozenset({"user", "router", "agent_final"})
 _UNTITLED = "(untitled)"
+# straight and typographic quotes (phones and Discord autocorrect "" to “”)
+_QUOTES = "\"'\u201c\u201d\u2018\u2019"
 
 
 def _read_meta(path: Path) -> dict | None:
@@ -108,7 +110,7 @@ def _render_event(event: dict) -> str:
 
 
 async def _session(ctx: CommandContext, args: str) -> CommandResult:
-    raw = args.strip().strip("\"'").strip()
+    raw = args.strip().strip(_QUOTES).strip()
     if not raw:
         return CommandResult(text='usage: /session "<id>"', ok=False)
     session_id = raw.upper()
