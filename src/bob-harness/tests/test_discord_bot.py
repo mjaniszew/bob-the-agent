@@ -1159,3 +1159,44 @@ async def test_message_command_logs_surface_line(
     messages = [record.getMessage() for record in caplog.records]
     assert "command /help surface=discord ok=True" in messages
     assert "command /foo surface=discord ok=False" in messages
+
+
+_HERMES_FOOTER = (
+    "Resume this session with:\n"
+    "  hermes --resume 20261130_152549_924281 -p simple\n"
+    "Session:        20261130_152549_924281\n"
+    "Messages:       2 (1 user, 0 tool calls)"
+)
+
+
+async def test_discord_final_carries_response_info_split(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # UI improvement 3 parity: a Discord-run final persists the same
+    # response/info split as a web run (the web UI replays it), while the
+    # text sent to Discord stays the full, unchanged reply.
+    final_text = f"Yo!\n{_HERMES_FOOTER}"
+    bot, bus, manager, _adapter, client = await _make_bot(
+        cfg,
+        monkeypatch,
+        [StreamEvent(kind="final", final_text=final_text)],
+        outputs=[{"agent": "hermes", "task_title": "greet"}],
+        delay_s=0.01,
+    )
+    probe = bus.subscribe("split-probe")
+    dm = client.dm(8810)
+    await bot.on_message(make_message(client, "hi", channel=dm, user=FakeUser(8811, "kev")))
+    await bot.wait_turns()
+    await settle(1.0)
+    session = await manager.get_or_create(channel_handle=f"discord:{dm.id}")
+    finals = [r for r in transcript_records(cfg, session.id) if r.get("kind") == "agent_final"]
+    assert finals[-1]["data"]["text"] == final_text
+    meta = finals[-1]["data"]["meta"]
+    assert meta["response"] == "Yo!"
+    assert meta["info"] == _HERMES_FOOTER
+    assert meta["activity"] == []
+    assert client.edits and client.edits[-1][1] == final_text
+    bus_finals = [p for topic, p in drain_probe(probe) if topic == "reply.final"]
+    assert bus_finals and bus_finals[-1]["text"] == final_text
+    assert bus_finals[-1]["meta"]["response"] == "Yo!"
+    assert bus_finals[-1]["meta"]["info"] == _HERMES_FOOTER
