@@ -66,6 +66,8 @@ PAGE: str = """<!DOCTYPE html>
   .line.router { color: #0b57a4; }
   .line.system { color: #b45309; }
   .line.final { color: #11693e; }
+  .line.user { color: #1b1b1f; font-weight: 600; }
+  .line.error { color: #b91c1c; }
   .muted { color: #666; font-size: 12px; }
 </style>
 </head>
@@ -141,6 +143,25 @@ PAGE: str = """<!DOCTYPE html>
 
   function setStatus(text) { el("stream-status").textContent = "stream: " + text; }
 
+  // Improvement 1: clear the field on every send. htmx 2 has already
+  // collected the form values when htmx:beforeRequest fires, so the request
+  // still carries the text. The sent text is kept for restoreUnsent().
+  var lastSent = "";
+  el("chat-form").addEventListener("htmx:beforeRequest", function () {
+    var input = el("chat-text");
+    lastSent = input.value;
+    appendLine("user", "[you] " + lastSent);
+    el("chat-text").value = "";
+    input.focus();
+  });
+
+  // A failed send must never lose the message: put it back unless the user
+  // already started typing a new one.
+  function restoreUnsent() {
+    var input = el("chat-text");
+    if (!input.value && lastSent) { input.value = lastSent; }
+  }
+
   function openStream(sid) {
     if (evtSource) { evtSource.close(); evtSource = null; }
     if (!sid) { setStatus("off"); return; }
@@ -197,11 +218,13 @@ PAGE: str = """<!DOCTYPE html>
     if (xhr.status === 401) {
       sessionStorage.removeItem("bob_harness_key");
       appendLine("error", "unauthorized: asking again for the key");
+      restoreUnsent();
       askKey();
       return;
     }
     if (detail.successful === false) {
       appendLine("error", "request failed: " + xhr.status);
+      restoreUnsent();
       return;
     }
     var sid = null;
