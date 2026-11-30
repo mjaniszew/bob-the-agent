@@ -692,3 +692,131 @@ async def test_stream_preview_capped_to_discord_limit(
     assert all(len(text) <= 1900 for text in shown)
     assert shown[-1].endswith("END") and shown[-1].startswith("…")
     assert sid in bot._stream, "stream must stay alive (no failed edit)"
+
+
+# ----------------------------------------------------------------------
+# UI2 Task 2.6: harness command layer on Discord + /session channel rebinding
+# ----------------------------------------------------------------------
+
+
+async def _web_session(manager: SessionManager, *, title: str = "Web chat") -> object:
+    """A finished web-origin session (idle, one hermes ref) to resume from Discord."""
+    session = await manager.get_or_create(title=title)
+    await session.append_event("user", {"text": "hi bob", "source": "web"})
+    await manager.move(session, "routing")
+    await manager.move(session, "agent_running")
+    await manager.move(session, "relaying")
+    await manager.move(session, "idle")
+    await session.set_agent_ref("hermes", "hermes-ref-web-1")
+    return session
+
+
+async def test_sessions_command_lists_without_routing(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, adapter, client = await _make_bot(cfg, monkeypatch, delay_s=0.0)
+    chan = client.channels[5100]
+    await _web_session(manager)
+    await bot.on_message(make_message(client, "/sessions", channel=chan, user=FakeUser(5101)))
+    await settle(0.001)
+    assert any("sessions (newest first)" in text for text in client.sent_to[chan.id])
+    assert adapter.specs == []  # never routed / no agent run
+    assert bot.turn_tasks == ()
+
+
+async def test_session_command_rebinds_channel_and_continues(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, adapter, client = await _make_bot(
+        cfg, monkeypatch, outputs=[{"agent": "hermes", "task_title": "continue"}], delay_s=0.0
+    )
+    chan = client.channels[5100]
+    own = await _guild_turn(bot, client, 5100, 5101, "channel's own conversation")
+    target = await _web_session(manager)
+    dirs_before = session_dir_count(manager)
+    await bot.on_message(
+        make_message(client, f'/session "{target.id}"', channel=chan, user=FakeUser(5101))
+    )
+    assert client.sent_to[chan.id][-1].startswith(f"resumed session {target.id}")
+    bound = manager.find_by_channel("discord:5100")
+    assert bound is not None and bound.id == target.id
+    assert (await manager.get_or_create(own.id)).channel is None
+    assert bot._session_channels[target.id] == chan.id
+    await _guild_turn(bot, client, 5100, 5101, "and one more thing")
+    assert session_dir_count(manager) == dirs_before  # no new session
+    assert adapter.specs[-1].resume_ref == "hermes-ref-web-1"
+    users = [r for r in transcript_records(cfg, target.id) if r.get("kind") == "user"]
+    assert users[-1]["data"]["text"] == "and one more thing"
+
+
+async def test_session_command_refuses_busy_target(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, adapter, client = await _make_bot(cfg, monkeypatch, delay_s=0.0)
+    chan = client.channels[5100]
+    target = await manager.get_or_create(title="Long run")
+    await manager.move(target, "routing")
+    await manager.move(target, "agent_running")
+    await bot.on_message(
+        make_message(client, f"/session {target.id}", channel=chan, user=FakeUser(5101))
+    )
+    assert client.sent_to[chan.id][-1] == "busy (agent_running) — try again when the run finishes"
+    assert manager.find_by_channel("discord:5100") is None
+    assert target.channel is None
+    assert adapter.specs == []
+
+
+async def test_session_command_refuses_busy_current(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, _adapter, client = await _make_bot(cfg, monkeypatch, delay_s=0.0)
+    chan = client.channels[5100]
+    own = await _guild_turn(bot, client, 5100, 5101, "start")
+    await manager.move(own, "routing")  # simulate a turn in flight
+    target = await _web_session(manager)
+    await bot.on_message(
+        make_message(client, f"/session {target.id}", channel=chan, user=FakeUser(5101))
+    )
+    assert client.sent_to[chan.id][-1] == "busy (routing) — try again when the run finishes"
+    assert manager.find_by_channel("discord:5100").id == own.id
+    assert target.channel is None
+
+
+async def test_unknown_command_not_routed(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, adapter, client = await _make_bot(cfg, monkeypatch, delay_s=0.0)
+    chan = client.channels[5100]
+    await bot.on_message(make_message(client, "/foo", channel=chan, user=FakeUser(5101)))
+    await settle(0.001)
+    assert client.sent_to[chan.id] == ["unknown command /foo — try /help"]
+    assert adapter.specs == []
+    assert session_dir_count(manager) == 0
+
+
+async def test_help_lists_discord_commands(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, _manager, adapter, client = await _make_bot(cfg, monkeypatch, delay_s=0.0)
+    chan = client.channels[5100]
+    await bot.on_message(make_message(client, "/help", channel=chan, user=FakeUser(5101)))
+    reply = "\n".join(client.sent_to[chan.id])
+    assert "/new" in reply and "/status" in reply and "/sessions" in reply
+    assert adapter.specs == []
+
+
+async def test_long_session_output_split_max_three(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, _adapter, client = await _make_bot(cfg, monkeypatch, delay_s=0.0)
+    chan = client.channels[5100]
+    target = await manager.get_or_create(title="Wordy")
+    for index in range(6):
+        await target.append_event("user", {"text": f"{index}" + "x" * 1500})
+    await bot.on_message(
+        make_message(client, f"/session {target.id}", channel=chan, user=FakeUser(5101))
+    )
+    sends = client.sent_to[chan.id]
+    assert 2 <= len(sends) <= 3
+    assert all(len(text) <= 1900 for text in sends)
+    assert sends[0].startswith(f"resumed session {target.id}")
