@@ -611,7 +611,9 @@ class DiscordBot:
             await self._send(channel, f"{label}: {exc}")
             return
         if result is None:  # parse said command-shaped; registry disagreed
-            await self._handle_chat(message)
+            # Command-shaped text is never routed to an agent.
+            self._log.warning("discord command not handled by the registry: %.40r", text)
+            await self._send(channel, "command failed: not handled")
             return
         await self._apply_command(message, result, current)
 
