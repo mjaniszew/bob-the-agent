@@ -57,6 +57,7 @@ from bob_harness.commands import (
 )
 from bob_harness.config import HarnessConfig
 from bob_harness.errors import SessionFSMError
+from bob_harness.gateway.reply_format import with_split
 from bob_harness.memory import MemoryEngine
 from bob_harness.persist import read_jsonl
 from bob_harness.router import Route, RouterBrain, resolve_run_profile
@@ -450,6 +451,9 @@ class DiscordBot:
             }
             if failed:
                 meta["failed"] = True
+            # UI improvement 3 parity: persist the same split as a web run
+            # (the text sent to Discord stays the full final_text).
+            meta = with_split(meta, final_text)
             await self._bus.publish(
                 "reply.final", {"session_id": session.id, "text": final_text, "meta": meta}
             )

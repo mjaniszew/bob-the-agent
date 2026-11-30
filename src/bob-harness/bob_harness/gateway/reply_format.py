@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-__all__ = ["SplitReply", "split_reply"]
+__all__ = ["SplitReply", "split_reply", "with_split"]
 
 _RESUME_HELP_RE = re.compile(r"^\s*Resume this session with:\s*$")
 _FOOTER_KEY_RE = re.compile(r"^(Session|Title|Duration|Messages):\s")
@@ -104,3 +104,14 @@ def split_reply(text: str) -> SplitReply:
     # and the internal formatting stay.
     response = "\n".join(_trim_blank_lines(kept)).rstrip()
     return SplitReply(response=response, info=info or None, activity=activity)
+
+
+def with_split(meta: dict, text: str) -> dict:
+    """Add the ``response``/``info``/``activity`` split of an agent reply to
+    a ``reply.final`` / ``agent_final`` meta (web and Discord runs alike).
+    ``text`` itself stays untouched (Discord and other consumers send it
+    verbatim); failed finals and already-split metas are returned as-is."""
+    if meta.get("failed") or "response" in meta:
+        return meta
+    parts = split_reply(text)
+    return {**meta, "response": parts.response, "info": parts.info, "activity": parts.activity}
