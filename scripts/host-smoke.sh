@@ -106,8 +106,11 @@ done
 # Search the FULL logs (grep of a few thousand lines is cheap) instead of a
 # tail window.
 MARKER='starting bob-harness (python -m bob_harness.supervisor)'
-if docker compose logs agent 2>/dev/null | grep -qF "$MARKER" \
-  || docker logs bob-the-agent 2>/dev/null | grep -qF "$MARKER"; then
+# NOTE: no `grep -q` here: it exits on the first match, docker logs then dies
+# of SIGPIPE (rc 141) and `set -o pipefail` turns the hit into a miss once the
+# logs outgrow the pipe buffer. Let grep consume the whole stream instead.
+if docker compose logs agent 2>/dev/null | grep -F "$MARKER" >/dev/null \
+  || docker logs bob-the-agent 2>/dev/null | grep -F "$MARKER" >/dev/null; then
   pass "4/6" "container logs contain '${MARKER}'"
 else
   fail "4/6" "container logs contain '${MARKER}'" \
