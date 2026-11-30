@@ -1,8 +1,9 @@
 """Browser tests: harness commands on the web page (UI improvement 2).
 
 The server answers a command with a ``.command-result`` fragment; the page JS
-only applies its intents (``data-session-id`` pins, ``data-new-session``
-unpins). Nothing here may reach the router or the adapter.
+renders it as a ``[harness]`` (ok) / ``[error]`` block and applies its intents
+(``data-session-id`` pins, ``data-new-session`` unpins). Nothing here may
+reach the router or the adapter.
 """
 
 import pytest
@@ -22,7 +23,7 @@ def _first_turn(page) -> str:
     _send(page, "hi bob")
     page.wait_for_selector("#chatlog >> text=Messages:")
     # the final lands one adapter delay after the footer chunk
-    page.wait_for_selector("#chatlog .line.final")
+    page.wait_for_selector("#chatlog .msg-response")
     sid = page.input_value("#session-id-input")
     assert sid
     return sid
@@ -44,7 +45,7 @@ def test_sessions_lists_without_routing(page, ui_server) -> None:
     _reload(page)
     runs = len(ui_server["adapter"].specs)
     _send(page, "/sessions")
-    result = page.wait_for_selector("#chatlog .command-result")
+    result = page.wait_for_selector("#chatlog .msg-harness")
     text = result.inner_text()
     assert sid in text
     assert "Casual greeting" in text
@@ -60,18 +61,19 @@ def test_session_resume_continues(page, ui_server) -> None:
     _reload(page)
     assert page.input_value("#session-id-input") == ""
     _send(page, f'/session "{sid}"')
-    page.wait_for_selector(f"#chatlog .command-result >> text=resumed session {sid}")
+    page.wait_for_selector(f"#chatlog .msg-harness >> text=resumed session {sid}")
     page.wait_for_function(
         f"document.getElementById('session-id-input').value === '{sid}'"
     )
     assert sid in page.inner_text("#session-label")
     assert len(ui_server["adapter"].specs) == 1
     shot(page, "ui2-after-session-resume")
-    finals = page.locator("#chatlog .line.final").count()
+    page.wait_for_selector("#chatlog .msg-response")  # replayed history landed
+    finals = page.locator("#chatlog .msg-response").count()
     _send(page, "again")
     # the resumed history already holds a footer: wait for a NEW final line
     page.wait_for_function(
-        f"document.querySelectorAll('#chatlog .line.final').length > {finals}"
+        f"document.querySelectorAll('#chatlog .msg-response').length > {finals}"
     )
     specs = ui_server["adapter"].specs
     assert len(specs) == 2
@@ -81,7 +83,7 @@ def test_session_resume_continues(page, ui_server) -> None:
 
 def test_unknown_command_not_routed(page, ui_server) -> None:
     _send(page, "/foo")
-    page.wait_for_selector("#chatlog .command-result >> text=unknown command /foo")
+    page.wait_for_selector("#chatlog .msg-error >> text=unknown command /foo")
     assert ui_server["adapter"].specs == []
     assert _session_dirs(ui_server) == []
     assert page.input_value("#session-id-input") == ""
@@ -90,7 +92,7 @@ def test_unknown_command_not_routed(page, ui_server) -> None:
 def test_new_unpins(page, ui_server) -> None:
     first = _first_turn(page)
     _send(page, "/new")
-    page.wait_for_selector("#chatlog .command-result >> text=new conversation")
+    page.wait_for_selector("#chatlog .msg-harness >> text=new conversation")
     page.wait_for_function("document.getElementById('session-id-input').value === ''")
     assert page.inner_text("#session-label") == "no session yet"
     assert page.inner_text("#stream-status") == "stream: off"
@@ -101,7 +103,7 @@ def test_new_unpins(page, ui_server) -> None:
     )
     second = page.input_value("#session-id-input")
     page.wait_for_function(
-        "document.querySelectorAll('#chatlog .line.final').length >= 2"
+        "document.querySelectorAll('#chatlog .msg-response').length >= 2"
     )
     assert sorted([first, second]) == _session_dirs(ui_server)
     assert len(ui_server["adapter"].specs) == 2
@@ -110,7 +112,9 @@ def test_new_unpins(page, ui_server) -> None:
 
 def test_path_text_still_routed(page, ui_server) -> None:
     _send(page, "/etc/hosts — what is this?")
-    page.wait_for_selector("#chatlog .route-line")
-    assert page.query_selector("#chatlog .command-result") is None
+    page.wait_for_selector("#chatlog .msg-router")
+    # no command result block (only the sign-in notice is a harness block)
+    blocks = page.locator("#chatlog .msg-harness, #chatlog .msg-error").all_inner_texts()
+    assert [text for text in blocks if "signed in: cookie issued" not in text] == []
     page.wait_for_selector("#chatlog >> text=Messages:")
     assert len(ui_server["adapter"].specs) == 1

@@ -17,7 +17,7 @@ def test_page_markers() -> None:
     for marker in (
         'hx-post="/api/chat"',
         'hx-target="#chatlog"',
-        'hx-swap="beforeend"',
+        'hx-swap="none"',
         'hx-get="/api/sessions"',
         'hx-get="/materials"',
         'hx-trigger="load, every 5s"',
@@ -121,3 +121,8 @@ def test_input_clear_hooks_present() -> None:
 def test_command_result_hooks_present() -> None:
     assert "data-new-session" in PAGE
     assert ".command-result" in PAGE
+
+
+def test_renderer_markers() -> None:
+    for needle in ("function renderMsg(", "msg-response", "msg-info", "meta.response", "meta.info", "[response]", "[info]"):
+        assert needle in PAGE

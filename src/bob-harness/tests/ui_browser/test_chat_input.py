@@ -26,7 +26,7 @@ def test_input_cleared_on_every_send(page) -> None:
     _send(page, "first")
     page.wait_for_selector("#chatlog >> text=Messages:")
     _send(page, "second")
-    page.wait_for_function("document.querySelectorAll('#chatlog .route-line, #chatlog .router').length >= 2")
+    page.wait_for_function("document.querySelectorAll('#chatlog .msg-router').length >= 2")
     assert page.input_value("#chat-text") == ""
 
 
