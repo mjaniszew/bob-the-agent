@@ -2,7 +2,7 @@
 2.7, 5.2, 5.3 and 7.2; DECISIONS.md D6/D8; plan phase R6).
 
 :func:`create_app(cfg, bus, manager, *, router_brain=None, adapters=None,
-test_limiter=None, taskloop_=None, scheduler_=None)` wires:
+test_limiter=None, taskloop_=None, scheduler_=None, commands_=None)` wires:
 
 - **Auth (D6/5.2)** — ``X-API-Key`` (``hmac.compare_digest`` against
   ``cfg.api_key``; ``401`` + ``WWW-Authenticate: APIKey``) AND a signed
@@ -73,6 +73,7 @@ from yaml import safe_load as yaml_safe_load
 from bob_harness.adapters import get as registry_get
 from bob_harness.adapters.base import AgentRun, RunSpec
 from bob_harness.bus import Bus
+from bob_harness.commands import CommandContext, CommandRegistry, CommandResult, default_registry
 from bob_harness.config import HarnessConfig
 from bob_harness.errors import SessionFSMError
 from bob_harness.gateway.ui import render_page
@@ -191,6 +192,38 @@ class AnswerIn(BaseModel):
     text: str
 
 
+def _command_response(
+    request: Request, result: CommandResult, raw_session_id: str | None
+) -> Response:
+    """Answer a harness command: JSON, or for htmx a ``.command-result``
+    fragment whose data attributes carry the intents the page applies
+    (``data-session-id`` to pin, ``data-new-session`` to unpin)."""
+    session_id = result.switch_session or (None if result.new_session else raw_session_id)
+    if request.headers.get("hx-request"):
+        attrs = {
+            "data-command": result.command or "",
+            "data-ok": str(result.ok).lower(),
+            "data-session-id": session_id or "",
+            "data-new-session": str(result.new_session).lower(),
+        }
+        rendered = "".join(
+            f' {name}="{html.escape(value, quote=True)}"' for name, value in attrs.items()
+        )
+        return HTMLResponse(
+            f'<div class="command-result"{rendered}><pre>{html.escape(result.text)}</pre></div>'
+        )
+    return JSONResponse(
+        {
+            "command": result.command,
+            "ok": result.ok,
+            "text": result.text,
+            "session_id": session_id,
+            "new_session": result.new_session,
+            "data": result.data,
+        }
+    )
+
+
 def create_app(
     cfg: HarnessConfig,
     bus: Bus,
@@ -205,6 +238,7 @@ def create_app(
     test_limiter: Limiter | None = None,
     taskloop_: object | None = None,
     scheduler_: object | None = None,
+    commands_: CommandRegistry | None = None,
 ) -> FastAPI:
     """Build the full R6 gateway over the shared ``cfg``/``bus``/``manager``.
 
@@ -221,13 +255,16 @@ def create_app(
     ``/api/schedule`` routes the same way ``taskloop_`` wires
     ``POST /api/tasks/answer``; with ``None`` the schedule routes answer
     503 ``scheduler not wired`` (``/materials`` still carries its empty
-    ``schedule_jobs`` list).
+    ``schedule_jobs`` list). ``commands_`` injects the harness command
+    registry consulted by ``POST /api/chat`` (default
+    :func:`~bob_harness.commands.default_registry`).
     """
     limiter = test_limiter if test_limiter is not None else Limiter(key_func=get_remote_address)
     brain = router_brain if router_brain is not None else RouterBrain(cfg, bus=bus)
     api_key = cfg.api_key
     cookie_value = _session_cookie_value(api_key)
     task_store = TaskStore(cfg)
+    commands = commands_ if commands_ is not None else default_registry()
 
     app = FastAPI(title="bob-harness-gateway")
     app.state.limiter = limiter
@@ -471,7 +508,9 @@ def create_app(
     @app.post("/api/chat", dependencies=[Depends(require_auth)])
     @limiter.limit(lambda: f"{cfg.rate_limit.per_minute}/minute")
     async def chat(request: Request) -> Response:
-        """One chat turn: auth -> id guard -> get_or_create -> route_async ->
+        """One chat turn: auth -> id guard -> harness command dispatch (a
+        command is answered directly: no session, no router, no adapter) ->
+        get_or_create -> route_async ->
         route line (+ fallback marker) -> spawn the adapter run task; the run
         streams via ``GET /api/chat/stream``. htmx callers receive a route-line
         fragment carrying ``data-session-id``; regular callers the JSON."""
@@ -495,6 +534,15 @@ def create_app(
 
         if raw_session_id is not None and _ID_GUARD.fullmatch(raw_session_id) is None:
             raise _not_found()
+        command_result = await commands.dispatch(
+            text,
+            CommandContext(
+                cfg=cfg, manager=manager, surface="web", current_session_id=raw_session_id
+            ),
+        )
+        if command_result is not None:
+            _LOG.info("command /%s surface=web ok=%s", command_result.command, command_result.ok)
+            return _command_response(request, command_result, raw_session_id)
         try:
             session = await manager.get_or_create(raw_session_id, channel_handle=None)
         except ValueError as exc:
