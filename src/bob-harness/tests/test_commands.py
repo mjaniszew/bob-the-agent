@@ -1,0 +1,204 @@
+"""Harness command layer: parsing, dispatch, builtins (never routed to agents)."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from bob_harness.commands import (
+    CommandContext,
+    CommandRegistry,
+    CommandResult,
+    default_registry,
+)
+from bob_harness.config import HarnessConfig
+from bob_harness.session_manager import SessionManager
+
+
+def ctx(
+    cfg: HarnessConfig,
+    manager: SessionManager,
+    surface: str = "web",
+    current: str | None = None,
+) -> CommandContext:
+    return CommandContext(cfg=cfg, manager=manager, surface=surface, current_session_id=current)
+
+
+async def make_session(
+    manager: SessionManager, title: str, *, channel: str | None = None, text: str = "hi"
+) -> str:
+    session = await manager.get_or_create(channel_handle=channel)
+    session.rename(title)
+    await session.append_event("user", {"text": text})
+    await session.append_event("router", {"agent": "hermes", "task_title": title})
+    await session.append_event(
+        "agent_final", {"text": f"reply to {text}", "meta": {"agent": "hermes"}}
+    )
+    return session.id
+
+
+def set_updated(manager: SessionManager, sid: str, updated: str) -> None:
+    """Pin meta ``updated`` (seconds-precision stamps tie within one test)."""
+    meta_path = manager.sessions_root / sid / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["updated"] = updated
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+
+@pytest.mark.parametrize("text", ["hello", "/etc/hosts what is this", "  ", "/", "//x", "/9abc"])
+async def test_not_command_shaped_returns_none(cfg, text) -> None:
+    assert await default_registry().dispatch(text, ctx(cfg, SessionManager(cfg))) is None
+
+
+async def test_unknown_command_is_error_not_routed(cfg) -> None:
+    result = await default_registry().dispatch("/foo bar", ctx(cfg, SessionManager(cfg)))
+    assert result is not None and result.ok is False
+    assert "unknown command /foo" in result.text and "/help" in result.text
+
+
+async def test_command_name_is_case_insensitive(cfg) -> None:
+    result = await default_registry().dispatch("/HELP", ctx(cfg, SessionManager(cfg)))
+    assert result is not None and result.ok and result.command == "help"
+
+
+async def test_help_lists_surface_commands(cfg) -> None:
+    web = await default_registry().dispatch("/help", ctx(cfg, SessionManager(cfg), "web"))
+    term = await default_registry().dispatch("/help", ctx(cfg, SessionManager(cfg), "terminal"))
+    for name in ("/help", "/sessions", "/session", "/new", "/status"):
+        assert name in web.text
+    assert "/new" not in term.text  # not available in the terminal
+
+
+async def test_surface_restriction(cfg) -> None:
+    result = await default_registry().dispatch("/new", ctx(cfg, SessionManager(cfg), "terminal"))
+    assert result.ok is False and "not available in terminal" in result.text
+
+
+async def test_sessions_lists_newest_first_and_marks_current(cfg) -> None:
+    manager = SessionManager(cfg)
+    older = await make_session(manager, "Older chat")
+    newer = await make_session(manager, "Newer chat", channel="discord:42")
+    set_updated(manager, older, "2026-11-30T14:02:00Z")
+    set_updated(manager, newer, "2026-11-30T15:25:00Z")
+    result = await default_registry().dispatch("/sessions", ctx(cfg, manager, current=older))
+    lines = result.text.splitlines()
+    assert result.ok and lines[0].startswith("sessions (newest first)")
+    assert lines[1].startswith("  " + newer)
+    assert "2026-11-30 15:25" in lines[1] and "discord" in lines[1] and "Newer chat" in lines[1]
+    assert lines[2].startswith("* " + older) and "web" in lines[2] and "Older chat" in lines[2]
+    assert [row["session_id"] for row in result.data["sessions"]] == [newer, older]
+    assert [row["origin"] for row in result.data["sessions"]] == ["discord", "web"]
+
+
+async def test_sessions_skips_archived(cfg) -> None:
+    manager = SessionManager(cfg)
+    kept = await make_session(manager, "kept")
+    gone = await make_session(manager, "gone")
+    meta_path = manager.sessions_root / gone / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["archived"] = True
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    result = await default_registry().dispatch("/sessions", ctx(cfg, manager))
+    assert [row["session_id"] for row in result.data["sessions"]] == [kept]
+    assert gone not in result.text
+
+
+async def test_sessions_empty(cfg) -> None:
+    result = await default_registry().dispatch("/sessions", ctx(cfg, SessionManager(cfg)))
+    assert result.ok and result.text == "no sessions yet"
+
+
+async def test_sessions_caps_at_20(cfg) -> None:
+    manager = SessionManager(cfg)
+    for index in range(22):
+        await make_session(manager, f"chat {index}")
+    result = await default_registry().dispatch("/sessions", ctx(cfg, manager))
+    assert len(result.data["sessions"]) == 22
+    assert len(result.text.splitlines()) == 1 + 20 + 1
+    assert result.text.splitlines()[-1].strip() == "… 2 more"
+
+
+@pytest.mark.parametrize("arg_form", ['"{sid}"', "{sid}", "{low}", "'{sid}'"])
+async def test_session_resume(cfg, arg_form) -> None:
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "Casual greeting", text="hi bob")
+    result = await default_registry().dispatch(
+        "/session " + arg_form.format(sid=sid, low=sid.lower()), ctx(cfg, manager)
+    )
+    assert result.ok and result.switch_session == sid
+    # make_session never transitions, so the session is still in ``created``.
+    assert result.text.splitlines()[0] == f"resumed session {sid} — Casual greeting (created)"
+    assert "[you] hi bob" in result.text and "[routed to hermes] Casual greeting" in result.text
+    assert "reply to hi bob" in result.text
+    assert [e["kind"] for e in result.data["events"]] == ["user", "router", "agent_final"]
+    assert result.data["session_id"] == sid and result.data["title"] == "Casual greeting"
+    assert result.data["state"] == "created"
+
+
+async def test_session_failed_final_is_marked(cfg) -> None:
+    manager = SessionManager(cfg)
+    session = await manager.get_or_create()
+    await session.append_event("agent_final", {"text": "boom", "meta": {"failed": True}})
+    result = await default_registry().dispatch(f"/session {session.id}", ctx(cfg, manager))
+    assert "[error] boom" in result.text
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("/session", 'usage: /session "<id>"'),
+        ("/session nope!", "invalid session id: nope!"),
+        ("/session ZZZZZZZZ", "unknown session: ZZZZZZZZ"),
+    ],
+)
+async def test_session_errors(cfg, text, expected) -> None:
+    result = await default_registry().dispatch(text, ctx(cfg, SessionManager(cfg)))
+    assert result.ok is False and result.text == expected and result.switch_session is None
+
+
+async def test_session_history_limit(cfg) -> None:
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "t")
+    for index in range(10):
+        session = await manager.get_or_create(sid)
+        await session.append_event("user", {"text": f"msg {index}"})
+    c = CommandContext(
+        cfg=cfg, manager=manager, surface="discord", current_session_id=None, history_limit=2
+    )
+    result = await default_registry().dispatch(f"/session {sid}", c)
+    assert len(result.data["events"]) == 2 and "msg 9" in result.text and "msg 7" not in result.text
+
+
+async def test_new_intent(cfg) -> None:
+    result = await default_registry().dispatch("/new", ctx(cfg, SessionManager(cfg)))
+    assert result.ok and result.new_session is True
+
+
+async def test_status_runs_on_web(cfg) -> None:
+    result = await default_registry().dispatch("/status", ctx(cfg, SessionManager(cfg)))
+    assert result.ok and result.text.startswith("harness status — sessions:")
+
+
+async def test_handlers_are_read_only(cfg) -> None:
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "t")
+    root = manager.sessions_root
+    before = {p: p.stat().st_mtime_ns for p in root.rglob("*")}
+    registry = default_registry()
+    for text in ("/sessions", f"/session {sid}", "/status", "/help", "/new"):
+        await registry.dispatch(text, ctx(cfg, SessionManager(cfg)))
+    assert {p: p.stat().st_mtime_ns for p in root.rglob("*")} == before
+
+
+async def test_custom_command_registration(cfg) -> None:
+    registry = CommandRegistry()
+
+    async def ping(context: CommandContext, args: str) -> CommandResult:
+        return CommandResult(text=f"pong {args}".strip())
+
+    registry.register("ping", ping, usage="/ping [text]", summary="liveness check")
+    result = await registry.dispatch("/ping hi", ctx(cfg, SessionManager(cfg)))
+    assert result.text == "pong hi" and result.command == "ping"
+    with pytest.raises(ValueError):
+        registry.register("ping", ping, usage="/ping", summary="dup")
