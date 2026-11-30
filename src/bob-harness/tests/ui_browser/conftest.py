@@ -73,11 +73,13 @@ def ui_server(cfg) -> Iterator[dict]:
         delay_s=0.25,
     )
     port = _free_port()
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", timeout_graceful_shutdown=2))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
     deadline = time.monotonic() + 10
     while not server.started:
+        if not thread.is_alive():
+            raise RuntimeError("uvicorn thread exited during startup")
         if time.monotonic() > deadline:
             raise RuntimeError("uvicorn did not start")
         time.sleep(0.05)
@@ -86,6 +88,7 @@ def ui_server(cfg) -> Iterator[dict]:
     finally:
         server.should_exit = True
         thread.join(timeout=10)
+        assert not thread.is_alive(), "uvicorn did not stop"
 
 
 @pytest.fixture
