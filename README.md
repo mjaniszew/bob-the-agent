@@ -120,6 +120,28 @@ See [Discord Setup](docs/DISCORD_SETUP.md) for detailed instructions.
 
 Open `http://127.0.0.1:8181`, paste the API key once when prompted (it is exchanged for a cookie), then type a message. The input field clears on every send and your message is echoed in the chat log as `[you] ...`. If a send fails, the text is put back so nothing is lost.
 
+### Harness commands
+
+The harness handles slash commands itself, before routing; they are never sent to the router or an agent.
+
+| Command | Usage | What it does | Surfaces |
+|---------|-------|--------------|----------|
+| help | `/help` | List the commands available on this surface | web, Discord, terminal |
+| sessions | `/sessions` | List recent sessions, newest first (max 20; `*` marks the current one) | web, Discord, terminal |
+| session | `/session "<id>"` | Resume a session by id (quotes optional, case-insensitive) and show its recent history | web, Discord, terminal |
+| new | `/new` | Start a fresh conversation | web, Discord |
+| status | `/status` | Harness status report | web, Discord, terminal |
+
+- Command-shaped but unknown text (`/foo`) returns `unknown command /foo — try /help`; it is never routed to an agent.
+- Text like `/etc/hosts what is this` is not command-shaped (a single name token follows the `/`), so it goes to the agent as usual.
+- Handlers are read-only; the surface applies the result. Web: the page pins the resumed session. Discord: `/session` rebinds the channel to that session (refused while either session is busy). Terminal: read-only, history is only printed.
+
+Examples:
+
+- Web chat: type `/sessions`, then `/session "ABCD2345"` in the chat box.
+- Discord: send `/session "ABCD2345"` in the channel; it continues that session from now on.
+- Terminal: `docker exec bob-the-agent bob-harness sessions` and `docker exec bob-the-agent bob-harness session ABCD2345` (leading `/` optional; exit code 0 ok, 1 error).
+
 ## Architecture
 
 ```

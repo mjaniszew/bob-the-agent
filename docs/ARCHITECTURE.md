@@ -72,6 +72,26 @@ Agents are invoked **in-process** as one-shot subprocesses — there is no messa
 
 Per-run timeouts live in the bob-harness config (`agents.*.timeout_s`, `agents.hermes.profile_timeouts`), enforced by the adapter watchdog (process-group kill). Runs are streamed into the session transcript and (for tasks) recorded in the runs ledger.
 
+### Harness command layer
+
+Slash commands are executed by the harness itself (`bob_harness/commands/`), before routing; they are never sent to the router or an agent. Every surface calls `CommandRegistry.dispatch(text, ctx)`; `None` means "not a command" and normal routing continues.
+
+```
+web  POST /api/chat ─┐   CommandRegistry.dispatch(text, ctx)
+discord on_message ──┼──▶ parse → Command.handler(ctx, args) ──▶ CommandResult
+terminal cli.main ───┘   (None => not a command => normal routing)
+                          text, ok, data, switch_session, new_session
+```
+
+- Built-ins (`commands/builtin.py`): `/help`, `/sessions`, `/session "<id>"`, `/new` (web + Discord only), `/status` (`commands/status.py`).
+- Parsing: `/<name>` (letter, then letters/digits/`_`/`-`) followed by whitespace+args or end of text. `/foo` is an error result ("unknown command /foo — try /help"); `/etc/hosts what is this` is not command-shaped and goes to the agent.
+- Handlers are read-only over the session store. They return intents, which each surface applies:
+  - `switch_session`: web pins the session id and SSE stream; Discord rebinds the channel to that session (refused while either session is busy); terminal only prints the history.
+  - `new_session`: web unpins the session; Discord runs its `/new` flow (archive + thread).
+- Terminal: `bob_harness/cli.py` behind `/usr/local/bin/bob-harness` (`src/scripts/bob-harness-cli.sh`), run as `docker exec bob-the-agent bob-harness sessions`; drops to `hermes` via `setpriv`.
+- Adding a command: write `async def handler(ctx, args) -> CommandResult` and call `registry.register(name, handler, usage=..., summary=..., surfaces=...)` in `builtin.default_registry()`. `/help` is generated from the registry, per surface.
+- Pattern: follows the Pax slash-command pattern (Pydantic AI's Pax TUI: a registry plus a generated `/help`). Pax itself is not used, since it is a standalone TUI with its own session store.
+
 ### Services
 
 | Service | Description | Port |

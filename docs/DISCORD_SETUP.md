@@ -87,6 +87,20 @@ Hermes Agent's Discord integration supports natural language interaction. The bo
 - **Reactions** — The bot uses emoji reactions to acknowledge messages
 - **Slash commands** — Hermes provides built-in commands depending on configuration
 
+### Harness commands
+
+The bot handles these itself (never sent to an agent):
+
+| Command | What it does |
+|---------|--------------|
+| `/help` | List available commands |
+| `/sessions` | List recent sessions, newest first |
+| `/session "<id>"` | Resume a session by id |
+| `/new` | Start a fresh conversation (archives the current one, opens a new thread) |
+| `/status` | Harness status report |
+
+`/session "<id>"` makes this channel continue that session, including sessions started on the web. It is refused while either the channel's current session or the target is busy. Unknown commands such as `/foo` reply `unknown command /foo — try /help`.
+
 ### Discord Configuration
 
 Discord bot behavior is configured in `hermes.template.yaml` under the `discord` section:
