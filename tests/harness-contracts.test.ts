@@ -173,7 +173,7 @@ describe('BOB_HARNESS_* env names + per-agent folder split (single source of tru
     // No legacy HARNESS_* names and no extra BOB_HARNESS_* keys beyond the
     // eight above, and no dashboard-era HERMES_ keys in the agent env.
     const banned = Object.keys(env).filter(
-      (k) => /^(?!BOB_HARNESS_(API_KEY|CONFIG|DATA_DIR|DISCORD_HOME_CHANNEL|ROUTER_BASE_URL|ROUTER_MODEL|WORKDIR)$)BOB_HARNESS_/.test(k) ||
+      (k) => /^(?!BOB_HARNESS_(API_KEY|CONFIG|DATA_DIR|DISCORD_HOME_CHANNEL|DISCORD_SYNC_COMMANDS|ROUTER_BASE_URL|ROUTER_MODEL|WORKDIR)$)BOB_HARNESS_/.test(k) ||
              (/(?<![A-Z_])HARNESS_/.test(k)) ||
              /^HERMES_(DASHBOARD|API_TIMEOUT)/.test(k));
     expect(banned).toEqual([]);

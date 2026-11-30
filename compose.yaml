@@ -104,6 +104,9 @@ services:
       BOB_HARNESS_DATA_DIR: /opt/data/bob-harness
       BOB_HARNESS_WORKDIR: /app/projects
       BOB_HARNESS_DISCORD_HOME_CHANNEL: ${BOB_HARNESS_DISCORD_HOME_CHANNEL:-}
+      # Discord slash commands: bob-harness bulk-overwrites the bot app's global
+      # commands with its harness commands on start; false/0/no skips the sync.
+      BOB_HARNESS_DISCORD_SYNC_COMMANDS: ${BOB_HARNESS_DISCORD_SYNC_COMMANDS:-true}
       # silence pydantic-ai v2 import banner - plan risk row 10
       PYDANTIC_AI_NO_BANNER: "1"
       LOGFIRE_TOKEN: ${LOGFIRE_TOKEN:-}
