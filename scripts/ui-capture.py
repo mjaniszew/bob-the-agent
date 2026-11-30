@@ -44,12 +44,6 @@ def main() -> int:
     ap.add_argument("--prefix", required=True)
     ap.add_argument("--base-url", default="http://127.0.0.1:8181")
     ap.add_argument("--timeout", type=int, default=240)
-    ap.add_argument(
-        "--commands-local",
-        action="store_true",
-        help="sessions scenario: /sessions and /session are handled by the page "
-        "(after improvement 2) — wait only briefly instead of for an agent reply",
-    )
     args = ap.parse_args()
 
     key = os.environ.get("BOB_HARNESS_API_KEY")
@@ -90,8 +84,8 @@ def main() -> int:
             )
 
         def settle(before: int, soft_ms: int = 90000) -> None:
-            """Wait for a NEW agent reply (more footers) — soft: a client-side
-            command produces none, so time out quietly after soft_ms."""
+            """Wait for a NEW agent reply (more footers) — soft: time out
+            quietly after soft_ms."""
             try:
                 page.wait_for_function(
                     "document.querySelector('#chatlog').innerText.split('Messages:').length - 1 > "
@@ -132,18 +126,12 @@ def main() -> int:
             page.wait_for_timeout(1000)
             shot("1-after-refresh.png")
             before = results()
-            send("/sessions")
-            if args.commands_local:
-                wait_result(before)
-            else:
-                settle(footers(), soft_ms=90000)
+            send("/sessions")  # answered server-side: a .command-result, no agent run
+            wait_result(before)
             shot("2-sessions.png")
             before = results()
             send(f'/session "{sid}"')
-            if args.commands_local:
-                wait_result(before)
-            else:
-                settle(footers(), soft_ms=90000)
+            wait_result(before)
             shot("3-session-resume.png")
             send("what did I say first?")
             settle(footers(), soft_ms=timeout_ms)
