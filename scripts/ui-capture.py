@@ -1,0 +1,109 @@
+"""Live gateway web-UI screenshot scenarios (Playwright + the image's Chromium).
+
+Runs INSIDE the live container so the login key comes from the container's own
+BOB_HARNESS_API_KEY env. The key is never printed and no .env file is read.
+
+Usage:
+  ui-capture.py <clear-input|sessions|formatting> --out DIR --prefix NAME
+                [--base-url http://127.0.0.1:8181] [--timeout 240]
+
+Runner (from repo root):
+  docker exec bob-the-agent sh -c 'test -n "$BOB_HARNESS_API_KEY" && echo key-present'
+  docker exec bob-the-agent sh -c 'test -x /tmp/ui-venv/bin/python || uv venv /tmp/ui-venv --python 3.13; uv pip install --python /tmp/ui-venv/bin/python -q playwright'
+  docker cp scripts/ui-capture.py bob-the-agent:/tmp/ui-capture.py
+  docker exec bob-the-agent /tmp/ui-venv/bin/python /tmp/ui-capture.py <scenario> --out /tmp/ui-captures --prefix <prefix>
+  docker cp bob-the-agent:/tmp/ui-captures/. docs/tasks/proof/harness-ui-improvements/
+If key-present does not print, use `docker exec bob-the-agent with-contenv ...` instead.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+
+CHROMIUM = "/usr/bin/chromium"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("scenario", choices=["clear-input", "sessions", "formatting"])
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--prefix", required=True)
+    ap.add_argument("--base-url", default="http://127.0.0.1:8181")
+    ap.add_argument("--timeout", type=int, default=240)
+    args = ap.parse_args()
+
+    key = os.environ.get("BOB_HARNESS_API_KEY")
+    if not key:
+        print("BOB_HARNESS_API_KEY is not set in this environment; cannot log in.", file=sys.stderr)
+        return 2
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    timeout_ms = args.timeout * 1000
+
+    def path(suffix: str) -> str:
+        return str(out / f"{args.prefix}-{suffix}")
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=CHROMIUM, args=["--no-sandbox"])
+        context = browser.new_context(viewport={"width": 1280, "height": 900})
+        page = context.new_page()
+        page.on("dialog", lambda dialog: dialog.accept(key))
+
+        def login() -> None:
+            page.goto(args.base_url + "/")
+            page.wait_for_selector("text=signed in: cookie issued", timeout=30000)
+
+        def send(text: str) -> None:
+            page.fill("#chat-text", text)
+            page.click("#chat-form button[type=submit]")
+
+        def wait_reply() -> None:
+            page.wait_for_function(
+                "document.querySelector('#chatlog').innerText.includes('Messages:')",
+                timeout=timeout_ms,
+            )
+            page.wait_for_timeout(1000)
+
+        def shot(suffix: str) -> None:
+            page.screenshot(path=path(suffix), full_page=True)
+
+        login()
+        if args.scenario == "clear-input":
+            send("hi bob")
+            shot("1-just-sent.png")
+            wait_reply()
+            shot("2-replied.png")
+        elif args.scenario == "sessions":
+            send("hi bob")
+            wait_reply()
+            sid = page.inner_text("#session-label").replace("session", "", 1).strip()
+            page.reload()
+            login()
+            shot("1-after-refresh.png")
+            send("/sessions")
+            page.wait_for_timeout(5000)
+            shot("2-sessions.png")
+            send(f'/session "{sid}"')
+            page.wait_for_timeout(5000)
+            shot("3-session-resume.png")
+            send("what did I say first?")
+            wait_reply()
+            shot("4-continued.png")
+        else:  # formatting
+            send("hi bob")
+            wait_reply()
+            page.locator(".pane").first.screenshot(path=path("1-chat.png"))
+            shot("2-full.png")
+            Path(path("chatlog.txt")).write_text(page.inner_text("#chatlog"), encoding="utf-8")
+        context.close()
+        browser.close()
+    print(f"captured {args.scenario} into {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
