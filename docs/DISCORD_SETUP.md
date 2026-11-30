@@ -85,7 +85,7 @@ Hermes Agent's Discord integration supports natural language interaction. The bo
 - **Natural language interaction** — Talk to the bot normally in channels
 - **Threaded conversations** — The bot can auto-create threads for longer discussions
 - **Reactions** — The bot uses emoji reactions to acknowledge messages
-- **Slash commands** — Hermes provides built-in commands depending on configuration
+- **Slash commands** — the harness commands below, registered by bob-harness on startup
 
 ### Harness commands
 
@@ -98,6 +98,12 @@ The bot handles these itself (never sent to an agent):
 | `/session "<id>"` | Resume a session by id |
 | `/new` | Start a fresh conversation (archives the current one, opens a new thread) |
 | `/status` | Harness status report |
+
+These are registered as Discord **slash (application) commands** by bob-harness itself: on the first connect after startup the bot overwrites the application's global command list with exactly `/help`, `/sessions`, `/session`, `/new` and `/status` (log line `discord slash commands synced: help, new, session, sessions, status`). This replaces any stale commands an earlier gateway registered for the same application (e.g. the legacy Hermes list with `/yolo`, `/model`, ...). Picking a slash command in Discord sends an interaction; the harness answers it with the same command layer (allowlist included; a user who is not allowed gets an ephemeral `not allowed`). `/session` takes the id as its `id` option. Typing the command as plain text (`/session "ABCD2345"`) still works too.
+
+- Set `BOB_HARNESS_DISCORD_SYNC_COMMANDS=false` (or `0` / `no`) to skip the sync and leave the application's commands untouched; default is to sync. A failed sync is logged (`discord slash command sync failed: ...`) and the bot keeps running.
+- Discord clients cache command suggestions: after a sync, reload the client (Ctrl/Cmd+R) if old commands still show up.
+- Each command is logged as `command /<name> surface=discord ok=<bool>`.
 
 `/session "<id>"` makes this channel continue that session, including sessions started on the web. It is refused while either the channel's current session or the target is busy. Unknown commands such as `/foo` reply `unknown command /foo — try /help`.
 
@@ -127,9 +133,17 @@ discord:
 
 ### Commands Not Appearing
 
-1. Restart the agent container: `docker compose restart agent`
-2. Wait up to 1 hour for Discord to refresh command cache
-3. Verify `hermes-cli` and `hermes-discord` toolsets are enabled in config
+1. Check the logs for `discord slash commands synced: ...` (or `sync failed` / `sync skipped`):
+   ```bash
+   docker compose logs agent | grep -i "slash command"
+   ```
+2. Make sure `BOB_HARNESS_DISCORD_SYNC_COMMANDS` is not set to `false`, then restart the agent container: `docker compose restart agent`
+3. Reload the Discord client (Ctrl/Cmd+R) — it caches command suggestions
+4. Verify the bot was invited with the `applications.commands` scope
+
+### "The application did not respond"
+
+The slash command you picked is not one bob-harness answers — usually a stale command from an earlier gateway still cached by the client. Check that the sync ran (see above) and reload the Discord client.
 
 ### Permission Errors
 

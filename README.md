@@ -135,11 +135,12 @@ The harness handles slash commands itself, before routing; they are never sent t
 - Command-shaped but unknown text (`/foo`) returns `unknown command /foo — try /help`; it is never routed to an agent.
 - Text like `/etc/hosts what is this` is not command-shaped (a single name token follows the `/`), so it goes to the agent as usual.
 - Handlers are read-only; the surface applies the result. Web: the page pins the resumed session (refused while the target is busy). Discord: `/session` rebinds the channel to that session (refused while either session is busy); without a user/role allowlist `/sessions` and `/session` only see Discord sessions. Terminal: read-only, history is only printed. Archived sessions cannot be resumed.
+- Discord: bob-harness registers the Discord commands as slash (application) commands on startup, replacing the application's previous global command list (e.g. legacy Hermes commands). `BOB_HARNESS_DISCORD_SYNC_COMMANDS=false` skips this; see `docs/DISCORD_SETUP.md`.
 
 Examples:
 
 - Web chat: type `/sessions`, then `/session "ABCD2345"` in the chat box.
-- Discord: send `/session "ABCD2345"` in the channel; it continues that session from now on.
+- Discord: pick `/session` and fill in `id: ABCD2345` (or send `/session "ABCD2345"` as text); the channel continues that session from now on.
 - Terminal: `docker exec bob-the-agent bob-harness sessions` and `docker exec bob-the-agent bob-harness session ABCD2345` (leading `/` optional; exit code 0 ok, 1 error).
 
 ## Architecture
