@@ -134,7 +134,7 @@ The harness handles slash commands itself, before routing; they are never sent t
 
 - Command-shaped but unknown text (`/foo`) returns `unknown command /foo — try /help`; it is never routed to an agent.
 - Text like `/etc/hosts what is this` is not command-shaped (a single name token follows the `/`), so it goes to the agent as usual.
-- Handlers are read-only; the surface applies the result. Web: the page pins the resumed session. Discord: `/session` rebinds the channel to that session (refused while either session is busy). Terminal: read-only, history is only printed.
+- Handlers are read-only; the surface applies the result. Web: the page pins the resumed session (refused while the target is busy). Discord: `/session` rebinds the channel to that session (refused while either session is busy); without a user/role allowlist `/sessions` and `/session` only see Discord sessions. Terminal: read-only, history is only printed. Archived sessions cannot be resumed.
 
 Examples:
 
