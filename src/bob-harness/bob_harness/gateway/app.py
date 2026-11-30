@@ -76,6 +76,7 @@ from bob_harness.bus import Bus
 from bob_harness.commands import CommandContext, CommandRegistry, CommandResult, default_registry
 from bob_harness.config import HarnessConfig
 from bob_harness.errors import SessionFSMError
+from bob_harness.gateway.reply_format import split_reply
 from bob_harness.gateway.ui import render_page
 from bob_harness.memory import MemoryEngine
 from bob_harness.persist import read_jsonl
@@ -170,6 +171,17 @@ def _sanitize_event(event: dict) -> dict:
     else:
         sanitized["data"] = None
     return sanitized
+
+
+def _with_split(meta: dict, text: str) -> dict:
+    """UI improvement 3: add the ``response``/``info``/``activity`` split of
+    an agent reply for the web UI. ``text`` itself stays untouched (Discord
+    and other consumers use it); failed finals and already-split metas are
+    returned as-is."""
+    if meta.get("failed") or "response" in meta:
+        return meta
+    parts = split_reply(text)
+    return {**meta, "response": parts.response, "info": parts.info, "activity": parts.activity}
 
 
 class ChatIn(BaseModel):
@@ -408,6 +420,7 @@ def create_app(
             }
             if failed:
                 meta["failed"] = True
+            meta = _with_split(meta, text)
             await bus.publish("reply.final", {"session_id": session.id, "text": text, "meta": meta})
             await session.append_event("agent_final", {"text": text, "meta": meta})
 
@@ -769,6 +782,18 @@ def create_app(
             events = read_jsonl(directory / "transcript.jsonl")[-tail:]
         except (OSError, ValueError):
             events = []
+        # Read-side enrichment of finals recorded before the split existed
+        # (the file on disk is never rewritten).
+        for event in events:
+            if not isinstance(event, dict) or event.get("kind") != "agent_final":
+                continue
+            data = event.get("data")
+            if isinstance(data, dict):
+                meta_in = data.get("meta")
+                data["meta"] = _with_split(
+                    dict(meta_in) if isinstance(meta_in, dict) else {},
+                    str(data.get("text") or ""),
+                )
         return JSONResponse(
             {
                 "session_id": session_id,

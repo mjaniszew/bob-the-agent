@@ -109,9 +109,14 @@ def _render_event(event: dict) -> str:
     if kind == "router":
         return f"[routed to {data.get('agent', '?')}] {data.get('task_title') or ''}".rstrip()
     meta = data.get("meta")
-    failed = isinstance(meta, dict) and bool(meta.get("failed"))
+    meta = meta if isinstance(meta, dict) else {}
     text = str(data.get("text", ""))
-    return f"[error] {text}" if failed else text
+    if meta.get("failed"):
+        return f"[error] {text}"
+    # UI improvement 3: show only the user-facing part when the final carries
+    # the split (the hermes footer/activity stay out of chat history).
+    response = meta.get("response")
+    return response if isinstance(response, str) else text
 
 
 async def _session(ctx: CommandContext, args: str) -> CommandResult:
