@@ -816,3 +816,170 @@ def test_materials_scheduler_section_absent_when_none(tmp_volume: Path, cfg: Har
     with TestClient(app) as client:
         payload = client.get("/materials?format=json", headers=HEADERS).json()
         assert payload["schedule_jobs"] == []  # the key ALWAYS exists, empty list
+
+
+# ----------------------------------------------------------------------
+# Harness commands (UI improvement 2): dispatched before any routing
+# ----------------------------------------------------------------------
+def _ledger_rows(cfg: HarnessConfig) -> str:
+    ledger = Path(cfg.storage.data_dir) / "state" / "router_ledger.jsonl"
+    return ledger.read_text(encoding="utf-8") if ledger.exists() else ""
+
+
+def _session_dirs(manager: SessionManager) -> list[Path]:
+    root = manager.sessions_root
+    return sorted(path for path in root.iterdir() if path.is_dir()) if root.exists() else []
+
+
+def test_chat_command_never_routes(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    del tmp_volume
+    app, adapter, _bus, manager = make_app(cfg, delay_s=0)
+    with TestClient(app) as client:
+        response = client.post("/api/chat", json={"text": "/sessions"}, headers=HEADERS)
+        assert response.status_code == 200
+        body = response.json()
+        assert body["command"] == "sessions" and body["ok"] is True
+        assert body["text"] == "no sessions yet"
+        assert body["session_id"] is None and body["new_session"] is False
+        assert body["data"] == {"sessions": []}
+    assert adapter.specs == []  # no agent run
+    assert _session_dirs(manager) == []  # no session created
+    assert _ledger_rows(cfg) == ""  # router never called
+
+
+def test_chat_unknown_command_not_routed(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    del tmp_volume
+    app, adapter, _bus, manager = make_app(cfg, delay_s=0)
+    with TestClient(app) as client:
+        response = client.post("/api/chat", json={"text": "/foo"}, headers=HEADERS)
+        assert response.status_code == 200
+        body = response.json()
+        assert body["ok"] is False and body["command"] == "foo"
+        assert "unknown command /foo" in body["text"]
+    assert adapter.specs == []
+    assert _session_dirs(manager) == []
+    assert _ledger_rows(cfg) == ""
+
+
+def test_chat_path_text_is_routed(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    del tmp_volume
+    app, adapter, _bus, _manager = make_app(cfg, delay_s=0)
+    with TestClient(app) as client:
+        response = client.post("/api/chat", json={"text": "/etc/hosts what"}, headers=HEADERS)
+        assert response.status_code == 200
+        body = response.json()
+        assert "command" not in body and body["route"]["agent"] == "opencode"
+        assert wait_idle(client, body["session_id"]) == "idle"
+    assert len(adapter.specs) == 1
+
+
+def test_chat_session_command_resumes(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    del tmp_volume
+    events = [
+        StreamEvent(kind="chunk", text="a"),
+        StreamEvent(kind="final", final_text="done", session_ref="ref-xyz"),
+    ]
+    app, adapter, _bus, manager = make_app(cfg, events=events, delay_s=0)
+    with TestClient(app) as client:
+        first = client.post("/api/chat", json={"text": "hello"}, headers=HEADERS).json()
+        sid = first["session_id"]
+        assert wait_idle(client, sid) == "idle"
+        assert len(adapter.specs) == 1
+
+        response = client.post(
+            "/api/chat", json={"text": f'/session "{sid.lower()}"'}, headers=HEADERS
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["ok"] is True and body["command"] == "session"
+        assert body["session_id"] == sid
+        assert body["text"].startswith(f"resumed session {sid}")
+        assert [event["kind"] for event in body["data"]["events"]] == [
+            "user",
+            "router",
+            "agent_final",
+        ]
+        assert len(adapter.specs) == 1  # the command started no run
+
+        again = client.post(
+            "/api/chat", json={"text": "again", "session_id": sid}, headers=HEADERS
+        ).json()
+        assert again["session_id"] == sid
+        assert wait_idle(client, sid) == "idle"
+    assert len(adapter.specs) == 2
+    assert adapter.specs[-1].resume_ref == "ref-xyz"
+    assert [path.name for path in _session_dirs(manager)] == [sid]
+
+
+def test_chat_command_htmx_fragment(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    del tmp_volume
+    app, adapter, _bus, _manager = make_app(cfg, delay_s=0)
+    with TestClient(app) as client:
+        htmx = {**HEADERS, "HX-Request": "true"}
+        response = client.post("/api/chat", data={"text": "/sessions"}, headers=htmx)
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/html")
+        fragment = response.text
+        assert 'class="command-result"' in fragment
+        assert 'data-command="sessions"' in fragment
+        assert 'data-ok="true"' in fragment
+        assert 'data-new-session="false"' in fragment
+        assert "<pre>no sessions yet</pre>" in fragment
+
+        new = client.post("/api/chat", data={"text": "/new"}, headers=htmx).text
+        assert 'data-new-session="true"' in new
+        assert 'data-session-id=""' in new
+
+        unknown = client.post("/api/chat", data={"text": "/<b>x"}, headers=htmx)
+        # not command-shaped ("<" ends the name) -> routed normally
+        assert 'class="route-line"' in unknown.text
+
+        bad = client.post("/api/chat", data={"text": "/session <script>"}, headers=htmx).text
+        assert "<script>" not in bad
+        assert "&lt;script&gt;" in bad
+        assert 'data-ok="false"' in bad
+    assert len(adapter.specs) == 1
+
+
+def test_chat_command_malformed_session_id_404(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    del tmp_volume
+    app, adapter, _bus, _manager = make_app(cfg, delay_s=0)
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/chat", json={"text": "/sessions", "session_id": "bad id!"}, headers=HEADERS
+        )
+        assert response.status_code == 404
+    assert adapter.specs == []
+
+
+def test_chat_command_registry_injectable(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    from bob_harness.commands import CommandRegistry, CommandResult
+
+    del tmp_volume
+    seen: list[tuple[str, str | None, str]] = []
+
+    async def _ping(ctx, args: str) -> CommandResult:
+        seen.append((ctx.surface, ctx.current_session_id, args))
+        return CommandResult(text="pong")
+
+    registry = CommandRegistry()
+    registry.register("ping", _ping, usage="/ping", summary="ping")
+    bus = Bus()
+    manager = SessionManager(cfg, bus=bus)
+    brain = RouterBrain(cfg, model=make_fake_model([{"agent": "opencode", "task_title": "t"}]))
+    adapter = ScriptedAdapter([StreamEvent(kind="final", final_text="done")], delay_s=0)
+    app = create_app(
+        cfg, bus, manager, router_brain=brain, adapters={"opencode": adapter},
+        commands_=registry,
+    )
+    with TestClient(app) as client:
+        body = client.post(
+            "/api/chat", json={"text": "/ping hi", "session_id": "ABCDEFGH"}, headers=HEADERS
+        ).json()
+        assert body["text"] == "pong" and body["command"] == "ping"
+        assert body["session_id"] == "ABCDEFGH"
+        assert client.post("/api/chat", json={"text": "/sessions"}, headers=HEADERS).json()[
+            "ok"
+        ] is False  # only the injected registry is consulted
+    assert seen == [("web", "ABCDEFGH", "hi")]
+    assert adapter.specs == []
