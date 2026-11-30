@@ -101,6 +101,7 @@ The bot handles these itself (never sent to an agent):
 
 These are registered as Discord **slash (application) commands** by bob-harness itself: on the first connect after startup the bot overwrites the application's global command list with exactly `/help`, `/sessions`, `/session`, `/new` and `/status` (log line `discord slash commands synced: help, new, session, sessions, status`). This replaces any stale commands an earlier gateway registered for the same application (e.g. the legacy Hermes list with `/yolo`, `/model`, ...). Picking a slash command in Discord sends an interaction; the harness answers it with the same command layer (allowlist included; a user who is not allowed gets an ephemeral `not allowed`). `/session` takes the id as its `id` option. Typing the command as plain text (`/session "ABCD2345"`) still works too.
 
+- The global commands are re-synced (bulk overwrite) on every bob-harness start; this is idempotent (the same list is written each time), and `BOB_HARNESS_DISCORD_SYNC_COMMANDS=false` disables it.
 - Set `BOB_HARNESS_DISCORD_SYNC_COMMANDS=false` (or `0` / `no`) to skip the sync and leave the application's commands untouched; default is to sync. A failed sync is logged (`discord slash command sync failed: ...`) and the bot keeps running.
 - Discord clients cache command suggestions: after a sync, reload the client (Ctrl/Cmd+R) if old commands still show up.
 - Each command is logged as `command /<name> surface=discord ok=<bool>`.
