@@ -21,6 +21,8 @@ def _first_turn(page) -> str:
     """One full turn; returns the pinned session id."""
     _send(page, "hi bob")
     page.wait_for_selector("#chatlog >> text=Messages:")
+    # the final lands one adapter delay after the footer chunk
+    page.wait_for_selector("#chatlog .line.final")
     sid = page.input_value("#session-id-input")
     assert sid
     return sid

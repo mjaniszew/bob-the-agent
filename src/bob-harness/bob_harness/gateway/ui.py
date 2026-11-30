@@ -27,6 +27,12 @@ Design notes (bounded polish per D8):
   request with a tiny route-line fragment, and the after-request handler uses
   its ``data-session-id`` to pin the hidden ``session_id`` input and open the
   ``EventSource`` stream. Regular (non-hx) clients still get the plain JSON.
+- Harness commands (``/sessions``, ``/session "<id>"``, ``/new`` ...) are
+  executed by the gateway; their ``.command-result`` fragment lands in the
+  chat log and the JS only applies its intents: ``data-new-session="true"``
+  unpins the session (stream closed, input + label cleared), otherwise a
+  different ``data-session-id`` is pinned through the same path as above.
+  No command logic lives in the page.
 - Session/materials panes poll through htmx and insert the raw JSON/text
   response bodies (plain, bounded polish).
 
@@ -69,6 +75,7 @@ PAGE: str = """<!DOCTYPE html>
   .line.user { color: #1b1b1f; font-weight: 600; }
   .line.error { color: #b91c1c; }
   .muted { color: #666; font-size: 12px; }
+  .command-result pre { margin: 2px 0; color: #b45309; white-space: pre-wrap; }
 </style>
 </head>
 <body>
@@ -190,6 +197,16 @@ PAGE: str = """<!DOCTYPE html>
     evtSource.onerror = function () { setStatus("interrupted (reconnects auto)"); };
   }
 
+  // Harness command "/new": forget the pinned session; the next message
+  // starts a fresh one.
+  function resetSession() {
+    if (evtSource) { evtSource.close(); evtSource = null; }
+    setStatus("off");
+    sessionId = null;
+    el("session-id-input").value = "";
+    el("session-label").textContent = "no session yet";
+  }
+
   function login(key) {
     return fetch("/api/login", {
       method: "POST",
@@ -231,11 +248,19 @@ PAGE: str = """<!DOCTYPE html>
     }
     var sid = null;
     var body = xhr.responseText || "";
-    // htmx requests receive the route-line fragment; API callers receive JSON.
+    // htmx requests receive the route-line fragment (or, for a harness
+    // command, a .command-result fragment whose data attributes carry the
+    // intents to apply); API callers receive JSON.
     if (body.charAt(0) === "<") {
       var doc = new DOMParser().parseFromString(body, "text/html");
-      var node = doc.querySelector("[data-session-id]");
-      if (node) { sid = node.getAttribute("data-session-id"); }
+      var cmd = doc.querySelector(".command-result");
+      if (cmd) {
+        if (cmd.getAttribute("data-new-session") === "true") { resetSession(); return; }
+        sid = cmd.getAttribute("data-session-id") || null;
+      } else {
+        var node = doc.querySelector("[data-session-id]");
+        if (node) { sid = node.getAttribute("data-session-id"); }
+      }
     } else {
       try {
         var data = JSON.parse(body);
