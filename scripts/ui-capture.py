@@ -9,7 +9,7 @@ Usage:
 
 Runner (from repo root):
   docker exec bob-the-agent sh -c 'test -n "$BOB_HARNESS_API_KEY" && echo key-present'
-  docker exec bob-the-agent sh -c 'test -x /tmp/ui-venv/bin/python || uv venv /tmp/ui-venv --python 3.13; uv pip install --python /tmp/ui-venv/bin/python -q playwright'
+  docker exec bob-the-agent sh -c 'test -x /tmp/ui-venv/bin/python || uv venv /tmp/ui-venv --python 3.13; uv pip install --python /tmp/ui-venv/bin/python -q playwright==1.65.2'
   docker cp scripts/ui-capture.py bob-the-agent:/tmp/ui-capture.py
   docker exec bob-the-agent /tmp/ui-venv/bin/python /tmp/ui-capture.py <scenario> --out /tmp/ui-captures --prefix <prefix>
   docker cp bob-the-agent:/tmp/ui-captures/. docs/tasks/proof/harness-ui-improvements/
@@ -27,6 +27,14 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
 CHROMIUM = "/usr/bin/chromium"
+
+
+def _answer_dialog(dialog, key):
+    """Answer only the API-key prompt; dismiss anything else."""
+    if dialog.type == "prompt" and "API key" in dialog.message:
+        dialog.accept(key)
+    else:
+        dialog.dismiss()
 
 
 def main() -> int:
@@ -59,7 +67,7 @@ def main() -> int:
         browser = pw.chromium.launch(executable_path=CHROMIUM, args=["--no-sandbox"])
         context = browser.new_context(viewport={"width": 1280, "height": 900})
         page = context.new_page()
-        page.on("dialog", lambda dialog: dialog.accept(key))
+        page.on("dialog", lambda dialog: _answer_dialog(dialog, key))
 
         def login() -> None:
             page.goto(args.base_url + "/")

@@ -101,11 +101,13 @@ container (the key comes from its own `BOB_HARNESS_API_KEY`; it is never printed
 
 ```bash
 docker exec bob-the-agent sh -c 'test -n "$BOB_HARNESS_API_KEY" && echo key-present'
-docker exec bob-the-agent sh -c 'test -x /tmp/ui-venv/bin/python || uv venv /tmp/ui-venv --python 3.13; uv pip install --python /tmp/ui-venv/bin/python -q playwright'
+docker exec bob-the-agent sh -c 'test -x /tmp/ui-venv/bin/python || uv venv /tmp/ui-venv --python 3.13; uv pip install --python /tmp/ui-venv/bin/python -q playwright==1.65.2'
 docker cp scripts/ui-capture.py bob-the-agent:/tmp/ui-capture.py
 docker exec bob-the-agent /tmp/ui-venv/bin/python /tmp/ui-capture.py clear-input --out /tmp/ui-captures --prefix ui1-after
 docker cp bob-the-agent:/tmp/ui-captures/. docs/tasks/proof/harness-ui-improvements/
 ```
+
+Note: `/tmp/ui-venv` in the live container is temporary and is lost when the container is recreated; re-run the install line above.
 
 The hermetic browser tests (`tests/ui_browser/`) also write screenshots to
 `src/bob-harness/.ui-shots/` when `BOB_UI_SHOTS` is set.
