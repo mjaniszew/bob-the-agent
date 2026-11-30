@@ -116,6 +116,10 @@ docker exec -it bob-the-agent hermes pairing approve discord TOKEN
 
 See [Discord Setup](docs/DISCORD_SETUP.md) for detailed instructions.
 
+## Gateway web UI
+
+Open `http://127.0.0.1:8181`, paste the API key once when prompted (it is exchanged for a cookie), then type a message. The input field clears on every send and your message is echoed in the chat log as `[you] ...`. If a send fails, the text is put back so nothing is lost.
+
 ## Architecture
 
 ```
