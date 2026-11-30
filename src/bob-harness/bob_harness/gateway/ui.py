@@ -23,15 +23,30 @@ Design notes (bounded polish per D8):
   quota returns, nothing to migrate") — no API call is invented. The
   ledger-backed half is the R5 transcript ``system`` banner data.
 - The chat form keeps the server round-trip minimal: ``POST /api/chat`` is
-  called by htmx (it auto-sends ``HX-Request``); the gateway answers an htmx
-  request with a tiny route-line fragment, and the after-request handler uses
-  its ``data-session-id`` to pin the hidden ``session_id`` input and open the
-  ``EventSource`` stream. Regular (non-hx) clients still get the plain JSON.
+  called by htmx (it auto-sends ``HX-Request``) with ``hx-swap="none"``; the
+  gateway answers an htmx request with a tiny route-line fragment, and the
+  after-request handler renders it as the ONE ``[routed to X]`` block (the
+  SSE ``router`` chunk is ignored, so the route line is single-sourced) and
+  uses its ``data-session-id`` to pin the hidden ``session_id`` input and
+  open the ``EventSource`` stream. Regular (non-hx) clients still get the
+  plain JSON.
+- Typed blocks (UI improvement 3): every chat message is one
+  ``renderMsg`` block ``<div class="msg msg-<type>">`` with a ``.ts``
+  (HH:MM:SS; browser arrival time live, transcript ``ts`` on replay), a
+  ``.tag`` and a ``.body`` filled via ``textContent`` only (agent text is
+  untrusted). Types: ``[you]``, ``[routed to X]``, ``[response]``
+  (``meta.response``), ``[info]`` (``meta.info``, the hermes footer),
+  ``[tool]`` (``meta.activity`` / ``[tool]`` chunks), a transient
+  ``[…]`` streaming block the final replaces, ``[error]`` and ``[harness]``.
+  ``session.status`` transitions update the header label, not the log.
 - Harness commands (``/sessions``, ``/session "<id>"``, ``/new`` ...) are
-  executed by the gateway; their ``.command-result`` fragment lands in the
-  chat log and the JS only applies its intents: ``data-new-session="true"``
-  unpins the session (stream closed, input + label cleared), otherwise a
-  different ``data-session-id`` is pinned through the same path as above.
+  executed by the gateway; the page renders their ``.command-result``
+  fragment as a ``[harness]`` (``data-ok="true"``) or ``[error]`` block and
+  applies its intents: ``data-new-session="true"`` unpins the session
+  (stream closed, input + label cleared), otherwise a different
+  ``data-session-id`` is pinned through the same path as above. A successful
+  ``/session`` switch shows only its first line and replays the history from
+  ``GET /api/session/{id}?tail=500`` as typed blocks (``replayEvent``).
   No command logic lives in the page.
 - Session/materials panes poll through htmx and insert the raw JSON/text
   response bodies (plain, bounded polish).
@@ -62,20 +77,28 @@ PAGE: str = """<!DOCTYPE html>
   .pane h2 { margin: 2px 0 8px; font-size: 14px; letter-spacing: 1px; }
   .panecols { font-size: 12px; white-space: pre-wrap; word-break: break-word;
               max-height: 420px; overflow: auto; background: #fafafa; padding: 6px; }
-  #chatlog { height: 300px; }
+  #chatlog { height: 420px; white-space: normal; font-size: 13px; }
   .banner { display: none; background: #fde68a; border: 1px solid #b45309;
             padding: 8px; margin: 8px 0; border-radius: 4px; }
   .banner button { margin-left: 8px; }
   form#chat-form { display: flex; gap: 6px; margin-top: 8px; }
   form#chat-form input[type=text] { flex: 1; }
-  .line { margin: 2px 0; }
-  .line.router { color: #0b57a4; }
-  .line.system { color: #b45309; }
-  .line.final { color: #11693e; }
-  .line.user { color: #1b1b1f; font-weight: 600; }
-  .line.error { color: #b91c1c; }
   .muted { color: #666; font-size: 12px; }
-  .command-result pre { margin: 2px 0; color: #b45309; white-space: pre-wrap; }
+  .msg { margin: 0 0 6px; padding: 4px 6px 6px; border-bottom: 1px solid #e5e7eb; }
+  .msg .ts { color: #888; font-family: monospace; font-size: 11px; margin-right: 6px; }
+  .msg .tag { font-weight: 600; margin-right: 6px; }
+  .msg .body { white-space: pre-wrap; word-break: break-word; }
+  .msg pre.body { display: block; margin: 4px 0 0; font-size: 12px; }
+  .msg-user .tag { color: #1b1b1f; }
+  .msg-router .tag, .msg-router .body { color: #0b57a4; }
+  .msg-response .tag { color: #11693e; }
+  .msg-info { background: #f3f4f6; border-left: 3px solid #9ca3af; }
+  .msg-info .tag { color: #555; }
+  .msg-info pre.body { color: #555; }
+  .msg-tool .tag, .msg-tool .body { color: #6b21a8; font-size: 12px; }
+  .msg-streaming { color: #888; font-style: italic; }
+  .msg-error .tag, .msg-error .body { color: #b91c1c; }
+  .msg-harness .tag, .msg-harness .body { color: #b45309; }
 </style>
 </head>
 <body>
@@ -97,7 +120,7 @@ PAGE: str = """<!DOCTYPE html>
     <div class="pane">
       <h2>chat</h2>
       <div class="panecols" id="chatlog"></div>
-      <form id="chat-form" hx-post="/api/chat" hx-target="#chatlog" hx-swap="beforeend">
+      <form id="chat-form" hx-post="/api/chat" hx-target="#chatlog" hx-swap="none">
         <input type="text" name="text" id="chat-text" autocomplete="off"
                placeholder="message the harness..." required>
         <input type="hidden" name="session_id" id="session-id-input" value="">
@@ -126,16 +149,81 @@ PAGE: str = """<!DOCTYPE html>
   "use strict";
   var sessionId = null;
   var evtSource = null;
+  var fallbackNoted = false;  // one "[harness] routed by fallback rules" per turn
 
   function el(id) { return document.getElementById(id); }
 
-  function appendLine(kind, text) {
+  function hhmmss(iso) {
+    var d = iso ? new Date(iso) : new Date();
+    if (isNaN(d.getTime())) { d = new Date(); }
+    return d.toTimeString().slice(0, 8);
+  }
+
+  // One message block; textContent only (agent text is untrusted).
+  function renderMsg(type, tag, body, ts, before) {
     var log = el("chatlog");
     var div = document.createElement("div");
-    div.className = "line " + (kind || "");
-    div.textContent = text;
-    log.appendChild(div);
+    div.className = "msg msg-" + type;
+    var t = document.createElement("span"); t.className = "ts"; t.textContent = hhmmss(ts);
+    var g = document.createElement("span"); g.className = "tag"; g.textContent = tag;
+    // info + harness bodies are monospace <pre> (footer / /sessions columns).
+    var b = document.createElement(type === "info" || type === "harness" ? "pre" : "span");
+    b.className = "body"; b.textContent = body || "";
+    // Spaces between spans so innerText/copy reads "15:25:49 [routed to hermes] Casual greeting".
+    div.appendChild(t); div.appendChild(document.createTextNode(" "));
+    div.appendChild(g); div.appendChild(document.createTextNode(" "));
+    div.appendChild(b);
+    log.insertBefore(div, before || null);
     log.scrollTop = log.scrollHeight;
+    return div;
+  }
+
+  var TAGS = { user: "[you]", error: "[error]", tool: "[tool]", harness: "[harness]", muted: "[harness]" };
+  // Plan 1/2 call sites pass "[you] text" etc.; strip a duplicated leading tag.
+  function appendLine(kind, text) {
+    var type = TAGS[kind] ? (kind === "muted" ? "harness" : kind) : "harness";
+    var tag = TAGS[kind] || "[harness]";
+    var body = String(text || "");
+    if (body.indexOf(tag + " ") === 0) { body = body.slice(tag.length + 1); }
+    return renderMsg(type, tag, body);
+  }
+
+  // An agent final: [tool] activity, then [response] (meta.response, the
+  // full text for finals without the split) and [info] (meta.info).
+  function renderFinal(payload, ts) {
+    var meta = payload.meta || {};
+    if (meta.failed) { renderMsg("error", "[error]", payload.text, ts); return; }
+    (meta.activity || []).forEach(function (a) { renderMsg("tool", "[tool]", a, ts); });
+    var response = (meta.response !== undefined && meta.response !== null) ? meta.response : payload.text;
+    if (response) { renderMsg("response", "[response]", response, ts); }
+    if (meta.info) { renderMsg("info", "[info]", meta.info, ts); }
+  }
+
+  // The route line is single-sourced from the POST /api/chat answer; it goes
+  // above a streaming block that may already be showing.
+  function renderRoute(agent, title, ts) {
+    var streaming = el("chatlog").querySelector(".msg-streaming");
+    renderMsg("router", "[routed to " + (agent || "?") + "]", title || "", ts, streaming);
+  }
+
+  // A transcript event (GET /api/session/{id}) in the live format, stamped
+  // with its recorded time.
+  function replayEvent(ev) {
+    var d = ev.data || {};
+    if (ev.kind === "user") { renderMsg("user", "[you]", d.text, ev.ts); }
+    else if (ev.kind === "router") { renderRoute(d.agent, d.task_title, ev.ts); }
+    else if (ev.kind === "agent_final") { renderFinal({ text: d.text, meta: d.meta }, ev.ts); }
+  }
+
+  function replaySession(sid) {
+    fetch("/api/session/" + encodeURIComponent(sid) + "?tail=500").then(function (resp) {
+      if (!resp.ok) { throw new Error(String(resp.status)); }
+      return resp.json();
+    }).then(function (data) {
+      (data.events || []).forEach(replayEvent);
+    }).catch(function (err) {
+      appendLine("error", "history unavailable: " + err.message);
+    });
   }
 
   function showBanner() {
@@ -178,19 +266,34 @@ PAGE: str = """<!DOCTYPE html>
     setStatus("connecting");
     evtSource.addEventListener("reply.chunk", function (ev) {
       var payload = JSON.parse(ev.data);
-      if (payload.source === "system") { showBanner(); return; }
-      appendLine(payload.source === "router" ? "router" : "agent", payload.text);
       setStatus("live");
+      if (payload.source === "system") {
+        showBanner();
+        if (!fallbackNoted) { fallbackNoted = true; appendLine("harness", "routed by fallback rules"); }
+        return;
+      }
+      // The route line comes from the POST answer: the SSE copy is ignored.
+      if (payload.source === "router") { return; }
+      var text = String(payload.text || "");
+      if (text.indexOf("[tool] ") === 0) { renderMsg("tool", "[tool]", text.slice(7)); return; }
+      // Agent lines only feed ONE transient block; the final replaces it.
+      var streaming = el("chatlog").querySelector(".msg-streaming");
+      if (!streaming) { streaming = renderMsg("streaming", "[\\u2026]", ""); }
+      streaming.querySelector(".body").textContent += text + "\\n";
+      el("chatlog").scrollTop = el("chatlog").scrollHeight;
     });
     evtSource.addEventListener("reply.final", function (ev) {
       var payload = JSON.parse(ev.data);
+      var streaming = el("chatlog").querySelector(".msg-streaming");
+      if (streaming) { streaming.parentNode.removeChild(streaming); }
+      fallbackNoted = false;
       if (payload.meta && payload.meta.fallback) { showBanner(); }
-      if (payload.meta && payload.meta.failed) { appendLine("error", payload.text); }
-      else { appendLine("final", payload.text); }
+      renderFinal(payload);
     });
+    // State transitions are shown in the header, not as log lines.
     evtSource.addEventListener("session.status", function (ev) {
       var payload = JSON.parse(ev.data);
-      appendLine("muted", "state: " + payload.old + " > " + payload.new);
+      el("session-label").textContent = "session " + sid + " (" + payload.new + ")";
     });
     // Heartbeat marker: the stream is alive; shown in the status bar only.
     evtSource.addEventListener("heartbeat", function () { setStatus("alive"); });
@@ -247,29 +350,47 @@ PAGE: str = """<!DOCTYPE html>
       return;
     }
     var sid = null;
+    var replay = null;
     var body = xhr.responseText || "";
     // htmx requests receive the route-line fragment (or, for a harness
     // command, a .command-result fragment whose data attributes carry the
-    // intents to apply); API callers receive JSON.
+    // intents to apply); API callers receive JSON. hx-swap="none": the page
+    // renders both as typed blocks itself.
     if (body.charAt(0) === "<") {
       var doc = new DOMParser().parseFromString(body, "text/html");
       var cmd = doc.querySelector(".command-result");
       if (cmd) {
+        var ok = cmd.getAttribute("data-ok") === "true";
+        var pre = cmd.querySelector("pre");
+        var text = (pre || cmd).textContent;
+        var target = cmd.getAttribute("data-session-id") || null;
+        if (ok && cmd.getAttribute("data-command") === "session" && target) {
+          // A /session switch: the header line, then the history replayed
+          // as typed blocks (the command itself already ran server-side).
+          renderMsg("harness", "[harness]", text.split("\\n")[0]);
+          replay = target;
+        } else {
+          renderMsg(ok ? "harness" : "error", ok ? "[harness]" : "[error]", text);
+        }
         if (cmd.getAttribute("data-new-session") === "true") { resetSession(); return; }
-        sid = cmd.getAttribute("data-session-id") || null;
+        sid = target;
       } else {
         var node = doc.querySelector("[data-session-id]");
-        if (node) { sid = node.getAttribute("data-session-id"); }
+        if (node) {
+          sid = node.getAttribute("data-session-id");
+          var m = /^\\[routed to ([^\\]]+)\\]\\s*([\\s\\S]*)$/.exec(node.textContent);
+          if (m) { renderRoute(m[1], m[2]); }
+        }
       }
     } else {
       try {
         var data = JSON.parse(body);
         sid = data.session_id;
         var route = data.route || {};
-        appendLine("router", "[routed to " + (route.agent || "?") + "] " +
-                            (route.task_title || ""));
+        renderRoute(route.agent, route.task_title);
       } catch (err) { /* non-JSON body: nothing to pin */ }
     }
+    if (replay) { replaySession(replay); }
     if (sid && sid !== sessionId) {
       sessionId = sid;
       el("session-id-input").value = sid;
