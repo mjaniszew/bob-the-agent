@@ -983,3 +983,41 @@ def test_chat_command_registry_injectable(tmp_volume: Path, cfg: HarnessConfig) 
         ] is False  # only the injected registry is consulted
     assert seen == [("web", "ABCDEFGH", "hi")]
     assert adapter.specs == []
+
+
+def test_chat_session_command_refuses_busy_target(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    del tmp_volume
+    app, adapter, _bus, _manager = make_app(cfg, delay_s=0.5)
+    with TestClient(app) as client:
+        sid = client.post("/api/chat", json={"text": "hello"}, headers=HEADERS).json()[
+            "session_id"
+        ]
+        body = client.post("/api/chat", json={"text": f"/session {sid}"}, headers=HEADERS).json()
+        assert body["ok"] is False and body["command"] == "session"
+        assert re.fullmatch(
+            r"busy \((routing|agent_running|relaying)\) — try again when the run finishes",
+            body["text"],
+        )
+        assert body["session_id"] is None  # no switch intent applied
+        htmx = {**HEADERS, "HX-Request": "true"}
+        fragment = client.post("/api/chat", data={"text": f"/session {sid}"}, headers=htmx).text
+        assert 'data-ok="false"' in fragment and 'data-session-id=""' in fragment
+        assert wait_idle(client, sid) == "idle"
+    assert len(adapter.specs) == 1
+
+
+def test_chat_busy_session_409_writes_no_user_line(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    del tmp_volume
+    app, adapter, _bus, _manager = make_app(cfg, delay_s=0.5)
+    with TestClient(app) as client:
+        sid = client.post("/api/chat", json={"text": "first"}, headers=HEADERS).json()[
+            "session_id"
+        ]
+        busy = client.post(
+            "/api/chat", json={"text": "too soon", "session_id": sid}, headers=HEADERS
+        )
+        assert busy.status_code == 409
+        assert wait_idle(client, sid) == "idle"
+    users = [r["data"]["text"] for r in transcript_records(cfg, sid) if r.get("kind") == "user"]
+    assert users == ["first"]
+    assert len(adapter.specs) == 1
