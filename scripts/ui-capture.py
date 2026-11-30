@@ -129,9 +129,14 @@ def main() -> int:
             send("/sessions")  # answered server-side: a .command-result (pre-ui3) or a [harness]/[error] block, no agent run
             wait_result(before)
             shot("2-sessions.png")
-            before = results()
             send(f'/session "{sid}"')
-            wait_result(before)
+            # a switch clears the log (ui3), so wait for the header text instead of a count
+            page.wait_for_function(
+                "/resumed session|unknown session|is archived|busy \\(/"
+                ".test(document.querySelector('#chatlog').innerText)",
+                timeout=30000,
+            )
+            page.wait_for_timeout(1500)  # let the history replay render
             shot("3-session-resume.png")
             send("what did I say first?")
             settle(footers(), soft_ms=timeout_ms)
