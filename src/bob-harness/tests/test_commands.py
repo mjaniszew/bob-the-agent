@@ -146,6 +146,26 @@ async def test_session_failed_final_is_marked(cfg) -> None:
     assert "[error] boom" in result.text
 
 
+async def test_session_history_shows_response_part_only(cfg) -> None:
+    manager = SessionManager(cfg)
+    session = await manager.get_or_create()
+    footer = "Resume this session with:\n  hermes --resume X1 -p simple\nSession:        X1"
+    await session.append_event(
+        "agent_final",
+        {
+            "text": f"Yo!\n{footer}",
+            "meta": {"agent": "hermes", "response": "Yo!", "info": footer, "activity": []},
+        },
+    )
+    await session.append_event(
+        "agent_final", {"text": "legacy full text", "meta": {"agent": "hermes"}}
+    )
+    result = await default_registry().dispatch(f"/session {session.id}", ctx(cfg, manager))
+    lines = result.text.splitlines()
+    assert lines[1:] == ["Yo!", "legacy full text"]
+    assert "Resume this session with" not in result.text
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [

@@ -1041,3 +1041,101 @@ def test_chat_command_leaves_pinned_transcript_untouched(
         assert body["ok"] is True and body["session_id"] == sid
         assert transcript.read_bytes() == before
     assert len(adapter.specs) == 1
+
+
+# ----------------------------------------------------------------------
+# UI improvement 3: reply.final response/info/activity split
+# ----------------------------------------------------------------------
+HERMES_FINAL = (
+    "Yo!\nResume this session with:\n  hermes --resume 20261130_152549_924281 -p simple\n"
+    "Session:        20261130_152549_924281\nMessages:       2 (1 user, 0 tool calls)"
+)
+
+
+def test_final_meta_carries_split(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    del tmp_volume
+    app, _adapter, bus, _manager = make_app(
+        cfg,
+        outputs=[{"agent": "hermes", "task_title": "hi"}],
+        events=[
+            StreamEvent(
+                kind="final", final_text=HERMES_FINAL, session_ref="20261130_152549_924281"
+            )
+        ],
+        delay_s=0,
+    )
+    queue = bus.subscribe("t")  # before the app loop starts; drained sync after idle
+    with TestClient(app) as client:
+        sid = client.post("/api/chat", json={"text": "hi"}, headers=HEADERS).json()["session_id"]
+        assert wait_idle(client, sid) == "idle"
+        events = client.get(f"/api/session/{sid}", headers=HEADERS).json()["events"]
+        published: list[tuple[str, dict]] = []
+        while not queue.empty():
+            published.append(queue.get_nowait())
+    final = next(e for e in events if e["kind"] == "agent_final")
+    assert final["data"]["text"] == HERMES_FINAL  # unchanged for Discord/back-compat
+    assert final["data"]["meta"]["response"] == "Yo!"
+    assert final["data"]["meta"]["info"].startswith("Resume this session with:")
+    assert final["data"]["meta"]["activity"] == []
+    # The bus payload (relayed verbatim over SSE) carries the same split.
+    payload = next(p for topic, p in published if topic == "reply.final")
+    assert payload["text"] == HERMES_FINAL
+    assert payload["meta"]["response"] == "Yo!"
+    assert payload["meta"]["info"].startswith("Resume this session with:")
+    assert payload["meta"]["activity"] == []
+    # On disk too (new transcripts carry the split; no read-side work needed).
+    disk_final = next(r for r in transcript_records(cfg, sid) if r["kind"] == "agent_final")
+    assert disk_final["data"]["meta"]["response"] == "Yo!"
+
+
+def test_failed_final_has_no_split(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    del tmp_volume
+    app, _adapter, _bus, _manager = make_app(
+        cfg,
+        outputs=[{"agent": "hermes", "task_title": "hi"}],
+        events=[StreamEvent(kind="failed", error="boom")],
+        delay_s=0,
+    )
+    with TestClient(app) as client:
+        sid = client.post("/api/chat", json={"text": "hi"}, headers=HEADERS).json()["session_id"]
+        assert wait_idle(client, sid) == "idle"  # a failed run returns to idle
+        events = client.get(f"/api/session/{sid}", headers=HEADERS).json()["events"]
+    final = next(e for e in events if e["kind"] == "agent_final")
+    meta = final["data"]["meta"]
+    assert meta["failed"] is True
+    assert final["data"]["text"] == "[run failed] boom"
+    for key in ("response", "info", "activity"):
+        assert key not in meta
+    disk_final = next(r for r in transcript_records(cfg, sid) if r["kind"] == "agent_final")
+    assert "response" not in disk_final["data"]["meta"]
+
+
+def test_transcript_enriches_legacy_final(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    del tmp_volume
+    app, _adapter, _bus, manager = make_app(cfg, delay_s=0)
+    with TestClient(app) as client:
+        sid = client.post("/api/chat", json={"text": "hi"}, headers=HEADERS).json()["session_id"]
+        assert wait_idle(client, sid) == "idle"
+        transcript = manager.sessions_root / sid / "transcript.jsonl"
+        # A final recorded before improvement 3: text + meta, no split keys.
+        JsonlWriter(transcript).append(
+            {
+                "ts": datetime.now(UTC).isoformat(),
+                "session_id": sid,
+                "kind": "agent_final",
+                "state": "idle",
+                "data": {"text": HERMES_FINAL, "meta": {"agent": "hermes"}},
+            }
+        )
+        before = transcript.read_bytes()
+        events = client.get(f"/api/session/{sid}", headers=HEADERS).json()["events"]
+        after = transcript.read_bytes()
+    legacy = [e for e in events if e["kind"] == "agent_final"][-1]
+    assert legacy["data"]["text"] == HERMES_FINAL
+    assert legacy["data"]["meta"]["agent"] == "hermes"
+    assert legacy["data"]["meta"]["response"] == "Yo!"
+    assert legacy["data"]["meta"]["info"].startswith("Resume this session with:")
+    assert legacy["data"]["meta"]["activity"] == []
+    assert after == before  # enrichment is read-side only
+    raw = [r for r in read_jsonl(transcript) if r["kind"] == "agent_final"][-1]
+    assert raw["data"]["meta"] == {"agent": "hermes"}
