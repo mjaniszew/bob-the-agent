@@ -276,3 +276,11 @@ async def test_session_archived_is_refused(cfg) -> None:
     assert result.ok is False
     assert result.text == f"session {session.id} is archived"
     assert result.switch_session is None
+
+
+async def test_multiline_command_is_still_a_command(cfg) -> None:
+    """``re.DOTALL``: everything after the name is args; /sessions ignores them."""
+    assert CommandRegistry.parse("/sessions\nmore") == ("sessions", "more")
+    result = await default_registry().dispatch("/sessions\nmore", ctx(cfg, SessionManager(cfg)))
+    assert result is not None and result.ok and result.command == "sessions"
+    assert result.text == "no sessions yet"

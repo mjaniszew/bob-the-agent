@@ -900,3 +900,19 @@ async def test_declined_command_is_never_routed(
     assert bot.turn_tasks == ()
     assert session_dir_count(manager) == 0
     assert any("not handled" in record.getMessage() for record in caplog.records)
+
+
+async def test_command_appends_nothing_to_channel_transcript(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, adapter, client = await _make_bot(cfg, monkeypatch, delay_s=0.0)
+    chan = client.channels[5100]
+    own = await _guild_turn(bot, client, 5100, 5101, "hello")
+    transcript = manager.sessions_root / own.id / "transcript.jsonl"
+    before = transcript.read_bytes()
+    runs = len(adapter.specs)
+    for text in ("/sessions", "/help", "/status", f"/session {own.id}"):
+        await bot.on_message(make_message(client, text, channel=chan, user=FakeUser(5101)))
+    await settle(0.001)
+    assert transcript.read_bytes() == before
+    assert len(adapter.specs) == runs

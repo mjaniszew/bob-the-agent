@@ -1021,3 +1021,23 @@ def test_chat_busy_session_409_writes_no_user_line(tmp_volume: Path, cfg: Harnes
     users = [r["data"]["text"] for r in transcript_records(cfg, sid) if r.get("kind") == "user"]
     assert users == ["first"]
     assert len(adapter.specs) == 1
+
+
+def test_chat_command_leaves_pinned_transcript_untouched(
+    tmp_volume: Path, cfg: HarnessConfig
+) -> None:
+    del tmp_volume
+    app, adapter, _bus, manager = make_app(cfg, delay_s=0)
+    with TestClient(app) as client:
+        sid = client.post("/api/chat", json={"text": "hello"}, headers=HEADERS).json()[
+            "session_id"
+        ]
+        assert wait_idle(client, sid) == "idle"
+        transcript = manager.sessions_root / sid / "transcript.jsonl"
+        before = transcript.read_bytes()
+        body = client.post(
+            "/api/chat", json={"text": "/sessions", "session_id": sid}, headers=HEADERS
+        ).json()
+        assert body["ok"] is True and body["session_id"] == sid
+        assert transcript.read_bytes() == before
+    assert len(adapter.specs) == 1
