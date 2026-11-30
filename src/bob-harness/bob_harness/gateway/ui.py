@@ -200,11 +200,12 @@ PAGE: str = """<!DOCTYPE html>
     if (meta.info) { renderMsg("info", "[info]", meta.info, ts); }
   }
 
-  // The route line is single-sourced from the POST /api/chat answer; it goes
-  // above a streaming block that may already be showing.
-  function renderRoute(agent, title, ts) {
-    var streaming = el("chatlog").querySelector(".msg-streaming");
-    renderMsg("router", "[routed to " + (agent || "?") + "]", title || "", ts, streaming);
+  // The route line is single-sourced from the POST /api/chat answer. A live
+  // one goes right after its turn's [you] block (``after``): with a fast run
+  // the SSE blocks may already be showing when the POST answer arrives.
+  function renderRoute(agent, title, ts, after) {
+    var before = (after && after.parentNode === el("chatlog")) ? after.nextSibling : null;
+    return renderMsg("router", "[routed to " + (agent || "?") + "]", title || "", ts, before);
   }
 
   // A transcript event (GET /api/session/{id}) in the live format, stamped
@@ -243,11 +244,12 @@ PAGE: str = """<!DOCTYPE html>
   // collected the form values when htmx:beforeRequest fires, so the request
   // still carries the text. The sent text is kept for restoreUnsent().
   var lastSent = "";
+  var pendingUser = null;  // the live turn's [you] block: its route line goes right after it
   el("chat-form").addEventListener("htmx:beforeRequest", function (evt) {
     if (evt.detail.elt !== el("chat-form")) { return; }
     var input = el("chat-text");
     lastSent = input.value;
-    appendLine("user", "[you] " + lastSent);
+    pendingUser = appendLine("user", "[you] " + lastSent);
     input.value = "";
     input.focus();
   });
@@ -380,7 +382,7 @@ PAGE: str = """<!DOCTYPE html>
         if (node) {
           sid = node.getAttribute("data-session-id");
           var m = /^\\[routed to ([^\\]]+)\\]\\s*([\\s\\S]*)$/.exec(node.textContent);
-          if (m) { renderRoute(m[1], m[2]); }
+          if (m) { renderRoute(m[1], m[2], null, pendingUser); }
         }
       }
     } else {
@@ -388,7 +390,7 @@ PAGE: str = """<!DOCTYPE html>
         var data = JSON.parse(body);
         sid = data.session_id;
         var route = data.route || {};
-        renderRoute(route.agent, route.task_title);
+        renderRoute(route.agent, route.task_title, null, pendingUser);
       } catch (err) { /* non-JSON body: nothing to pin */ }
     }
     if (replay) { replaySession(replay); }
