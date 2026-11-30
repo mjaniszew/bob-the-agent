@@ -64,6 +64,28 @@ def test_tree_registers_exactly_the_discord_commands() -> None:
     ]
 
 
+def test_session_payload_pins_the_signature_trick() -> None:
+    """Guards the ``__signature__`` / private param-description attribute
+    trick in ``_make_command``: if discord.py stops honouring it, the synced
+    payload loses the ``id`` option (offline client, no HTTP)."""
+    tree = build_tree(
+        discord.Client(intents=discord.Intents.none()), default_registry(), _Recorder()
+    )
+    assert {command.name for command in tree.get_commands()} == {
+        "help", "sessions", "session", "new", "status"
+    }
+    session = tree.get_command("session")
+    assert session is not None
+    assert session.to_dict(tree)["options"] == [
+        {
+            "type": 3,
+            "name": "id",
+            "description": "session id (8 chars, see /sessions)",
+            "required": True,
+        }
+    ]
+
+
 def test_tree_skips_commands_not_on_discord_and_caps_descriptions() -> None:
     registry = CommandRegistry()
 
