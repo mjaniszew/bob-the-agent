@@ -235,9 +235,10 @@ async def test_chat_path_discord_gateway_router_adapter_final(
         finals = [row for row in records if row.get("kind") == "agent_final"]
         assert finals and finals[-1]["data"]["text"] == "hermes done"
 
-        # The fake Discord channel observed the route line AND the final reply.
+        # The fake Discord channel observed the working placeholder (built
+        # from the route's task title) edited into the final reply.
         sends = client.sent_to[channel.id]
-        assert any("[routed to hermes] discord triage" in text for text in sends)
+        assert sends == ["-# ⏳ working on: discord triage"]
         assert client.edits and client.edits[-1][1] == "hermes done"
     finally:
         await bot.stop()
@@ -925,23 +926,20 @@ async def test_scenario7_faithful_relay_discord_superset_audit(
         route_rows = [row for row in records if row.get("kind") == "router"]
         assert route_rows
         route_line = f"[routed to hermes] {route_rows[0]['data']['task_title']}"
-        carried = [*chunks, *finals, route_line]
-        stream_text = route_line + "".join(chunks)
-        for text in sends + edits:
-            if not text.strip():
-                continue
-            assert text in stream_text or text in final_text or text == final_text
-        assert route_line in sends
-        for carried_text in [*chunks, *finals]:
-            assert any(
-                carried_text == text or carried_text in text for text in visible
-            )
+        placeholder = f"-# ⏳ working on: {route_rows[0]['data']['task_title']}"
+        # Discord shows ONLY the placeholder and the user-facing response; the
+        # route line, stream chunks and tool progress stay in the transcript
+        # (and the web UI) — the relay itself is still faithful there.
+        for text in visible:
+            assert text in (placeholder, final_text)
+        assert sends[0] == placeholder
+        assert route_line not in visible
+        for chunk_text in chunks:
+            assert not any(chunk_text in text for text in visible)
         tool_rows = [text for text in chunks if text.startswith("[tool]")]
         assert tool_rows and "grep summary" in tool_rows[0]
-        assert any(tool_rows[0] in text for text in visible)
         assert client.edits and client.edits[-1][1] == finals[-1]
         assert finals[-1] == final_text
-        assert carried
         assert all("[run failed]" not in text for text in visible)
     finally:
         await bot.stop()

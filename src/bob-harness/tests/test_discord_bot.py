@@ -293,8 +293,12 @@ async def test_dm_turn_roundtrip(
     final_records = [record for record in records if record.get("kind") == "agent_final"]
     assert final_records and final_records[-1]["data"]["text"] == "done"
     sends = client.sent_to[dm.id]
-    assert any("[routed to opencode] discord turn" in text for text in sends)
+    # Discord shows a short placeholder (never the raw route line / chunks)
+    # that the final edits in place into the response.
+    assert sends == ["-# ⏳ working on: discord turn"]
     assert client.edits and client.edits[-1][1] == "done"
+    shown = sends + [edit[1] for edit in client.edits]
+    assert not any("[routed to" in text for text in shown)
 
 
 async def test_new_thread_and_session(
@@ -434,9 +438,9 @@ async def test_edit_in_place_coalescing(
     cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """chunk_ms=40 with the real clock (spec's deterministic coalescing test):
-    6 rapid handle_chunk calls fire as three same-tick bursts 60ms apart, so
-    the bursts coalesce across the 40ms windows into ONE send + a few edits —
-    never one edit per chunk."""
+    6 rapid handle_chunk calls fire as three same-tick bursts 60ms apart. The
+    stream is shown as ONE placeholder message (never the raw chunks, never an
+    edit per chunk); the final edits that same message into the reply."""
     bot, _bus, _manager, _adapter, client = await _make_bot(
         cfg, monkeypatch, chunk_ms=40.0
     )
@@ -453,16 +457,12 @@ async def test_edit_in_place_coalescing(
 
     await asyncio.gather(*(burst(index) for index in range(3)))
     await asyncio.sleep(0.15)
-    assert 2 <= len(client.edits) <= 4  # coalesced, NOT 6
-    targets = {id(edit[0]) for edit in client.edits}
-    assert len(targets) == 1  # one message object edited in place
-    texts = [edit[1] for edit in client.edits]
-    assert all(len(texts[i]) < len(texts[i + 1]) for i in range(len(texts) - 1))
-    assert texts[-1] == "t0t1t2t3t4t5"
+    assert client.sent_to[chan.id] == ["-# ⏳ working…"]  # one placeholder send
+    assert client.edits == []  # unchanged placeholder: no edit per chunk
+    placeholder_msg = bot._stream[sid].message
     await bot.handle_final(sid, "FINAL", failed=False)
     await settle(0.001)
-    assert client.edits[-1][1] == "FINAL"
-    assert id(client.edits[-1][0]) == id(client.edits[0][0])
+    assert client.edits == [(placeholder_msg, "FINAL")]
 
 
 async def test_final_chunking_max_1900(
@@ -513,7 +513,7 @@ async def test_failed_final_honest(cfg: HarnessConfig, monkeypatch: pytest.Monke
     session = await manager.get_or_create(channel_handle=f"discord:{chan.id}")
     await bot.wait_turns()
     await settle(0.001)
-    assert client.edits and client.edits[-1][1].startswith("[run failed] boom")
+    assert client.edits and client.edits[-1][1] == "⚠️ run failed: boom"
     records = transcript_records(cfg, session.id)
     final_rows = [row for row in records if row.get("kind") == "agent_final"]
     assert final_rows and final_rows[-1]["data"]["text"].startswith("[run failed] boom")
@@ -719,8 +719,8 @@ async def test_stream_preview_capped_to_discord_limit(
 ) -> None:
     """A streamed buffer past Discord's 2000-char ceiling must never be sent or
     edited verbatim (live: 400 Invalid Form Body, the stream then died). The
-    preview shows the newest tail, prefixed with an ellipsis; the full text
-    still arrives via handle_final's 1900-char slicing."""
+    preview is a short placeholder no matter how much streams in; the full
+    reply arrives via handle_final's splitter."""
     bot, _bus, _manager, _adapter, client = await _make_bot(cfg, monkeypatch, chunk_ms=1.0)
     chan = client.channels[5100]
     sid = "CCCC3333"
@@ -731,8 +731,7 @@ async def test_stream_preview_capped_to_discord_limit(
     await asyncio.sleep(0.02)
     shown = client.sent_to[chan.id] + [edit[1] for edit in client.edits]
     assert shown, "stream never reached the channel"
-    assert all(len(text) <= 1900 for text in shown)
-    assert shown[-1].endswith("END") and shown[-1].startswith("…")
+    assert shown == ["-# ⏳ working…"]
     assert sid in bot._stream, "stream must stay alive (no failed edit)"
 
 
@@ -761,7 +760,11 @@ async def test_sessions_command_lists_without_routing(
     await _web_session(manager)
     await bot.on_message(make_message(client, "/sessions", channel=chan, user=FakeUser(5101)))
     await settle(0.001)
-    assert any("sessions (newest first)" in text for text in client.sent_to[chan.id])
+    sends = client.sent_to[chan.id]
+    assert len(sends) == 1
+    # command tables are a ```text code block so the columns align
+    assert sends[0].startswith("```text\nsessions (newest first)")
+    assert sends[0].endswith("\n```")
     assert adapter.specs == []  # never routed / no agent run
     assert bot.turn_tasks == ()
 
@@ -783,7 +786,7 @@ async def test_session_command_rebinds_channel_and_continues(
     await bot.on_message(
         make_message(client, f'/session "{target.id}"', channel=chan, user=FakeUser(5101))
     )
-    assert client.sent_to[chan.id][-1].startswith(f"resumed session {target.id}")
+    assert client.sent_to[chan.id][-1].startswith(f"```text\nresumed session {target.id}")
     bound = manager.find_by_channel("discord:5100")
     assert bound is not None and bound.id == target.id
     assert (await manager.get_or_create(own.id)).channel is None
@@ -865,7 +868,9 @@ async def test_long_session_output_split_max_three(
     sends = client.sent_to[chan.id]
     assert 2 <= len(sends) <= 3
     assert all(len(text) <= 1900 for text in sends)
-    assert sends[0].startswith(f"resumed session {target.id}")
+    assert sends[0].startswith(f"```text\nresumed session {target.id}")
+    # fences stay balanced across the parts; the overflow ends in "…"
+    assert all(text.startswith("```text\n") and text.endswith("```") for text in sends)
 
 
 async def test_untrusted_discord_cannot_see_or_resume_web_sessions(
@@ -1000,7 +1005,7 @@ async def test_session_interaction_rebinds_channel_and_continues(
     target = await _web_session(manager)
     interaction = FakeInteraction(FakeMember(5101, roles=[]), chan)
     await bot.handle_interaction_command(interaction, f"/session {target.id}")
-    assert interaction.followup.texts[0].startswith(f"resumed session {target.id}")
+    assert interaction.followup.texts[0].startswith(f"```text\nresumed session {target.id}")
     bound = manager.find_by_channel("discord:5100")
     assert bound is not None and bound.id == target.id
     assert bot._session_channels[target.id] == chan.id
@@ -1173,8 +1178,8 @@ async def test_discord_final_carries_response_info_split(
     cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # UI improvement 3 parity: a Discord-run final persists the same
-    # response/info split as a web run (the web UI replays it), while the
-    # text sent to Discord stays the full, unchanged reply.
+    # response/info split as a web run (the web UI replays it). Discord
+    # itself shows ONLY the response: the placeholder is edited into it.
     final_text = f"Yo!\n{_HERMES_FOOTER}"
     bot, bus, manager, _adapter, client = await _make_bot(
         cfg,
@@ -1195,8 +1200,141 @@ async def test_discord_final_carries_response_info_split(
     assert meta["response"] == "Yo!"
     assert meta["info"] == _HERMES_FOOTER
     assert meta["activity"] == []
-    assert client.edits and client.edits[-1][1] == final_text
+    assert client.sent_to[dm.id] == ["-# ⏳ working on: greet"]
+    assert client.edits and client.edits[-1][1] == "Yo!"
+    shown = client.sent_to[dm.id] + [edit[1] for edit in client.edits]
+    for text in shown:
+        assert "Resume this session" not in text
+        assert "Session:" not in text
+        assert "[routed to" not in text
     bus_finals = [p for topic, p in drain_probe(probe) if topic == "reply.final"]
     assert bus_finals and bus_finals[-1]["text"] == final_text
     assert bus_finals[-1]["meta"]["response"] == "Yo!"
     assert bus_finals[-1]["meta"]["info"] == _HERMES_FOOTER
+
+
+# ----------------------------------------------------------------------
+# Discord presentation: response only, placeholder preview, clean splitting
+# ----------------------------------------------------------------------
+
+
+async def test_placeholder_shows_task_title_not_raw_chunks(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, _manager, _adapter, client = await _make_bot(cfg, monkeypatch, chunk_ms=1.0)
+    chan = client.channels[5100]
+    sid = "DDDD4444"
+    bot._session_channels[sid] = chan.id
+    await bot.handle_chunk(sid, "routed by fallback rules", source="system")
+    await bot.handle_chunk(sid, "[routed to hermes] Plan the trip", source="router")
+    await bot.handle_chunk(sid, "┊ 🔍 searching flights", source="agent")
+    await bot.handle_chunk(sid, "partial answer", source="agent")
+    await settle(1.0)
+    assert client.sent_to[chan.id] == ["-# ⏳ working on: Plan the trip"]
+    assert client.edits == []
+    placeholder_msg = bot._stream[sid].message
+    await bot.handle_final(
+        sid,
+        "Here is the plan.\n" + _HERMES_FOOTER,
+        failed=False,
+        meta={"response": "Here is the plan.", "info": _HERMES_FOOTER, "activity": []},
+    )
+    assert client.edits == [(placeholder_msg, "Here is the plan.")]
+    assert client.sent_to[chan.id] == ["-# ⏳ working on: Plan the trip"]
+
+
+async def test_long_response_sent_as_multiple_messages(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, _manager, _adapter, client = await _make_bot(cfg, monkeypatch, chunk_ms=1.0)
+    chan = client.channels[5100]
+    sid = "EEEE5555"
+    bot._session_channels[sid] = chan.id
+    await bot.handle_chunk(sid, "[routed to hermes] Write an essay", source="router")
+    await settle(1.0)
+    paragraphs = [f"Paragraph {index}. " + "word " * 150 for index in range(6)]
+    response = "\n\n".join(paragraph.strip() for paragraph in paragraphs)
+    await bot.handle_final(
+        sid, response + "\n" + _HERMES_FOOTER, failed=False, meta={"response": response}
+    )
+    edited = client.edits[-1][1]
+    rest = client.sent_to[chan.id][1:]  # after the placeholder
+    parts = [edited, *rest]
+    assert len(parts) >= 2
+    assert all(len(part) <= 1900 for part in parts)
+    assert parts[0].startswith("Paragraph 0.")
+    assert all(part.lstrip().startswith("Paragraph") for part in parts)  # para cuts
+    assert "".join(parts) == response  # nothing dropped
+    assert not any("Resume this session" in part for part in parts)
+
+
+async def test_final_without_meta_response_is_split_on_the_fly(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, _manager, _adapter, client = await _make_bot(cfg, monkeypatch, chunk_ms=1.0)
+    chan = client.channels[5100]
+    sid = "FFFF6666"
+    bot._session_channels[sid] = chan.id
+    await bot.handle_final(sid, f"Yo!\n{_HERMES_FOOTER}", failed=False)
+    assert client.sent_to[chan.id] == ["Yo!"]
+    await bot.handle_final(sid, "", failed=False, meta={"response": ""})
+    assert client.sent_to[chan.id][-1] == "(empty reply)"
+
+
+async def test_failed_run_shows_warning_via_pump(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, bus, _manager, _adapter, client = await _make_bot(cfg, monkeypatch, chunk_ms=1.0)
+    chan = client.channels[5100]
+    sid = "GGGG7777"
+    bot._session_channels[sid] = chan.id
+    await bus.publish(
+        "reply.final",
+        {
+            "session_id": sid,
+            "text": "[run failed] adapter stream ended without a final event",
+            "meta": {"failed": True},
+        },
+    )
+    await settle(1.0)
+    assert client.sent_to[chan.id] == [
+        "⚠️ run failed: adapter stream ended without a final event"
+    ]
+
+
+async def test_pump_renders_response_only_for_hermes_footer(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, bus, _manager, _adapter, client = await _make_bot(cfg, monkeypatch, chunk_ms=1.0)
+    chan = client.channels[5100]
+    sid = "HHHH8888"
+    bot._session_channels[sid] = chan.id
+    await bus.publish(
+        "reply.chunk",
+        {"session_id": sid, "seq": 0, "text": "[routed to hermes] Greet", "source": "router"},
+    )
+    await bus.publish(
+        "reply.chunk", {"session_id": sid, "seq": 1, "text": "Yo", "source": "agent"}
+    )
+    await settle(1.0)
+    final_text = f"Yo! 👋 What can I help you with?\n\n{_HERMES_FOOTER}"
+    await bus.publish(
+        "reply.final",
+        {
+            "session_id": sid,
+            "text": final_text,
+            "meta": {
+                "agent": "hermes",
+                "response": "Yo! 👋 What can I help you with?",
+                "info": _HERMES_FOOTER,
+                "activity": ["↻ Resumed session 20261130_152549_924281 (1 user message)"],
+            },
+        },
+    )
+    await settle(1.0)
+    assert client.sent_to[chan.id] == ["-# ⏳ working on: Greet"]
+    assert client.edits[-1][1] == "Yo! 👋 What can I help you with?"
+    shown = client.sent_to[chan.id] + [edit[1] for edit in client.edits]
+    for text in shown:
+        assert "Resume this session" not in text and "Session:" not in text
+        assert "[routed to" not in text and "Resumed session" not in text
