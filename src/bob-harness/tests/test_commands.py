@@ -259,3 +259,18 @@ async def test_web_and_terminal_ignore_trust_flag(cfg) -> None:
         c = CommandContext(cfg=cfg, manager=manager, surface=surface, trusted=False)
         result = await default_registry().dispatch("/sessions", c)
         assert [row["session_id"] for row in result.data["sessions"]] == [web]
+
+
+async def test_session_archived_is_refused(cfg) -> None:
+    manager = SessionManager(cfg)
+    session = await manager.get_or_create()
+    await session.append_event("user", {"text": "old"})
+    await manager.move(session, "routing")
+    await manager.move(session, "agent_running")
+    await manager.move(session, "relaying")
+    await manager.move(session, "idle")
+    session.archive()
+    result = await default_registry().dispatch(f"/session {session.id}", ctx(cfg, manager))
+    assert result.ok is False
+    assert result.text == f"session {session.id} is archived"
+    assert result.switch_session is None

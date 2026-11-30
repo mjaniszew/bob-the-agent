@@ -857,3 +857,19 @@ async def test_trusted_discord_sees_web_sessions(
     web = await _web_session(manager)
     await bot.on_message(make_message(client, "/sessions", channel=chan, user=FakeUser(5101)))
     assert web.id in client.sent_to[chan.id][-1]
+
+
+async def test_session_command_archived_target_reply(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, _adapter, client = await _make_bot(
+        cfg, monkeypatch, users="5101", delay_s=0.0
+    )
+    chan = client.channels[5100]
+    target = await _web_session(manager)
+    target.archive()
+    await bot.on_message(
+        make_message(client, f"/session {target.id}", channel=chan, user=FakeUser(5101))
+    )
+    assert client.sent_to[chan.id][-1] == f"session {target.id} is archived"
+    assert manager.find_by_channel("discord:5100") is None
