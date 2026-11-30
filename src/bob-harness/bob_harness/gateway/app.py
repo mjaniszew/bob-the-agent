@@ -633,7 +633,12 @@ def create_app(
             )
             return HTMLResponse(fragment)
         return JSONResponse(
-            {"session_id": session.id, "state": session.state, "route": route.model_dump()}
+            {
+                "session_id": session.id,
+                "state": session.state,
+                "route": route.model_dump(),
+                "fallback": fallback_engaged,
+            }
         )
 
     # ------------------------------------------------------------------

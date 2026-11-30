@@ -315,7 +315,7 @@ def test_round_trip_bus_transcript_mapping(tmp_volume: Path, cfg: HarnessConfig)
         response = client.post("/api/chat", json={"text": "refactor the parser"}, headers=HEADERS)
         assert response.status_code == 200
         body = response.json()
-        assert set(body) == {"session_id", "state", "route"}
+        assert set(body) == {"session_id", "state", "route", "fallback"}
         session_id = body["session_id"]
         assert body["route"]["agent"] == "opencode"
         url = f"/api/chat/stream?session_id={session_id}&heartbeat_s=15"

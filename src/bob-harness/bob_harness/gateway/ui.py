@@ -16,9 +16,12 @@ Design notes (bounded polish per D8):
   exchanges it for the HttpOnly ``bob_harness_session`` cookie via ``POST
   /api/login``; the key is kept ONLY in ``sessionStorage`` — the raw key never
   reaches the wire again after the exchange and the cookie never carries it.
-- Fallback banner (m4b web half, section 7.3): shows permanently when a
-  ``reply.chunk`` with ``source == "system"`` or a ``reply.final`` with
-  ``meta.fallback`` arrives; the reset button merely hides it CLIENT-SIDE and
+- Fallback banner (m4b web half, section 7.3): sourced from the ``POST
+  /api/chat`` answer like the route line (the htmx fragment's
+  ``data-fallback="true"`` / the JSON ``fallback``): the banner shows
+  permanently and ONE ``[harness] routed by fallback rules`` block goes right
+  after the route line. A ``reply.chunk`` with ``source == "system"`` only
+  (re)shows the banner. The reset button merely hides it CLIENT-SIDE and
   documents that the NEXT message routes normally again (design 7.3: "when
   quota returns, nothing to migrate") — no API call is invented. The
   ledger-backed half is the R5 transcript ``system`` banner data.
@@ -154,7 +157,6 @@ PAGE: str = """<!DOCTYPE html>
   "use strict";
   var sessionId = null;
   var evtSource = null;
-  var fallbackNoted = false;  // one "[harness] routed by fallback rules" per turn
 
   function el(id) { return document.getElementById(id); }
 
@@ -315,11 +317,9 @@ PAGE: str = """<!DOCTYPE html>
     evtSource.addEventListener("reply.chunk", function (ev) {
       var payload = JSON.parse(ev.data);
       setStatus("live");
-      if (payload.source === "system") {
-        showBanner();
-        if (!fallbackNoted) { fallbackNoted = true; appendLine("harness", "routed by fallback rules"); }
-        return;
-      }
+      // The fallback notice block comes from the POST answer; the SSE
+      // system chunk only (re)shows the banner.
+      if (payload.source === "system") { showBanner(); return; }
       // The route line comes from the POST answer: the SSE copy is ignored.
       if (payload.source === "router") { return; }
       var text = String(payload.text || "");
@@ -334,8 +334,6 @@ PAGE: str = """<!DOCTYPE html>
       var payload = JSON.parse(ev.data);
       var streaming = el("chatlog").querySelector(".msg-streaming");
       if (streaming) { streaming.parentNode.removeChild(streaming); }
-      fallbackNoted = false;
-      if (payload.meta && payload.meta.fallback) { showBanner(); }
       renderFinal(payload);
     });
     // State transitions are shown in the header, not as log lines.
@@ -399,6 +397,8 @@ PAGE: str = """<!DOCTYPE html>
       return;
     }
     var sid = null;
+    var routeBlock = null;
+    var fellBack = false;
     var replay = null;
     var replayAnchor = null;
     var body = xhr.responseText || "";
@@ -432,7 +432,8 @@ PAGE: str = """<!DOCTYPE html>
         if (node) {
           sid = node.getAttribute("data-session-id");
           var m = /^\\[routed to ([^\\]]+)\\]\\s*([\\s\\S]*)$/.exec(node.textContent);
-          if (m) { renderRoute(m[1], m[2], null, pendingUser); }
+          if (m) { routeBlock = renderRoute(m[1], m[2], null, pendingUser); }
+          fellBack = node.getAttribute("data-fallback") === "true";
         }
       }
     } else {
@@ -440,8 +441,14 @@ PAGE: str = """<!DOCTYPE html>
         var data = JSON.parse(body);
         sid = data.session_id;
         var route = data.route || {};
-        renderRoute(route.agent, route.task_title, null, pendingUser);
+        routeBlock = renderRoute(route.agent, route.task_title, null, pendingUser);
+        fellBack = data.fallback === true;
       } catch (err) { /* non-JSON body: nothing to pin */ }
+    }
+    if (fellBack) {
+      showBanner();
+      renderMsg("harness", "[harness]", "routed by fallback rules", null,
+        routeBlock ? routeBlock.nextSibling : null);
     }
     if (replay) { replaySession(replay, replayAnchor); }
     if (sid && sid !== sessionId) {
