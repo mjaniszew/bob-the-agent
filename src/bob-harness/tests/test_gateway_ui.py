@@ -116,3 +116,8 @@ def test_input_clear_hooks_present() -> None:
     assert 'addEventListener("htmx:beforeRequest"' in PAGE
     assert "evt.detail.elt" in PAGE
     assert "restoreUnsent" in PAGE
+
+
+def test_command_result_hooks_present() -> None:
+    assert "data-new-session" in PAGE
+    assert ".command-result" in PAGE
