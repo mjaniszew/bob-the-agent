@@ -94,13 +94,15 @@ terminal cli.main ───┘   (None => not a command => normal routing)
 
 #### `reply.final` payload and message formatting
 
-The hermes one-shot CLI appends a session footer (and may print progress lines) to every reply. The split happens server-side in `bob_harness/gateway/reply_format.split_reply`, called from `gateway/app.py`:
+The hermes one-shot CLI appends a session footer (and may print progress lines) to every reply. The split happens server-side in `bob_harness/gateway/reply_format.split_reply`, applied through `reply_format.with_split` by both relay loops (`gateway/app.py` for web runs, `gateway/discord_bot.py` for Discord runs):
 
-- `reply.final.text` is unchanged: the full reply, which Discord and other consumers keep using.
-- `reply.final.meta` additionally carries `response` (user-facing answer), `info` (the session footer or `null`) and `activity` (list of `┊ ...` / `↻ Resumed session ...` lines). Failed finals are not split.
-- The same `meta` is persisted in `agent_final` transcript events.
+- `reply.final.text` is unchanged: the full reply, which Discord and other consumers keep using (the text sent to Discord is the full reply).
+- `reply.final.meta` additionally carries `response` (user-facing answer), `info` (the session footer or `null`) and `activity` (list of `┊ ...` / `↻ Resumed session ...` lines; a resume line that hermes wrapped is joined back into one entry). Failed finals are not split.
+- The footer starts at the last `Resume this session with:` line that is followed only by `hermes ...` command lines / footer keys (otherwise at a trailing `Session:`/`Messages:` key block); blank lines around the response are dropped, its indentation is kept.
+- The same `meta` is persisted in `agent_final` transcript events, for web and Discord runs alike.
 - `GET /api/session/{id}` enriches older transcripts that lack the split, read-side, with the same function.
-- The web UI renders `response` / `info` / `activity` as separate typed blocks; `/session` history text (`commands/builtin.py`, Discord and terminal) shows only the response part.
+- The web UI renders `response` / `info` / `activity` as separate typed blocks (an empty reply shows `[response] (empty reply)`); `/session` history text (`commands/builtin.py`, Discord and terminal) shows only the response part and skips empty replies.
+- The web route line and the fallback notice come from the `POST /api/chat` answer (htmx fragment `data-fallback`, JSON `fallback`), not from the SSE stream; a web `/session` switch clears the chat log and replays only the target session.
 
 ### Services
 
