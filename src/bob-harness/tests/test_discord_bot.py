@@ -342,6 +342,21 @@ async def test_new_falls_back_without_threads(
     assert archived.archived is True
 
 
+async def test_new_message_reports_session_resolve_error(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, adapter, client = await _make_bot(cfg, monkeypatch, delay_s=0.0)
+    chan = client.channels[5100]
+
+    async def broken(*_args: object, **_kwargs: object) -> None:
+        raise ValueError("handle bound to an archived session")
+
+    monkeypatch.setattr(manager, "get_or_create", broken)
+    await bot.on_message(make_message(client, "/new", channel=chan, user=FakeUser(5101)))
+    assert client.sent_to[chan.id] == ["command failed: handle bound to an archived session"]
+    assert chan.threads_created == [] and adapter.specs == []
+
+
 async def test_new_refuses_busy(cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch) -> None:
     bot, _bus, manager, _adapter, client = await _make_bot(cfg, monkeypatch, chunk_ms=1.0)
     chan = client.channels[5100]
