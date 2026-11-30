@@ -92,6 +92,16 @@ terminal cli.main ───┘   (None => not a command => normal routing)
 - Adding a command: write `async def handler(ctx, args) -> CommandResult` and call `registry.register(name, handler, usage=..., summary=..., surfaces=...)` in `builtin.default_registry()`. `/help` is generated from the registry, per surface.
 - Pattern: follows the Pax slash-command pattern (Pydantic AI's Pax TUI: a registry plus a generated `/help`). Pax itself is not used, since it is a standalone TUI with its own session store.
 
+#### `reply.final` payload and message formatting
+
+The hermes one-shot CLI appends a session footer (and may print progress lines) to every reply. The split happens server-side in `bob_harness/gateway/reply_format.split_reply`, called from `gateway/app.py`:
+
+- `reply.final.text` is unchanged: the full reply, which Discord and other consumers keep using.
+- `reply.final.meta` additionally carries `response` (user-facing answer), `info` (the session footer or `null`) and `activity` (list of `┊ ...` / `↻ Resumed session ...` lines). Failed finals are not split.
+- The same `meta` is persisted in `agent_final` transcript events.
+- `GET /api/session/{id}` enriches older transcripts that lack the split, read-side, with the same function.
+- The web UI renders `response` / `info` / `activity` as separate typed blocks; `/session` history text (`commands/builtin.py`, Discord and terminal) shows only the response part.
+
 ### Services
 
 | Service | Description | Port |

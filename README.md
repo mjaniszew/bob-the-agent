@@ -120,6 +120,30 @@ See [Discord Setup](docs/DISCORD_SETUP.md) for detailed instructions.
 
 Open `http://127.0.0.1:8181`, paste the API key once when prompted (it is exchanged for a cookie), then type a message. The input field clears on every send and your message is echoed in the chat log as `[you] ...`. If a send fails, the text is put back so nothing is lost.
 
+Every chat entry is a block with an `HH:MM:SS` timestamp, a type tag and a color:
+
+| Tag | Meaning | Color |
+|-----|---------|-------|
+| `[you]` | Your message | black |
+| `[routed to <agent>]` | Router decision (once per turn) | blue |
+| `[response]` | The agent's answer, without the hermes footer | green |
+| `[info]` | Hermes session footer (resume command, session id, ...), monospace | grey block |
+| `[tool]` | Activity such as `┊ ...` tool progress and `↻ Resumed session ...` | purple |
+| `[error]` | Failed run or request | red |
+| `[harness]` | Command output and notices | amber |
+
+Streaming chunks appear in a transient block that the final reply replaces, so nothing is duplicated. `session.status` changes show in the header label, not in the log. `/session` replays history in the same format.
+
+```
+15:25:49 [routed to hermes] Casual greeting
+15:25:53 [response] Yo! 👋 What can I help you with …
+15:25:53 [info]
+         Resume this session with:
+           hermes --resume 20261130_152549_924281 -p simple
+         Session:        20261130_152549_924281
+         …
+```
+
 ### Harness commands
 
 The harness handles slash commands itself, before routing; they are never sent to the router or an agent.

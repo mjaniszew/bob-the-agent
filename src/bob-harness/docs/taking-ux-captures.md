@@ -45,6 +45,16 @@ Type a message into the chat form (`id="chat-form"`, input
 (class="panecols")`. Capture mid-stream and after the final message for the
 chat pane states.
 
+Check that the capture shows typed, timestamped (`HH:MM:SS`) blocks:
+`[you]`, `[routed to <agent>]` (once per turn), `[response]`, `[info]`
+(hermes session footer, grey monospace block), `[tool]` (`┊ ...` /
+`↻ Resumed session ...`), `[error]` and `[harness]` (command output). No
+streamed text may be duplicated once the final reply has replaced the
+transient block. The chat log uses `.msg-*` classes (`.msg-user`,
+`.msg-router`, `.msg-response`, `.msg-info`, `.msg-tool`, `.msg-error`,
+`.msg-harness`, `.msg-streaming`); the old `.line` and `.route-line`
+classes no longer exist, so update any selectors that used them.
+
 ## 3. Task board
 
 The tasks pane is a live htmx poller: `id="tasks"` issues
