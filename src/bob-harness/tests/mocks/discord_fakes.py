@@ -2,8 +2,10 @@
 bot logic is allowed to call (see bob_harness.gateway.discord_bot) plus the
 discord object shapes the bot touches — channels, threads, users, members,
 roles, messages. Mirrors discord.py 2.7.x shapes narrowly: only the fields the
-parity tests assert (``.id``/``.name``/``.content``/``.member``/...). Real
-gateway connections are NEVER opened (``FakeBotClient.start`` raises).
+parity tests assert (``.id``/``.name``/``.content``/``.author``/...). Like a
+real ``discord.Message`` a :class:`FakeMessage` has NO ``.member``: guild
+authors are :class:`FakeMember` (with ``.roles``), DM authors :class:`FakeUser`.
+Real gateway connections are NEVER opened (``FakeBotClient.start`` raises).
 
 Recording surface used by tests: ``FakeBotClient.sent`` (channel, text),
 ``FakeBotClient.edits`` (message, text), ``FakeBotClient.sent_to[<id>]``,
@@ -96,7 +98,6 @@ class FakeMessage:
         content: str,
         author: object,
         channel: object,
-        member: object | None = None,
         mid: int | None = None,
     ) -> None:
         self.id = mid if mid is not None else _MESSAGE_ID_NEXT[0]
@@ -104,7 +105,6 @@ class FakeMessage:
         self.content = content
         self.author = author
         self.channel = channel
-        self.member = member
         self.mentions: list[object] = []
         self.bot = False
         self.edited: list[str] = []
@@ -215,11 +215,12 @@ def make_message(
     *,
     channel: object | None = None,
     user: object | None = None,
-    member: object | None = None,
     mid: int | None = None,
 ) -> FakeMessage:
-    """Bind one message (registering the channel on the client when needed)."""
+    """Bind one message (registering the channel on the client when needed).
+    ``user`` is the author: pass a :class:`FakeMember` for a guild author
+    with roles, a :class:`FakeUser` for a DM author."""
     if channel is None:
         channel = client.dm(user.id) if user is not None else client.text_channel(5100)
     author = user if user is not None else FakeUser(1111, "alice")
-    return FakeMessage(content, author, channel, member=member, mid=mid)
+    return FakeMessage(content, author, channel, mid=mid)

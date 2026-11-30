@@ -54,7 +54,7 @@ from bob_harness.session_manager import SessionManager
 from bob_harness.skills import SkillsEngine
 from bob_harness.taskloop import TaskLoop
 from bob_harness.tasks import TaskStore
-from tests.mocks.discord_fakes import FakeBotClient, FakeMember, FakeUser, make_message
+from tests.mocks.discord_fakes import FakeBotClient, FakeMember, make_message
 from tests.mocks.router_model import make_fake_model
 
 API_KEY = "test-key-123"  # conftest tmp_volume feeds BOB_HARNESS_API_KEY with this
@@ -214,8 +214,7 @@ async def test_chat_path_discord_gateway_router_adapter_final(
             client,
             "research the release notes",
             channel=channel,
-            user=FakeUser(4321, "alice"),
-            member=FakeMember(4321, roles=[]),
+            user=FakeMember(4321, roles=[], name="alice"),
         )
         await bot.on_message(message)
         await bot.wait_turns()
@@ -903,8 +902,7 @@ async def test_scenario7_faithful_relay_discord_superset_audit(
             client,
             "audit the relay",
             channel=channel,
-            user=FakeUser(4321, "alice"),
-            member=FakeMember(4321, roles=[]),
+            user=FakeMember(4321, roles=[], name="alice"),
         )
         await bot.on_message(message)
         await bot.wait_turns()

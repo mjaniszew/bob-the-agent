@@ -165,8 +165,7 @@ async def test_allowlist_matrix(
             client,
             "build the widget",
             channel=chan,
-            user=FakeUser(1234),
-            member=FakeMember(1234, roles=[FakeRole(88)]),
+            user=FakeMember(1234, roles=[FakeRole(88)]),
         )
         async with bus.subscriber("probe-allowed") as queue:
             await bot.on_message(allowed)
@@ -200,8 +199,7 @@ async def test_allowlist_matrix(
                 client,
                 "role path",
                 channel=role_chan,
-                user=FakeUser(4242, "roles-only"),
-                member=FakeMember(4242, roles=[FakeRole(707)]),
+                user=FakeMember(4242, roles=[FakeRole(707)], name="roles-only"),
             )
             await bot.on_message(role_msg)
             assert session_dir_count(manager) == 2
@@ -224,6 +222,35 @@ async def test_allowlist_matrix(
             )
 
 
+async def test_role_allowlist_uses_guild_author_roles(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real discord.Message has no ``.member``: in a guild the AUTHOR is the
+    Member carrying ``.roles``; in a DM the author is a role-less User, so
+    only the user-id allowlist can admit it."""
+    bot, _bus, manager, _adapter, client = await _make_bot(
+        cfg, monkeypatch, users="1234", roles="707", delay_s=0.0
+    )
+    chan = client.text_channel(503)
+    role_author = FakeMember(4242, roles=[FakeRole(707)], name="roles-only")
+    guild_msg = make_message(client, "role text", channel=chan, user=role_author)
+    assert not hasattr(guild_msg, "member")
+    assert bot.is_allowed(guild_msg) is True
+    await bot.on_message(guild_msg)
+    await bot.wait_turns()
+    assert session_dir_count(manager) == 1
+
+    wrong_role = make_message(
+        client, "nope", channel=chan, user=FakeMember(4243, roles=[FakeRole(1)])
+    )
+    assert bot.is_allowed(wrong_role) is False
+
+    dm_by_id = make_message(client, "dm ok", channel=client.dm(1234), user=FakeUser(1234))
+    assert bot.is_allowed(dm_by_id) is True
+    dm_other = make_message(client, "dm no", channel=client.dm(4242), user=FakeUser(4242))
+    assert bot.is_allowed(dm_other) is False
+
+
 async def test_allowlist_empty_allows_all(
     cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -232,8 +259,7 @@ async def test_allowlist_empty_allows_all(
     chan = client.text_channel(6601)
     dm_msg = make_message(client, "dm hello", channel=dm, user=FakeUser(6602))
     guild_msg = make_message(
-        client, "guild hello", channel=chan, user=FakeUser(6603),
-        member=FakeMember(6603, roles=[FakeRole(1)]),
+        client, "guild hello", channel=chan, user=FakeMember(6603, roles=[FakeRole(1)]),
     )
     await bot.on_message(dm_msg)
     await bot.on_message(guild_msg)
@@ -244,8 +270,7 @@ async def test_allowlist_empty_allows_all(
 async def _guild_turn(bot: DiscordBot, client: FakeBotClient, cid: int, uid: int, text: str):
     """Send one guild message through the allow-all path and return the session."""
     message = make_message(
-        client, text, channel=client.channels[cid], user=FakeUser(uid),
-        member=FakeMember(uid, roles=[]),
+        client, text, channel=client.channels[cid], user=FakeMember(uid, roles=[]),
     )
     await bot.on_message(message)
     await bot.wait_turns()
@@ -468,8 +493,7 @@ async def test_failed_final_honest(cfg: HarnessConfig, monkeypatch: pytest.Monke
     )
     chan = client.channels[5100]
     await bot.on_message(
-        make_message(client, "break it", channel=chan, user=FakeUser(5101),
-                     member=FakeMember(5101, roles=[]))
+        make_message(client, "break it", channel=chan, user=FakeMember(5101, roles=[]))
     )
     session = await manager.get_or_create(channel_handle=f"discord:{chan.id}")
     await bot.wait_turns()
@@ -565,7 +589,7 @@ async def test_denial_logged_at_info(
     )
     message = make_message(
         client, "hello", channel=client.channels[5100],
-        user=FakeUser(5101), member=FakeMember(5101, roles=[]),
+        user=FakeMember(5101, roles=[]),
     )
     with caplog.at_level(logging.INFO, logger="bob_harness.gateway.discord"):
         await bot.on_message(message)
