@@ -5,7 +5,10 @@ sink ``discord-bot`` and :meth:`DiscordBot._pump` drains its queue, turning
 harness traffic into Discord sends. Inbound ``on_message`` mirrors the R6
 gateway turn pipeline (:mod:`bob_harness.gateway.app`): allowlist (REVIEW.md R-6)
 -> harness commands (:mod:`bob_harness.commands`: ``/new`` ``/status``
-``/sessions`` ``/session`` ``/help``; ``/session`` rebinds the channel) ->
+``/sessions`` ``/session`` ``/help``; ``/session`` rebinds the channel; the
+same commands arrive as slash-command INTERACTIONS via
+:mod:`bob_harness.gateway.discord_slash` -> :meth:`DiscordBot.handle_interaction_command`,
+answered with followups) ->
 ``answer T<id> ...`` gate answers (the bus publish IS the contract; the gate
 engine wires in at R10) -> chat turn with the same
 route line / fallback banner / adapter stream relay / FSM moves.
@@ -40,7 +43,7 @@ import logging
 import os
 import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 
 from bob_harness.adapters import get as registry_get
@@ -99,6 +102,23 @@ def _chunks(text: str, size: int, max_parts: int) -> list[str]:
     if rest and parts:
         parts[-1] = parts[-1][: size - 1] + "…"
     return parts
+
+
+Reply = Callable[[str], Awaitable[None]]
+
+
+class _InteractionAsMessage:
+    """Message-shaped view of an interaction for :meth:`DiscordBot.is_allowed`:
+    ``author`` = ``interaction.user``; ``member`` = that user when it carries
+    roles (guild Member), else None (DM) — so the R-6 rules are not duplicated."""
+
+    __slots__ = ("author", "channel", "member")
+
+    def __init__(self, interaction: object) -> None:
+        user = getattr(interaction, "user", None)
+        self.author = user
+        self.member = user if hasattr(user, "roles") else None
+        self.channel = getattr(interaction, "channel", None)
 
 
 class _StreamState:
@@ -167,6 +187,11 @@ class DiscordBot:
             return asyncio.get_running_loop().time()
         except RuntimeError:  # pragma: no cover — pre-loop bookkeeping only
             return time.monotonic()
+
+    @property
+    def commands(self) -> CommandRegistry:
+        """The harness command registry this bot dispatches (slash tree source)."""
+        return self._commands
 
     @property
     def turn_tasks(self) -> tuple[asyncio.Task[None], ...]:
@@ -540,33 +565,38 @@ class DiscordBot:
     # ------------------------------------------------------------------
     # /new and /status (m4d)
     # ------------------------------------------------------------------
-    async def _handle_new(self, message: object) -> None:
+    async def _handle_new(
+        self, channel: object, reply: Reply, *, announce_thread: bool = False
+    ) -> bool:
         """/new: refuse unless idle; archive the old session, bind the new one
         to a fresh thread (or the same channel when threads are unavailable),
-        note the link and acknowledge."""
-        channel = message.channel
+        note the link and acknowledge. ``reply`` answers the invoker (channel
+        send for messages, followup for interactions); ``announce_thread``
+        also tells the invoker where the new thread is (interactions)."""
         handle = f"discord:{channel.id}"
         try:
             existing = await self._manager.get_or_create(channel_handle=handle)
         except ValueError as exc:
             self._log.warning("/new: session resolve failed: %s", exc)
-            return
+            await reply(f"command failed: {exc}")
+            return False
         if self._transcript_length(existing) == 0:
-            await self._send(channel, "🆕 conversation started")
-            return
+            await reply("🆕 conversation started")
+            return True
         if existing.state != "idle":
             refusal = (
                 "session failed — /new after it settles or continue chatting to retry"
                 if existing.state == "failed"
                 else f"busy ({existing.state}) — try again when the run finishes"
             )
-            await self._send(channel, refusal)
-            return
+            await reply(refusal)
+            return False
         try:
             existing.archive()  # sync idle -> archived; appends the state_change line
         except SessionFSMError as exc:
             self._log.warning("/new: archive refused for %s: %s", existing.id, exc)
-            return
+            await reply(f"command failed: {exc}")
+            return False
         self._log.info("/new archived session %s for channel %s", existing.id, handle)
         short = datetime.now(UTC).strftime("%H:%M")
         thread = None
@@ -581,15 +611,44 @@ class DiscordBot:
             "note", {"note": "new conversation started", "prior": existing.id}
         )
         self._session_channels[fresh.id] = target.id
-        await self._send(target, "🆕 conversation started")
+        if thread is None:
+            await reply("🆕 conversation started")
+            return True
+        await self._send(thread, "🆕 conversation started")
+        if announce_thread:
+            await reply(f"🆕 conversation started in <#{thread.id}>")
+        return True
 
     # ------------------------------------------------------------------
     # Harness command layer (UI2): registry dispatch + intent application
     # ------------------------------------------------------------------
     async def _handle_command(self, message: object, text: str) -> None:
-        """Dispatch a command-shaped message through the registry (never
-        routed to an agent) and apply its intent on this channel."""
+        """A command-shaped MESSAGE: replies go to the message's channel."""
         channel = message.channel
+
+        async def reply(part: str) -> None:
+            await self._send(channel, part)
+
+        await self._run_command(channel, text, reply)
+
+    async def _run_command(
+        self, channel: object, text: str, reply: Reply, *, interaction: bool = False
+    ) -> bool:
+        """Dispatch ``text`` through the registry (never routed to an agent),
+        apply its intent on ``channel`` and answer through ``reply``. Logs
+        ``command /<name> surface=discord ok=<bool>``; returns ``ok``."""
+        parsed = self._commands.parse(text)
+        name = parsed[0] if parsed else "?"
+        ok = False
+        try:
+            ok = await self._dispatch_and_apply(channel, text, reply, interaction=interaction)
+        finally:
+            self._log.info("command /%s surface=discord ok=%s", name, ok)
+        return ok
+
+    async def _dispatch_and_apply(
+        self, channel: object, text: str, reply: Reply, *, interaction: bool
+    ) -> bool:
         handle = f"discord:{channel.id}"
         current = self._manager.find_by_channel(handle)
         users, roles = self.allowlist()
@@ -608,57 +667,110 @@ class DiscordBot:
             self._log.warning("discord command failed: %s", exc)
             parsed = self._commands.parse(text)
             label = "status unavailable" if parsed and parsed[0] == "status" else "command failed"
-            await self._send(channel, f"{label}: {exc}")
-            return
+            await reply(f"{label}: {exc}")
+            return False
         if result is None:  # parse said command-shaped; registry disagreed
             # Command-shaped text is never routed to an agent.
             self._log.warning("discord command not handled by the registry: %.40r", text)
-            await self._send(channel, "command failed: not handled")
-            return
-        await self._apply_command(message, result)
+            await reply("command failed: not handled")
+            return False
+        applied = await self._apply_command(channel, result, reply, interaction=interaction)
+        return bool(result.ok and applied)
 
-    async def _apply_command(self, message: object, result: CommandResult) -> None:
-        channel = message.channel
+    async def _apply_command(
+        self,
+        channel: object,
+        result: CommandResult,
+        reply: Reply,
+        *,
+        interaction: bool = False,
+    ) -> bool:
         if result.new_session:
-            await self._handle_new(message)  # unchanged /new flow (archive + thread)
-            return
+            # unchanged /new flow (archive + thread)
+            return await self._handle_new(channel, reply, announce_thread=interaction)
         if result.command == "status" and result.ok:
-            await self._send(channel, result.text[:_STATUS_MAX])
-            return
+            await reply(result.text[:_STATUS_MAX])
+            return True
         if result.switch_session and not await self._switch_session(
-            channel, result.switch_session
+            channel, result.switch_session, reply
         ):
-            return
+            return False
         for part in _chunks(result.text, _COMMAND_CHUNK_CHARS, _COMMAND_MAX_PARTS):
-            await self._send(channel, part)
+            await reply(part)
+        return True
 
-    async def _switch_session(self, channel: object, session_id: str) -> bool:
+    async def _switch_session(self, channel: object, session_id: str, reply: Reply) -> bool:
         """Rebind this channel to ``session_id``; refused (with a reply) while
         either the channel's current session or the target is busy."""
         handle = f"discord:{channel.id}"
         try:
             target = await self._manager.get_or_create(session_id)
         except ValueError as exc:
-            await self._send(channel, f"cannot resume {session_id}: {exc}")
+            await reply(f"cannot resume {session_id}: {exc}")
             return False
         # Resolve the channel's session right before the busy check: one
         # captured before dispatch may be stale (rebound or /new'd meanwhile).
         current = self._manager.find_by_channel(handle)
         for session in (current, target):
             if session is not None and session.state not in _SWITCHABLE_STATES:
-                await self._send(
-                    channel, f"busy ({session.state}) — try again when the run finishes"
-                )
+                await reply(f"busy ({session.state}) — try again when the run finishes")
                 return False
         try:
             await self._manager.bind_channel(target.id, handle)
         except ValueError as exc:
-            await self._send(channel, f"cannot resume {session_id}: {exc}")
+            await reply(f"cannot resume {session_id}: {exc}")
             return False
         if current is not None and current.id != target.id:
             self._session_channels.pop(current.id, None)
         self._session_channels[target.id] = channel.id
         return True
+
+    # ------------------------------------------------------------------
+    # Slash-command INTERACTIONS (UI2b): same command layer, followup replies
+    # ------------------------------------------------------------------
+    def interaction_allowed(self, interaction: object) -> bool:
+        """The R-6 allowlist over an interaction (same rules as messages)."""
+        return self.is_allowed(_InteractionAsMessage(interaction))
+
+    async def handle_interaction_command(self, interaction: object, text: str) -> None:
+        """Answer an (already deferred) slash-command interaction through the
+        harness command layer. Every path ends in at least one followup —
+        the interaction is never left unanswered."""
+        sent = 0
+
+        async def reply(part: str, *, ephemeral: bool = False) -> None:
+            nonlocal sent
+            sent += 1
+            try:
+                await interaction.followup.send(part, ephemeral=ephemeral)  # type: ignore[attr-defined]
+            except Exception as exc:  # noqa: BLE001 — F8: Discord drops never crash
+                self._log.warning("discord interaction followup failed: %s", exc)
+
+        user = getattr(interaction, "user", None)
+        channel = getattr(interaction, "channel", None)
+        self._log.info(
+            "discord interaction: %s channel=%s user=%s",
+            (text.split() or ["?"])[0],
+            getattr(channel, "id", getattr(interaction, "channel_id", "?")),
+            getattr(user, "id", "?"),
+        )
+        if not self.interaction_allowed(interaction):
+            self._log.info(
+                "discord interaction denied by allowlist: user=%s", getattr(user, "id", "?")
+            )
+            await reply("not allowed", ephemeral=True)
+            return
+        try:
+            if channel is None or getattr(channel, "id", None) is None:
+                await reply("command failed: no channel for this interaction")
+                return
+            await self._run_command(channel, text, reply, interaction=True)
+        except Exception as exc:  # noqa: BLE001 — honest error, never crash
+            self._log.warning("discord interaction command failed: %s", exc)
+            await reply(f"command failed: {exc}")
+        finally:
+            if sent == 0:
+                await reply("done")
 
     # ------------------------------------------------------------------
     # Outbound pump (reply sink) — the bot's ONLY bus subscription
@@ -875,6 +987,23 @@ async def spawn_bot(
     client = _RealClient(inner)
     bot = DiscordBot(cfg, bus, manager, client=client, brain=brain, log=_logger)
 
+    # UI2b: harness commands as Discord application (slash) commands. The
+    # tree attaches to the REAL inner client (discord.py routes INTERACTION
+    # events to it); bot logic keeps using the six-method shim.
+    slash_sync = None
+    try:
+        from bob_harness.gateway.discord_slash import SlashSync, build_tree
+
+        tree = build_tree(
+            inner,
+            bot.commands,
+            bot.handle_interaction_command,
+            is_allowed=bot.interaction_allowed,
+        )
+        slash_sync = SlashSync(tree, log=_logger)
+    except Exception as exc:  # noqa: BLE001 — slash commands are optional; text commands work
+        _logger.error("discord slash commands unavailable: %s", exc)
+
     first_connect: asyncio.Future[None] = asyncio.get_running_loop().create_future()
 
     @inner.event
@@ -883,6 +1012,8 @@ async def spawn_bot(
             _logger.info("discord bot connected as %s", inner.user)
         if not first_connect.done():
             first_connect.set_result(None)
+        if slash_sync is not None:
+            await slash_sync.on_ready()  # once per process; never raises
 
     @inner.event
     async def on_message(message: object) -> None:

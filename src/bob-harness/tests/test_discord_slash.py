@@ -13,8 +13,13 @@ import discord
 import pytest
 from discord import app_commands
 
-from bob_harness.commands import CommandContext, CommandRegistry, CommandResult, Param
-from bob_harness.commands import default_registry
+from bob_harness.commands import (
+    CommandContext,
+    CommandRegistry,
+    CommandResult,
+    Param,
+    default_registry,
+)
 from bob_harness.gateway.discord_slash import SlashSync, build_tree, sync_enabled
 from tests.mocks.discord_fakes import FakeChannel, FakeInteraction, FakeUser
 
@@ -51,6 +56,12 @@ def test_tree_registers_exactly_the_discord_commands() -> None:
     assert option.type is discord.AppCommandOptionType.string
     for name in ("help", "sessions", "new", "status"):
         assert commands[name].parameters == []
+    # the payload tree.sync() would send serializes (no HTTP here)
+    payload = {command.name: command.to_dict(tree) for command in tree.get_commands()}
+    assert payload["session"]["options"] == [
+        {"type": 3, "name": "id", "description": "session id (8 chars, see /sessions)",
+         "required": True}
+    ]
 
 
 def test_tree_skips_commands_not_on_discord_and_caps_descriptions() -> None:
