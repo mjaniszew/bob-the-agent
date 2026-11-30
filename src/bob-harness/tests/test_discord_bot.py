@@ -18,6 +18,7 @@ import pytest
 
 from bob_harness.adapters.base import RunSpec, StreamEvent
 from bob_harness.bus import Bus
+from bob_harness.commands import CommandContext, CommandRegistry, CommandResult
 from bob_harness.config import HarnessConfig
 from bob_harness.gateway.discord_bot import DiscordBot, spawn_bot
 from bob_harness.persist import read_jsonl
@@ -92,6 +93,7 @@ async def _make_bot(
     allow_threads: bool = True,
     delay_s: float = 0.15,
     guild_channel_id: int = 5100,
+    commands: CommandRegistry | None = None,
 ) -> tuple[DiscordBot, Bus, SessionManager, ScriptedAdapter, FakeBotClient]:
     """Fresh bot over the R-3 seams: fake router model + scripted adapter +
     FakeBotClient (six-method shim). cfg.discord is model_copy'd per test;
@@ -128,7 +130,7 @@ async def _make_bot(
     bot = DiscordBot(cfg, bus, manager, client=client, brain=brain, adapters={
         "opencode": adapter,
         "hermes": adapter,
-    })
+    }, commands=commands)
     await bot.start()
     return bot, bus, manager, adapter, client
 
@@ -873,3 +875,28 @@ async def test_session_command_archived_target_reply(
     )
     assert client.sent_to[chan.id][-1] == f"session {target.id} is archived"
     assert manager.find_by_channel("discord:5100") is None
+
+
+class _DecliningRegistry(CommandRegistry):
+    """Parses command-shaped text but ``dispatch`` declines (returns None)."""
+
+    async def dispatch(self, text: str, ctx: CommandContext) -> CommandResult | None:
+        return None
+
+
+async def test_declined_command_is_never_routed(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    bot, _bus, manager, adapter, client = await _make_bot(
+        cfg, monkeypatch, delay_s=0.0, commands=_DecliningRegistry()
+    )
+    chan = client.channels[5100]
+    with caplog.at_level(logging.WARNING):
+        await bot.on_message(make_message(client, "/sessions", channel=chan, user=FakeUser(5101)))
+        await bot.wait_turns()
+        await settle(0.001)
+    assert client.sent_to[chan.id] == ["command failed: not handled"]
+    assert adapter.specs == []
+    assert bot.turn_tasks == ()
+    assert session_dir_count(manager) == 0
+    assert any("not handled" in record.getMessage() for record in caplog.records)
