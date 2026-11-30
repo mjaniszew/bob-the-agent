@@ -110,3 +110,9 @@ def test_tasks_fragment_roundtrip(tmp_volume: Path, cfg: HarnessConfig) -> None:
         assert plain.status_code == 200
         assert plain.headers["content-type"].startswith("application/json")
         assert plain.json()[0]["id"] == task_id
+
+
+def test_input_clear_hooks_present() -> None:
+    assert 'addEventListener("htmx:beforeRequest"' in PAGE
+    assert 'el("chat-text").value = ""' in PAGE
+    assert "restoreUnsent" in PAGE
