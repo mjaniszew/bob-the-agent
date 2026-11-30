@@ -118,6 +118,8 @@ async def _session(ctx: CommandContext, args: str) -> CommandResult:
     meta = _read_meta(directory / "meta.json")
     if meta is None or not _visible(ctx, meta):  # never leak existence
         return CommandResult(text=f"unknown session: {session_id}", ok=False)
+    if meta.get("archived"):
+        return CommandResult(text=f"session {session_id} is archived", ok=False)
     try:
         transcript = read_jsonl(directory / "transcript.jsonl")
     except (OSError, ValueError):
