@@ -61,6 +61,11 @@ def test_trailing_non_hermes_key_line_is_not_split() -> None:
     assert split_reply(text) == SplitReply(text, None, [])
 
 
+def test_trailing_prose_session_line_is_not_split() -> None:
+    text = "Plan:\nSession: kickoff on Monday"
+    assert split_reply(text) == SplitReply(text, None, [])
+
+
 def test_multiline_response_kept_verbatim() -> None:
     body = "Line one\n\n- bullet a\n- bullet b"
     assert split_reply(f"{body}\n{FOOTER}").response == body
