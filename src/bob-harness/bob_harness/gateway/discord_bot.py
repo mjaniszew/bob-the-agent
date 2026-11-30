@@ -4,8 +4,10 @@ The bot is ONE bus subscription (design 2.8): :meth:`DiscordBot.start` registers
 sink ``discord-bot`` and :meth:`DiscordBot._pump` drains its queue, turning
 harness traffic into Discord sends. Inbound ``on_message`` mirrors the R6
 gateway turn pipeline (:mod:`bob_harness.gateway.app`): allowlist (REVIEW.md R-6)
--> ``/new`` / ``/status`` / ``answer T<id> ...`` gate answers (the bus publish
-IS the contract; the gate engine wires in at R10) -> chat turn with the same
+-> harness commands (:mod:`bob_harness.commands`: ``/new`` ``/status``
+``/sessions`` ``/session`` ``/help``; ``/session`` rebinds the channel) ->
+``answer T<id> ...`` gate answers (the bus publish IS the contract; the gate
+engine wires in at R10) -> chat turn with the same
 route line / fallback banner / adapter stream relay / FSM moves.
 
 Parity notes (deliberate, documented):
@@ -40,11 +42,16 @@ import re
 import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
-from pathlib import Path
 
 from bob_harness.adapters import get as registry_get
 from bob_harness.adapters.base import RunSpec
 from bob_harness.bus import Bus
+from bob_harness.commands import (
+    CommandContext,
+    CommandRegistry,
+    CommandResult,
+    default_registry,
+)
 from bob_harness.config import HarnessConfig
 from bob_harness.errors import SessionFSMError
 from bob_harness.memory import MemoryEngine
@@ -61,6 +68,10 @@ _LOG = logging.getLogger("bob_harness.gateway.discord")
 _SINK = "discord-bot"
 _TITLE_MAX = 80
 _STATUS_MAX = 1900  # Discord message ceiling the /status report targets
+_COMMAND_CHUNK_CHARS = 1900  # per-message ceiling for command replies
+_COMMAND_MAX_PARTS = 3  # command replies never exceed three Discord messages
+_COMMAND_HISTORY_LIMIT = 6  # /session history events shown in Discord
+_SWITCHABLE_STATES = frozenset({"created", "idle", "failed"})
 _ROUTE_CHUNK_CHARS = 1900  # chunk_chars fallback mirror == cfg.discord.chunk_chars default
 _NOTICE_DROP_LOG_INTERVAL_S = 60.0
 _FIRST_CONNECT_GRACE_S = 15.0
@@ -68,9 +79,26 @@ _HOME_CHANNEL_ENVS: tuple[str, ...] = ("BOB_HARNESS_DISCORD_HOME_CHANNEL", "DISC
 GATE_ANSWER_PATTERN: re.Pattern[str] = re.compile(r"^answer\s+T(\S+)\s+(.+)$")
 HOME_CHANNEL_ENVS = _HOME_CHANNEL_ENVS
 _ALLOWED_STATES = frozenset({"created", "idle", "failed", "routing"})
-_BUSY_STATES = frozenset({"created", "routing", "agent_running", "relaying", "agent_failed"})
-_FAILED_STATES = frozenset({"failed", "agent_failed"})
-_TERMINAL_TASK_STATES = frozenset({"done", "failed", "cancelled", "skipped", "archived"})
+
+
+def _chunks(text: str, size: int, max_parts: int) -> list[str]:
+    """Split ``text`` into at most ``max_parts`` pieces of ``<= size`` chars,
+    preferring line breaks; an overflowing tail is cut with a trailing ``…``."""
+    parts: list[str] = []
+    rest = text
+    while rest and len(parts) < max_parts:
+        if len(rest) <= size:
+            parts.append(rest)
+            rest = ""
+            break
+        cut = rest.rfind("\n", 0, size + 1)
+        if cut <= 0:
+            cut = size
+        parts.append(rest[:cut])
+        rest = rest[cut:].lstrip("\n")
+    if rest and parts:
+        parts[-1] = parts[-1][: size - 1] + "…"
+    return parts
 
 
 class _StreamState:
@@ -106,8 +134,10 @@ class DiscordBot:
         adapters: Mapping[str, object] | Callable[[str], object] | None = None,
         clock: Callable[[], float] | None = None,
         log: logging.Logger | None = None,
+        commands: CommandRegistry | None = None,
     ) -> None:
         self._cfg = cfg
+        self._commands = commands if commands is not None else default_registry()
         self._bus = bus
         self._manager = manager
         self._client = client
@@ -251,11 +281,8 @@ class DiscordBot:
             )
             return
         channel = message.channel
-        if text.strip() == "/new":
-            await self._handle_new(message)
-            return
-        if text.strip() == "/status":
-            await self._handle_status(message)
+        if self._commands.parse(text) is not None:
+            await self._handle_command(message, text)
             return
         match = GATE_ANSWER_PATTERN.match(text.strip())
         if match is not None:
@@ -556,83 +583,78 @@ class DiscordBot:
         self._session_channels[fresh.id] = target.id
         await self._send(target, "🆕 conversation started")
 
-    async def _handle_status(self, message: object) -> None:
-        """/status: compact disk-built status (NO R9/R11 dependencies) ≤1900 chars."""
-        try:
-            report = self._build_status()
-        except Exception as exc:  # noqa: BLE001 — honest error, never crash
-            await self._send(message.channel, f"status unavailable: {exc}")
-            return
-        await self._send(message.channel, report[:_STATUS_MAX])
-
-    def _build_status(self) -> str:
-        data_dir = Path(self._cfg.storage.data_dir)
-        total = busy = idle_count = failed = 0
-        root = self._manager.sessions_root
-        if root.is_dir():
-            for directory in sorted(root.iterdir()):
-                if not directory.is_dir():
-                    continue
-                try:
-                    meta = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    continue
-                if not isinstance(meta, dict):
-                    continue
-                total += 1
-                state = str(meta.get("state") or "")
-                if state == "idle":
-                    idle_count += 1
-                elif state in _FAILED_STATES:
-                    failed += 1
-                elif state in _BUSY_STATES:
-                    busy += 1
-        inbox = 0
-        active = 0
-        tasks_root = data_dir / "tasks"
-        inbox_root = tasks_root / "inbox"
-        if inbox_root.is_dir():
-            inbox = sum(1 for entry in inbox_root.iterdir() if entry.is_dir())
-        if tasks_root.is_dir():
-            for directory in sorted(tasks_root.iterdir()):
-                if not directory.is_dir():
-                    continue
-                state_path = directory / "state.json"
-                try:
-                    parsed = json.loads(state_path.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    continue
-                state = str(parsed.get("state") or "")
-                if state and state not in _TERMINAL_TASK_STATES:
-                    active += 1
-        scheduled = 0
-        next_job = "—"
-        scheduler_path = data_dir / "state" / "scheduler.json"
-        if scheduler_path.is_file():
-            try:
-                parsed = json.loads(scheduler_path.read_text(encoding="utf-8"))
-                jobs = parsed.get("jobs") if isinstance(parsed, dict) else None
-                rows = [row for row in jobs if isinstance(row, dict)] if isinstance(jobs, list) else []
-                scheduled = len(rows)
-                next_job = next(
-                    (
-                        str(row.get("id") or row.get("job_id"))
-                        for row in sorted(rows, key=lambda row: str(row.get("at") or ""))
-                        if str(row.get("id") or row.get("job_id") or "").strip()
-                    ),
-                    "—",
-                )
-            except (OSError, ValueError):
-                return (
-                    f"harness status — sessions: {total} (busy: {busy}, idle: {idle_count}, "
-                    f"failed: {failed}) · tasks: inbox {inbox}, active {active} · "
-                    "scheduled jobs: 0 (no scheduler state)"
-                )
-        return (
-            f"harness status — sessions: {total} (busy: {busy}, idle: {idle_count}, "
-            f"failed: {failed}) · tasks: inbox {inbox}, active {active} · "
-            f"scheduled jobs: {scheduled} (next: {next_job})"
+    # ------------------------------------------------------------------
+    # Harness command layer (UI2): registry dispatch + intent application
+    # ------------------------------------------------------------------
+    async def _handle_command(self, message: object, text: str) -> None:
+        """Dispatch a command-shaped message through the registry (never
+        routed to an agent) and apply its intent on this channel."""
+        channel = message.channel
+        handle = f"discord:{channel.id}"
+        current = self._manager.find_by_channel(handle)
+        ctx = CommandContext(
+            cfg=self._cfg,
+            manager=self._manager,
+            surface="discord",
+            current_session_id=current.id if current is not None else None,
+            history_limit=_COMMAND_HISTORY_LIMIT,
         )
+        try:
+            result = await self._commands.dispatch(text, ctx)
+        except Exception as exc:  # noqa: BLE001 — honest error, never crash
+            self._log.warning("discord command failed: %s", exc)
+            parsed = self._commands.parse(text)
+            label = "status unavailable" if parsed and parsed[0] == "status" else "command failed"
+            await self._send(channel, f"{label}: {exc}")
+            return
+        if result is None:  # parse said command-shaped; registry disagreed
+            await self._handle_chat(message)
+            return
+        await self._apply_command(message, result, current)
+
+    async def _apply_command(
+        self, message: object, result: CommandResult, current: Session | None
+    ) -> None:
+        channel = message.channel
+        if result.new_session:
+            await self._handle_new(message)  # unchanged /new flow (archive + thread)
+            return
+        if result.command == "status" and result.ok:
+            await self._send(channel, result.text[:_STATUS_MAX])
+            return
+        if result.switch_session and not await self._switch_session(
+            channel, result.switch_session, current
+        ):
+            return
+        for part in _chunks(result.text, _COMMAND_CHUNK_CHARS, _COMMAND_MAX_PARTS):
+            await self._send(channel, part)
+
+    async def _switch_session(
+        self, channel: object, session_id: str, current: Session | None
+    ) -> bool:
+        """Rebind this channel to ``session_id``; refused (with a reply) while
+        either the channel's current session or the target is busy."""
+        handle = f"discord:{channel.id}"
+        try:
+            target = await self._manager.get_or_create(session_id)
+        except ValueError as exc:
+            await self._send(channel, f"cannot resume {session_id}: {exc}")
+            return False
+        for session in (current, target):
+            if session is not None and session.state not in _SWITCHABLE_STATES:
+                await self._send(
+                    channel, f"busy ({session.state}) — try again when the run finishes"
+                )
+                return False
+        try:
+            await self._manager.bind_channel(target.id, handle)
+        except ValueError as exc:
+            await self._send(channel, f"cannot resume {session_id}: {exc}")
+            return False
+        if current is not None and current.id != target.id:
+            self._session_channels.pop(current.id, None)
+        self._session_channels[target.id] = channel.id
+        return True
 
     # ------------------------------------------------------------------
     # Outbound pump (reply sink) — the bot's ONLY bus subscription

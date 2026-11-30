@@ -1,8 +1,8 @@
 """Disk-built harness status report (``/status`` on every surface).
 
-Logic copied verbatim from ``DiscordBot._build_status``; the Discord copy is
-rewired to this function when Discord moves onto the command registry. The
-Discord call site keeps its own 1900-char cap.
+Logic moved verbatim from the former ``DiscordBot._build_status``; Discord's
+``/status`` now comes from this function via the command registry and keeps
+its own 1900-char cap at the call site.
 """
 
 from __future__ import annotations
