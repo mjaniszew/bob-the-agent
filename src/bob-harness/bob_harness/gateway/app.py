@@ -192,12 +192,24 @@ class AnswerIn(BaseModel):
     text: str
 
 
+_SWITCHABLE_STATES = frozenset({"created", "idle", "failed"})  # /session targets
+
+
 def _command_response(
     request: Request, result: CommandResult, raw_session_id: str | None
 ) -> Response:
     """Answer a harness command: JSON, or for htmx a ``.command-result``
     fragment whose data attributes carry the intents the page applies
-    (``data-session-id`` to pin, ``data-new-session`` to unpin)."""
+    (``data-session-id`` to pin, ``data-new-session`` to unpin). A switch
+    to a session whose reported ``data["state"]`` is mid-run is refused
+    (same text as Discord)."""
+    state = result.data.get("state")
+    if result.switch_session and state is not None and state not in _SWITCHABLE_STATES:
+        result = CommandResult(
+            text=f"busy ({state}) — try again when the run finishes",
+            ok=False,
+            command=result.command,
+        )
     session_id = result.switch_session or (None if result.new_session else raw_session_id)
     if request.headers.get("hx-request"):
         attrs = {
@@ -550,13 +562,14 @@ def create_app(
         except OSError as exc:
             raise _storage_failure() from exc
         created_new = raw_session_id is None
+        # Busy check BEFORE the append: a rejected message never hits the transcript.
+        if session.state not in ("created", "idle", "failed", "routing"):
+            raise HTTPException(status_code=409, detail=f"session busy: {session.state}")
         try:
             await session.append_event("user", {"text": text})
         except OSError as exc:
             raise _storage_failure() from exc
 
-        if session.state not in ("created", "idle", "failed", "routing"):
-            raise HTTPException(status_code=409, detail=f"session busy: {session.state}")
         pre_len = _transcript_length(session)
         try:
             if session.state != "routing":
