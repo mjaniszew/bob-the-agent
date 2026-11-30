@@ -34,6 +34,7 @@ SYNC_ENV = "BOB_HARNESS_DISCORD_SYNC_COMMANDS"
 _DESCRIPTION_MAX = 100  # Discord limit for command/option descriptions
 _FALSE_VALUES = frozenset({"false", "0", "no"})
 _NOT_ALLOWED = "not allowed"
+_LOG = logging.getLogger("bob_harness.gateway.discord")
 
 OnInvoke = Callable[[Any, str], Awaitable[None]]
 IsAllowed = Callable[[Any], bool]
@@ -50,11 +51,17 @@ def _make_command(
     names = [param.name for param in command.params]
 
     async def callback(interaction: discord.Interaction, **values: Any) -> None:
-        if is_allowed is not None and not is_allowed(interaction):
-            # refuse BEFORE deferring: a deferred (public) response cannot
-            # be turned ephemeral afterwards
-            await interaction.response.send_message(_NOT_ALLOWED, ephemeral=True)
-            return
+        if is_allowed is not None:
+            try:
+                allowed = is_allowed(interaction)
+            except Exception as exc:  # noqa: BLE001 — fail closed, still answer in 3 s
+                _LOG.warning("discord slash allowlist check failed (denying): %s", exc)
+                allowed = False
+            if not allowed:
+                # refuse BEFORE deferring: a deferred (public) response cannot
+                # be turned ephemeral afterwards
+                await interaction.response.send_message(_NOT_ALLOWED, ephemeral=True)
+                return
         await interaction.response.defer(thinking=True)
         args = [str(values[name]).strip() for name in names if values.get(name) is not None]
         text = " ".join(["/" + command.name, *[arg for arg in args if arg]])
@@ -95,7 +102,8 @@ def build_tree(
 ) -> app_commands.CommandTree:
     """A :class:`CommandTree` on ``client`` holding the registry's Discord
     commands. ``on_invoke(interaction, "/<name> <args>")`` runs after the
-    defer; ``is_allowed(interaction)`` False -> ephemeral refusal, no defer."""
+    defer; ``is_allowed(interaction)`` False (or raising) -> ephemeral
+    refusal, no defer."""
     tree = app_commands.CommandTree(client)
     for command in registry.commands_for("discord"):
         tree.add_command(_make_command(command, on_invoke, is_allowed))
