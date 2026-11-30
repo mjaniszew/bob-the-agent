@@ -38,13 +38,18 @@ _COMMAND_RE = re.compile(r"^\s*/([A-Za-z][A-Za-z0-9_-]*)(?:\s+(.*?))?\s*$", re.D
 
 @dataclass(frozen=True)
 class CommandContext:
-    """Per-dispatch context: the surface asking and its current session."""
+    """Per-dispatch context: the surface asking and its current session.
+
+    ``trusted`` is False when the caller is not authenticated beyond reaching
+    the surface (Discord with no user/role allowlist): session commands then
+    only see that surface's own sessions."""
 
     cfg: HarnessConfig
     manager: SessionManager
     surface: str
     current_session_id: str | None = None
     history_limit: int = 50
+    trusted: bool = True
 
 
 @dataclass(frozen=True)

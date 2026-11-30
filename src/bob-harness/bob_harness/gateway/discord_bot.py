@@ -592,12 +592,15 @@ class DiscordBot:
         channel = message.channel
         handle = f"discord:{channel.id}"
         current = self._manager.find_by_channel(handle)
+        users, roles = self.allowlist()
         ctx = CommandContext(
             cfg=self._cfg,
             manager=self._manager,
             surface="discord",
             current_session_id=current.id if current is not None else None,
             history_limit=_COMMAND_HISTORY_LIMIT,
+            # allow-all (no allowlist) is untrusted: Discord sessions only
+            trusted=bool(users or roles),
         )
         try:
             result = await self._commands.dispatch(text, ctx)

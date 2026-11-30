@@ -101,6 +101,8 @@ The bot handles these itself (never sent to an agent):
 
 `/session "<id>"` makes this channel continue that session, including sessions started on the web. It is refused while either the channel's current session or the target is busy. Unknown commands such as `/foo` reply `unknown command /foo — try /help`.
 
+Without a user/role allowlist (`DISCORD_ALLOWED_USERS` / `DISCORD_ALLOWED_ROLES`), /sessions and /session only see Discord sessions: web, task and other sessions are neither listed nor resumable (they read as `unknown session`). Configure an allowlist to resume web sessions from Discord.
+
 ### Discord Configuration
 
 Discord bot behavior is configured in `hermes.template.yaml` under the `discord` section:

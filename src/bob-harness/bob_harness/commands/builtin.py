@@ -41,6 +41,13 @@ def _origin(channel: object) -> str:
     return "web"
 
 
+def _visible(ctx: CommandContext, meta: dict) -> bool:
+    """Untrusted Discord (no allowlist) only sees Discord-bound sessions."""
+    if ctx.surface == "discord" and not ctx.trusted:
+        return _origin(meta.get("channel")) == "discord"
+    return True
+
+
 def _short_time(stamp: object) -> str:
     """``2026-11-30T15:25:00Z`` -> ``2026-11-30 15:25``."""
     return str(stamp or "").replace("T", " ")[:16]
@@ -55,7 +62,7 @@ async def _sessions(ctx: CommandContext, args: str) -> CommandResult:
                 continue
             meta_path = directory / "meta.json"
             meta = _read_meta(meta_path)
-            if meta is None or meta.get("archived"):
+            if meta is None or meta.get("archived") or not _visible(ctx, meta):
                 continue
             try:
                 mtime = meta_path.stat().st_mtime_ns
@@ -109,7 +116,7 @@ async def _session(ctx: CommandContext, args: str) -> CommandResult:
         return CommandResult(text=f"invalid session id: {raw}", ok=False)
     directory = ctx.manager.sessions_root / session_id
     meta = _read_meta(directory / "meta.json")
-    if meta is None:
+    if meta is None or not _visible(ctx, meta):  # never leak existence
         return CommandResult(text=f"unknown session: {session_id}", ok=False)
     try:
         transcript = read_jsonl(directory / "transcript.jsonl")
