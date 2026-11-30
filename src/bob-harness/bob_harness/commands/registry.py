@@ -30,6 +30,7 @@ __all__ = [
     "CommandRegistry",
     "CommandResult",
     "Handler",
+    "Param",
 ]
 
 SURFACES = frozenset({"web", "discord", "terminal"})
@@ -69,12 +70,23 @@ Handler = Callable[[CommandContext, str], Awaitable[CommandResult]]
 
 
 @dataclass(frozen=True)
+class Param:
+    """One declared command argument (Discord slash commands expose these as
+    string options; text surfaces still pass the raw argument string)."""
+
+    name: str
+    description: str
+    required: bool = False
+
+
+@dataclass(frozen=True)
 class Command:
     name: str
     handler: Handler
     usage: str
     summary: str
     surfaces: frozenset[str] = SURFACES
+    params: tuple[Param, ...] = ()
 
 
 class CommandRegistry:
@@ -91,11 +103,14 @@ class CommandRegistry:
         usage: str,
         summary: str,
         surfaces: frozenset[str] = SURFACES,
+        params: tuple[Param, ...] = (),
     ) -> None:
         key = name.lower().lstrip("/")
         if key in self._commands:
             raise ValueError(f"command /{key} already registered")
-        self._commands[key] = Command(key, handler, usage, summary, frozenset(surfaces))
+        self._commands[key] = Command(
+            key, handler, usage, summary, frozenset(surfaces), tuple(params)
+        )
 
     def commands_for(self, surface: str) -> list[Command]:
         return [command for command in self._commands.values() if surface in command.surfaces]

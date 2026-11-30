@@ -12,7 +12,12 @@ import json
 import re
 from pathlib import Path
 
-from bob_harness.commands.registry import CommandContext, CommandRegistry, CommandResult
+from bob_harness.commands.registry import (
+    CommandContext,
+    CommandRegistry,
+    CommandResult,
+    Param,
+)
 from bob_harness.commands.status import build_status
 from bob_harness.persist import read_jsonl
 
@@ -166,7 +171,11 @@ def default_registry() -> CommandRegistry:
         "sessions", _sessions, usage="/sessions", summary="list recent sessions (newest first)"
     )
     registry.register(
-        "session", _session, usage='/session "<id>"', summary="resume a session by id"
+        "session",
+        _session,
+        usage='/session "<id>"',
+        summary="resume a session by id",
+        params=(Param("id", "session id (8 chars, see /sessions)", True),),
     )
     registry.register(
         "new",

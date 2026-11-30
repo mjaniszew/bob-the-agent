@@ -8,6 +8,7 @@ from bob_harness.commands.registry import (
     CommandContext,
     CommandRegistry,
     CommandResult,
+    Param,
 )
 from bob_harness.commands.status import build_status
 
@@ -16,6 +17,7 @@ __all__ = [
     "CommandContext",
     "CommandRegistry",
     "CommandResult",
+    "Param",
     "build_status",
     "default_registry",
 ]
