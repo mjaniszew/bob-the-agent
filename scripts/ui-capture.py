@@ -102,6 +102,17 @@ def main() -> int:
                 pass
             page.wait_for_timeout(1500)
 
+        def results() -> int:
+            return page.locator("#chatlog .command-result").count()
+
+        def wait_result(before: int) -> None:
+            page.wait_for_function(
+                "document.querySelectorAll('#chatlog .command-result').length > "
+                + str(before),
+                timeout=30000,
+            )
+            page.wait_for_timeout(500)
+
         def shot(suffix: str) -> None:
             page.screenshot(path=path(suffix), full_page=True)
 
@@ -120,11 +131,19 @@ def main() -> int:
             page.wait_for_selector("#chat-form")
             page.wait_for_timeout(1000)
             shot("1-after-refresh.png")
+            before = results()
             send("/sessions")
-            settle(footers(), soft_ms=8000 if args.commands_local else 90000)
+            if args.commands_local:
+                wait_result(before)
+            else:
+                settle(footers(), soft_ms=90000)
             shot("2-sessions.png")
+            before = results()
             send(f'/session "{sid}"')
-            settle(footers(), soft_ms=8000 if args.commands_local else 90000)
+            if args.commands_local:
+                wait_result(before)
+            else:
+                settle(footers(), soft_ms=90000)
             shot("3-session-resume.png")
             send("what did I say first?")
             settle(footers(), soft_ms=timeout_ms)
