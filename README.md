@@ -132,6 +132,8 @@ Every chat entry is a block with an `HH:MM:SS` timestamp, a type tag and a color
 | `[error]` | Failed run or request | red |
 | `[harness]` | Command output and notices | amber |
 
+Discord shows only the `[response]` part: a `⏳ working on: <title>` placeholder that is edited into the answer, with no route line, footer or activity (see [docs/DISCORD_SETUP.md](docs/DISCORD_SETUP.md#how-replies-look-in-discord)).
+
 Streaming chunks appear in a transient block that the final reply replaces, so nothing is duplicated. `session.status` changes show in the header label, not in the log. `/session` replays history in the same format.
 
 ```

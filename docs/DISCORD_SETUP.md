@@ -110,6 +110,16 @@ These are registered as Discord **slash (application) commands** by bob-harness 
 
 Without a user/role allowlist (`DISCORD_ALLOWED_USERS` / `DISCORD_ALLOWED_ROLES`), /sessions and /session only see Discord sessions: web, task and other sessions are neither listed nor resumable (they read as `unknown session`). Configure an allowlist to resume web sessions from Discord.
 
+### How replies look in Discord
+
+Discord shows only the agent's answer, with no technical info:
+
+- While the agent works, the bot posts one short line, `⏳ working on: <task title>` (small grey text). When the run finishes, that message is edited into the reply.
+- The reply is the user-facing response only. The route line (`[routed to …]`), streamed progress, tool activity and the hermes session footer (`Resume this session with:`, `Session:`, …) are not shown. They are still recorded: open the session in the web UI (or replay it there with `/session`) to see them.
+- Long replies are split into several messages at paragraph or line breaks. A code block that spans two messages is closed and reopened, so each message renders correctly. Nothing is dropped.
+- A failed run shows `⚠️ run failed: <reason>`, and an empty reply shows `(empty reply)`.
+- `/sessions`, `/session`, `/status` and `/help` output is shown in a code block so the columns line up. Short errors such as `unknown command /foo — try /help` stay plain text.
+
 ### Discord Configuration
 
 Discord bot behavior is configured in `hermes.template.yaml` under the `discord` section:
