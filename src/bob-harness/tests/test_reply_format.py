@@ -1,0 +1,71 @@
+"""split_reply: hermes reply -> user response / technical info / activity."""
+from __future__ import annotations
+
+import pytest
+
+from bob_harness.gateway.reply_format import SplitReply, split_reply
+
+FOOTER = (
+    "Resume this session with:\n"
+    "  hermes --resume 20261130_152549_924281 -p simple\n"
+    '  hermes -c "Friendly greeting" -p simple\n'
+    "Session:        20261130_152549_924281\n"
+    "Title:          Friendly greeting\n"
+    "Duration:       4s\n"
+    "Messages:       2 (1 user, 0 tool calls)"
+)
+REPLY = "Yo! 👋 What can I help you with — web search, browsing, document tasks, quick summaries? Just say the word."
+
+
+def test_task_example() -> None:
+    result = split_reply(f"{REPLY}\n{FOOTER}")
+    assert result == SplitReply(response=REPLY, info=FOOTER, activity=[])
+
+
+def test_resumed_run_moves_resume_marker_to_activity() -> None:
+    text = (
+        "↻ Resumed session 20261112_223916_4f2531 (1 user message, 2 total messages)\n"
+        "CONT_OK\n" + FOOTER
+    )
+    result = split_reply(text)
+    assert result.response == "CONT_OK"
+    assert result.activity == ["↻ Resumed session 20261112_223916_4f2531 (1 user message, 2 total messages)"]
+    assert result.info == FOOTER
+
+
+def test_tool_progress_lines_are_activity() -> None:
+    text = "  ┊ 🐍 preparing execute_code…\n17 * 23 = 391.\n" + FOOTER
+    result = split_reply(text)
+    assert result.response == "17 * 23 = 391."
+    assert result.activity == ["┊ 🐍 preparing execute_code…"]
+
+
+def test_footer_without_resume_help() -> None:
+    text = "answer line\nSession:        X1\nDuration:       9s\nMessages:       2 (1 user, 0 tool calls)"
+    result = split_reply(text)
+    assert result.response == "answer line"
+    assert result.info == "Session:        X1\nDuration:       9s\nMessages:       2 (1 user, 0 tool calls)"
+
+
+def test_no_footer_is_all_response() -> None:
+    assert split_reply("plain answer\nsecond line") == SplitReply("plain answer\nsecond line", None, [])
+
+
+def test_footer_like_line_mid_reply_is_not_split() -> None:
+    text = "Plan:\nSession: kickoff on Monday\nThen we ship."
+    assert split_reply(text) == SplitReply(text, None, [])
+
+
+def test_trailing_non_hermes_key_line_is_not_split() -> None:
+    text = "Plan:\nMessages: 3 queued"
+    assert split_reply(text) == SplitReply(text, None, [])
+
+
+def test_multiline_response_kept_verbatim() -> None:
+    body = "Line one\n\n- bullet a\n- bullet b"
+    assert split_reply(f"{body}\n{FOOTER}").response == body
+
+
+@pytest.mark.parametrize("text", ["", "   \n  "])
+def test_empty(text: str) -> None:
+    assert split_reply(text) == SplitReply("", None, [])
