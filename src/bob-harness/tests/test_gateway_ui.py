@@ -47,7 +47,11 @@ def test_banner_semantics() -> None:
     assert 'id="fallback-banner"' in PAGE
     assert "routed by fallback rules" in PAGE
     assert 'payload.source === "system"' in PAGE  # reply.chunk fallback marker
-    assert "meta.fallback" in PAGE  # reply.final fallback marker
+    # the notice is sourced from the POST /api/chat answer (htmx fragment /
+    # JSON), not from the long-dead reply.final meta.fallback branch
+    assert 'getAttribute("data-fallback")' in PAGE
+    assert "data.fallback" in PAGE
+    assert "meta.fallback" not in PAGE
     assert "meta.failed" in PAGE  # honest failed-final relay
 
 
