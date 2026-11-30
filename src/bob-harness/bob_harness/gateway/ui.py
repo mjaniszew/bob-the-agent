@@ -45,8 +45,10 @@ Design notes (bounded polish per D8):
   applies its intents: ``data-new-session="true"`` unpins the session
   (stream closed, input + label cleared), otherwise a different
   ``data-session-id`` is pinned through the same path as above. A successful
-  ``/session`` switch shows only its first line and replays the history from
-  ``GET /api/session/{id}?tail=500`` as typed blocks (``replayEvent``).
+  ``/session`` switch clears the log (it shows only the target session),
+  renders the command's first line and replays the history from
+  ``GET /api/session/{id}?tail=500`` as typed blocks (``replayEvent``) right
+  after that header; sending is locked until the replay settles.
   No command logic lives in the page.
 - Session/materials panes poll through htmx and insert the raw JSON/text
   response bodies (plain, bounded polish).
@@ -159,6 +161,11 @@ PAGE: str = """<!DOCTYPE html>
     return d.toTimeString().slice(0, 8);
   }
 
+  // While a /session history replay renders, blocks without an explicit
+  // position go right after this cursor (the switch header, then each
+  // replayed block), so live blocks can never interleave with the history.
+  var replayCursor = null;
+
   // One message block; textContent only (agent text is untrusted).
   function renderMsg(type, tag, body, ts, before) {
     var log = el("chatlog");
@@ -173,7 +180,12 @@ PAGE: str = """<!DOCTYPE html>
     div.appendChild(t); div.appendChild(document.createTextNode(" "));
     div.appendChild(g); div.appendChild(document.createTextNode(" "));
     div.appendChild(b);
-    log.insertBefore(div, before || null);
+    var ref = before || null;
+    if (replayCursor && !before) {
+      if (replayCursor.parentNode === log) { ref = replayCursor.nextSibling; }
+      replayCursor = div;
+    }
+    log.insertBefore(div, ref);
     log.scrollTop = log.scrollHeight;
     return div;
   }
@@ -217,14 +229,25 @@ PAGE: str = """<!DOCTYPE html>
     else if (ev.kind === "agent_final") { renderFinal({ text: d.text, meta: d.meta }, ev.ts); }
   }
 
-  function replaySession(sid) {
+  // No new message while a history replay is in flight.
+  function setSendLocked(locked) {
+    el("chat-text").readOnly = locked;
+    el("chat-form").querySelector("button[type=submit]").disabled = locked;
+  }
+
+  // Replay a session's history right after its switch header (``anchor``).
+  function replaySession(sid, anchor) {
+    setSendLocked(true);
     fetch("/api/session/" + encodeURIComponent(sid) + "?tail=500").then(function (resp) {
       if (!resp.ok) { throw new Error(String(resp.status)); }
       return resp.json();
     }).then(function (data) {
-      (data.events || []).forEach(replayEvent);
+      replayCursor = anchor;
+      try { (data.events || []).forEach(replayEvent); } finally { replayCursor = null; }
     }).catch(function (err) {
       appendLine("error", "history unavailable: " + err.message);
+    }).finally(function () {
+      setSendLocked(false);
     });
   }
 
@@ -354,6 +377,7 @@ PAGE: str = """<!DOCTYPE html>
     }
     var sid = null;
     var replay = null;
+    var replayAnchor = null;
     var body = xhr.responseText || "";
     // htmx requests receive the route-line fragment (or, for a harness
     // command, a .command-result fragment whose data attributes carry the
@@ -368,9 +392,12 @@ PAGE: str = """<!DOCTYPE html>
         var text = (pre || cmd).textContent;
         var target = cmd.getAttribute("data-session-id") || null;
         if (ok && cmd.getAttribute("data-command") === "session" && target) {
-          // A /session switch: the header line, then the history replayed
-          // as typed blocks (the command itself already ran server-side).
-          renderMsg("harness", "[harness]", text.split("\\n")[0]);
+          // A /session switch: the log shows only the target session — it is
+          // cleared, then the header line, then the history replayed as
+          // typed blocks right after it (the command already ran server-side).
+          el("chatlog").textContent = "";
+          pendingUser = null;
+          replayAnchor = renderMsg("harness", "[harness]", text.split("\\n")[0]);
           replay = target;
         } else {
           renderMsg(ok ? "harness" : "error", ok ? "[harness]" : "[error]", text);
@@ -393,7 +420,7 @@ PAGE: str = """<!DOCTYPE html>
         renderRoute(route.agent, route.task_title, null, pendingUser);
       } catch (err) { /* non-JSON body: nothing to pin */ }
     }
-    if (replay) { replaySession(replay); }
+    if (replay) { replaySession(replay, replayAnchor); }
     if (sid && sid !== sessionId) {
       sessionId = sid;
       el("session-id-input").value = sid;
