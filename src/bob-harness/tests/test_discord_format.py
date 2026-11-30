@@ -84,7 +84,7 @@ def _unmark(parts: list[str], lang: str) -> list[str]:
 
 def test_split_closes_and_reopens_a_code_fence() -> None:
     intro = "Here is the script:\n\n"
-    code_lines = [f"print('line {index:03d} ' + 'q' * 40)" for index in range(80)]
+    code_lines = [f"print('line {index:03d} {'q' * 60}')" for index in range(80)]
     text = intro + "```python\n" + "\n".join(code_lines) + "\n```\n\nThat's all."
     parts = split_for_discord(text)
     assert len(parts) >= 3

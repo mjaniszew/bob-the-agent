@@ -25,6 +25,12 @@ Parity notes (deliberate, documented):
 - Discord is fire-and-forget (F8): every send/edit failure is logged and
   dropped — the web gateway is unaffected. The pump never crashes.
 - Replies to the user carry NO env values and NEVER the bot token (5.3).
+- Presentation (:mod:`bob_harness.gateway.discord_format`): Discord shows
+  ONLY the user-facing response. While a run streams, one
+  ``-# ⏳ working on: <title>`` placeholder stands in for the route line and
+  the raw chunks; the final edits it into the response (``meta.response``),
+  split on paragraph/line boundaries with balanced code fences. Bus
+  payloads, transcripts and the web UI are unchanged.
 
 Client surface (the ONLY client calls bot logic may make — tests inject a
 fake with the same six): ``client.user``, ``await send_message(channel,
@@ -57,6 +63,13 @@ from bob_harness.commands import (
 )
 from bob_harness.config import HarnessConfig
 from bob_harness.errors import SessionFSMError
+from bob_harness.gateway.discord_format import (
+    code_block,
+    placeholder,
+    render_final,
+    route_title,
+    split_for_discord,
+)
 from bob_harness.gateway.reply_format import with_split
 from bob_harness.memory import MemoryEngine
 from bob_harness.persist import read_jsonl
@@ -74,6 +87,8 @@ _TITLE_MAX = 80
 _STATUS_MAX = 1900  # Discord message ceiling the /status report targets
 _COMMAND_CHUNK_CHARS = 1900  # per-message ceiling for command replies
 _COMMAND_MAX_PARTS = 3  # command replies never exceed three Discord messages
+# successful output of these commands is shown in a ```text code block
+_CODE_BLOCK_COMMANDS = frozenset({"sessions", "session", "status", "help"})
 _COMMAND_HISTORY_LIMIT = 6  # /session history events shown in Discord
 _SWITCHABLE_STATES = frozenset({"created", "idle", "failed"})
 _ROUTE_CHUNK_CHARS = 1900  # chunk_chars fallback mirror == cfg.discord.chunk_chars default
@@ -83,26 +98,6 @@ _HOME_CHANNEL_ENVS: tuple[str, ...] = ("BOB_HARNESS_DISCORD_HOME_CHANNEL", "DISC
 GATE_ANSWER_PATTERN: re.Pattern[str] = re.compile(r"^answer\s+T(\S+)\s+(.+)$")
 HOME_CHANNEL_ENVS = _HOME_CHANNEL_ENVS
 _ALLOWED_STATES = frozenset({"created", "idle", "failed", "routing"})
-
-
-def _chunks(text: str, size: int, max_parts: int) -> list[str]:
-    """Split ``text`` into at most ``max_parts`` pieces of ``<= size`` chars,
-    preferring line breaks; an overflowing tail is cut with a trailing ``…``."""
-    parts: list[str] = []
-    rest = text
-    while rest and len(parts) < max_parts:
-        if len(rest) <= size:
-            parts.append(rest)
-            rest = ""
-            break
-        cut = rest.rfind("\n", 0, size + 1)
-        if cut <= 0:
-            cut = size
-        parts.append(rest[:cut])
-        rest = rest[cut:].lstrip("\n")
-    if rest and parts:
-        parts[-1] = parts[-1][: size - 1] + "…"
-    return parts
 
 
 Reply = Callable[[str], Awaitable[None]]
@@ -121,12 +116,14 @@ class _InteractionAsMessage:
 
 
 class _StreamState:
-    """Per-session edit-in-place stream buffer (placeholder message + timing)."""
+    """Per-session edit-in-place placeholder (route title + message + timing).
+    The raw stream chunks are never shown in Discord."""
 
-    __slots__ = ("buffer", "edit_task", "message", "next_edit_at")
+    __slots__ = ("edit_task", "message", "next_edit_at", "shown", "title")
 
     def __init__(self) -> None:
-        self.buffer: str = ""
+        self.title: str | None = None
+        self.shown: str | None = None
         self.message: object | None = None
         self.next_edit_at: float = 0.0
         self.edit_task: asyncio.Task[None] | None = None
@@ -692,14 +689,18 @@ class DiscordBot:
         if result.new_session:
             # unchanged /new flow (archive + thread)
             return await self._handle_new(channel, reply, announce_thread=interaction)
-        if result.command == "status" and result.ok:
-            await reply(result.text[:_STATUS_MAX])
-            return True
         if result.switch_session and not await self._switch_session(
             channel, result.switch_session, reply
         ):
             return False
-        for part in _chunks(result.text, _COMMAND_CHUNK_CHARS, _COMMAND_MAX_PARTS):
+        text = result.text
+        max_parts = _COMMAND_MAX_PARTS
+        if result.command == "status" and result.ok:
+            max_parts = 1  # one /status message (capped to _STATUS_MAX)
+        if result.ok and result.command in _CODE_BLOCK_COMMANDS:
+            text = code_block(text)  # aligned columns; errors stay plain
+        limit = _STATUS_MAX if max_parts == 1 else _COMMAND_CHUNK_CHARS
+        for part in split_for_discord(text, limit, max_parts=max_parts):
             await reply(part)
         return True
 
@@ -792,13 +793,21 @@ class DiscordBot:
                 if topic == "reply.chunk":
                     sid = str(payload.get("session_id") or "")
                     if sid:
-                        await self.handle_chunk(sid, str(payload.get("text") or ""))
+                        await self.handle_chunk(
+                            sid,
+                            str(payload.get("text") or ""),
+                            source=payload.get("source"),
+                        )
                 elif topic == "reply.final":
                     sid = str(payload.get("session_id") or "")
-                    failed = bool((payload.get("meta") or {}).get("failed"))
+                    meta = payload.get("meta")
+                    meta = meta if isinstance(meta, Mapping) else {}
                     if sid:
                         await self.handle_final(
-                            sid, str(payload.get("text") or ""), failed=failed
+                            sid,
+                            str(payload.get("text") or ""),
+                            failed=bool(meta.get("failed")),
+                            meta=meta,
                         )
                 elif topic in ("gate.opened", "gate.notify"):
                     await self._notice(f"⏸ task {payload.get('task_id')}: {payload.get('question')}")
@@ -813,13 +822,24 @@ class DiscordBot:
             except Exception:  # noqa: BLE001 — never crash the pump
                 self._log.exception("discord pump error")
 
-    async def handle_chunk(self, session_id: str, text: str) -> None:
-        """Buffer one stream chunk and (coalesced) edit the message in place."""
+    async def handle_chunk(
+        self, session_id: str, text: str, *, source: object = None
+    ) -> None:
+        """One stream chunk: Discord shows a ``-# ⏳ working on: <title>``
+        placeholder (title from the router chunk) instead of the raw chunks,
+        sent / edited in place through the coalesced edit round."""
+        if source == "system":
+            return  # "routed by fallback rules" etc.: not shown in Discord
         channel = self._channel_for(session_id)
         if channel is None:
             return  # a web-only session
         state = self._stream.setdefault(session_id, _StreamState())
-        state.buffer += text
+        if source in (None, "router"):
+            title = route_title(text)
+            if title is not None:
+                state.title = title
+        if state.shown == placeholder(state.title):
+            return  # nothing new to show
         now = self._clock()
         if state.edit_task is None:
             delay = max(0.0, state.next_edit_at - now)
@@ -838,7 +858,7 @@ class DiscordBot:
             self._log.warning("discord stream channel %s vanished for %s", channel_id, session_id)
             self._stream.pop(session_id, None)
             return
-        preview = self._stream_preview(state.buffer)
+        preview = placeholder(state.title)
         if state.message is None:
             try:
                 state.message = await self._client.send_message(channel, preview)
@@ -846,23 +866,16 @@ class DiscordBot:
                 self._log.warning("discord stream send failed for %s: %s", session_id, exc)
                 self._stream.pop(session_id, None)
                 return
-        else:
+        elif preview != state.shown:
             try:
                 await self._client.edit_message(state.message, preview)
             except Exception as exc:  # noqa: BLE001 — F8
                 self._log.warning("discord stream edit failed for %s: %s", session_id, exc)
                 self._stream.pop(session_id, None)
                 return
+        state.shown = preview
         state.next_edit_at = self._clock() + (self._cfg.discord.chunk_ms / 1000)
         state.edit_task = None
-
-    def _stream_preview(self, buffer: str) -> str:
-        """Live preview within Discord's message ceiling: the newest tail,
-        ellipsis-prefixed when trimmed (handle_final still delivers it all)."""
-        limit = getattr(self._cfg.discord, "chunk_chars", _ROUTE_CHUNK_CHARS) or _ROUTE_CHUNK_CHARS
-        if len(buffer) <= limit:
-            return buffer
-        return "\u2026" + buffer[-(limit - 1) :]
 
     async def _resolve_channel(self, channel_id: int) -> object | None:
         """get_channel-first, fetch-as-fallback; failures -> None (2.8)."""
@@ -875,10 +888,19 @@ class DiscordBot:
                 return None
         return channel
 
-    async def handle_final(self, session_id: str, text: str, *, failed: bool) -> None:
-        """Terminal reply: the streamed message is edited to the first slice,
-        the remainder (if any) is sent sequentially. Failures are logged only."""
-        del failed  # failed finals already carry the honest "[run failed] ..." text
+    async def handle_final(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        failed: bool,
+        meta: Mapping | None = None,
+    ) -> None:
+        """Terminal reply: Discord shows the response only (``meta.response``,
+        else the split of ``text``; failed runs as ``⚠️ run failed: …``). The
+        placeholder is edited into the first part, the rest is sent in order.
+        Failures are logged only."""
+        rendered = render_final(text, {**(meta or {}), **({"failed": True} if failed else {})})
         channel = self._channel_for(session_id)
         if channel is None:
             self._stream.pop(session_id, None)
@@ -891,11 +913,10 @@ class DiscordBot:
             except asyncio.CancelledError:
                 pass
         chars = getattr(self._cfg.discord, "chunk_chars", _ROUTE_CHUNK_CHARS) or _ROUTE_CHUNK_CHARS
-        slices = [text[index : index + chars] for index in range(0, len(text), chars)] or [""]
+        slices = split_for_discord(rendered, chars)
         if state is not None and state.message is not None:
-            first = slices[0] or "(failed)"
             try:
-                await self._client.edit_message(state.message, first)
+                await self._client.edit_message(state.message, slices[0])
             except Exception as exc:  # noqa: BLE001 — F8
                 self._log.warning("discord final edit failed for %s: %s", session_id, exc)
                 return
