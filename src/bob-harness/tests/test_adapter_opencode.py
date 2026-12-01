@@ -26,6 +26,7 @@ from tests.adapters_conftest import (
     fixture_bytes,
     fixture_lines,
     install_fake_start_process,
+    opencode_ndjson,
 )
 
 _BIN = "opencode"
@@ -316,6 +317,7 @@ async def test_ndjson_parse_recorded_fixture(
     assert events[1].tool_brief == "echo THIRD_MARKER"
     assert events[2].text == "THIRD_MARKER"
     assert events[3].final_text == "THIRD_MARKER"
+    assert events[3].final_answer == "THIRD_MARKER"
     assert events[3].session_ref == "ses_e2e14039effe1cwxrU6lI5Tb4W"
 
 
@@ -333,7 +335,83 @@ async def test_ndjson_parse_live_probe_fixture(
     assert [event.kind for event in events] == ["started", "chunk", "final"]
     assert events[1].text == "PROBE_OK"
     assert events[2].final_text == "PROBE_OK"
+    assert events[2].final_answer == "PROBE_OK"
     assert events[2].session_ref == "ses_e2e152e36ffe9Mn2MUCCEG6vuA"
+
+
+async def test_f5_multistep_text_parts_separated_and_final_answer_isolated(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F5: a reviewer that narrates between tool calls (opencode-multistep-
+    review.jsonl, one text part per step, own part id/messageID) yields a
+    final_text whose text parts are separated by a blank line (no glued
+    "...quickly.Let me verify...") and a ``final_answer`` holding only the text
+    emitted after the last tool_use."""
+    adapter = _adapter(tmp_path)
+    install_fake_start_process(
+        monkeypatch, _event_stream(fixture_lines("opencode-multistep-review.jsonl"))
+    )
+    events = [
+        event async for event in adapter.run(RunSpec(prompt="go", workdir=_workdir(tmp_path, "rv")))
+    ]
+    assert [e.kind for e in events] == [
+        "started",
+        "chunk",
+        "tool",
+        "chunk",
+        "tool",
+        "chunk",
+        "tool",
+        "chunk",
+        "final",
+    ]
+    final = events[-1]
+    texts = [e.text for e in events if e.kind == "chunk"]
+    assert final.final_text == "\n\n".join(texts)
+    assert "quickly.Let me" not in final.final_text
+    assert final.final_text.endswith("before final verdict:\n\nNO_ISSUES")
+    assert final.final_answer == "NO_ISSUES"
+
+
+async def test_f5_final_answer_joins_parts_of_last_message_without_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No tool_use at all: final_answer = the text parts of the LAST assistant
+    message (earlier messages are interim narration); several parts of that
+    message are blank-line separated."""
+    adapter = _adapter(tmp_path)
+    lines = opencode_ndjson(
+        [
+            [("text", "Thinking about the plan.")],
+            [("text", "# Plan"), ("text", "1. do it")],
+        ]
+    )
+    install_fake_start_process(monkeypatch, _event_stream(lines))
+    events = [
+        event async for event in adapter.run(RunSpec(prompt="go", workdir=_workdir(tmp_path, "pl")))
+    ]
+    final = events[-1]
+    assert final.kind == "final"
+    assert final.final_text == "Thinking about the plan.\n\n# Plan\n\n1. do it"
+    assert final.final_answer == "# Plan\n\n1. do it"
+
+
+async def test_f5_final_answer_none_when_run_ends_with_tool_use(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No text after the last tool_use -> no isolated answer (consumers fall
+    back to final_text)."""
+    adapter = _adapter(tmp_path)
+    lines = opencode_ndjson([[("text", "Writing the file."), ("tool", "touch a")]])
+    install_fake_start_process(monkeypatch, _event_stream(lines))
+    events = [
+        event async for event in adapter.run(RunSpec(prompt="go", workdir=_workdir(tmp_path, "tl")))
+    ]
+    assert events[-1].final_text == "Writing the file."
+    assert events[-1].final_answer is None
 
 
 async def test_started_event_carries_session_ref_before_any_other_event(

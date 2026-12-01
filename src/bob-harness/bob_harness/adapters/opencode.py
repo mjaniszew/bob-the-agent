@@ -45,11 +45,18 @@ Design contract / live facts (probes recorded 2026-11-12, see
   error" — while the CLI's stderr log names the real cause).
 - final text: one ``final`` event is emitted at stream end (normal EOF path,
   before the exit-code check) with ``final_text`` = ALL text-part strings
-  joined (they are full text parts; verified live: the final text of a
-  step_start..step_finish block equals the emitted text part, e.g.
-  "PROBE_OK") and ``session_ref`` = the ``sessionID`` of the last event with
-  one (top-level camelCase ``sessionID`` on every event line). The error/stop
-  path skips the ``final`` event (failure supersedes it).
+  joined with a blank line (``"\n\n"``; F5 — each ``text`` event is one
+  complete, distinct part with its own part id, so a model narrating between
+  tool calls must not have its steps glued into "...quickly.Let me...";
+  verified live: the final text of a step_start..step_finish block equals the
+  emitted text part, e.g. "PROBE_OK") and ``session_ref`` = the ``sessionID``
+  of the last event with one (top-level camelCase ``sessionID`` on every
+  event line). The same event carries ``final_answer`` (F5) = the text parts
+  emitted after the LAST ``tool_use`` and belonging to the last assistant
+  message that produced text (``part.messageID``), blank-line joined — i.e.
+  the verdict/plan rather than the interim narration; ``None`` when the run
+  ends with a tool call (no text after it). The error/stop path skips the
+  ``final`` event (failure supersedes it).
 - exit handling: opencode error runs exit 1 (fixture opencode-failure-probe.*)
   — BOTH an ``error`` event and a nonzero exit map to ``failed``; only the
   first failure is emitted (one terminal failed event max per run).
@@ -219,6 +226,9 @@ class OpencodeAdapter:
         error: str | None = None
         error_is_exit: bool = False
         chunks: list[str] = []
+        # F5: text parts since the last tool_use, of one assistant message.
+        answer_parts: list[str] = []
+        answer_message: object = None
         try:
             async with asyncio.timeout(timeout):
                 Path(workdir).mkdir(parents=True, exist_ok=True)
@@ -268,8 +278,14 @@ class OpencodeAdapter:
                         if kind == "text":
                             text = str(part_dict.get("text", ""))
                             chunks.append(text)
+                            message_id = part_dict.get("messageID")
+                            if message_id != answer_message:
+                                answer_parts = []  # a newer message supersedes
+                                answer_message = message_id
+                            answer_parts.append(text)
                             yield StreamEvent(kind="chunk", text=text)
                         elif kind == "tool_use" and part_dict.get("type") == "tool":
+                            answer_parts = []  # text before a tool is narration
                             yield StreamEvent(
                                 kind="tool",
                                 tool_name=str(part_dict.get("tool", "")),
@@ -313,8 +329,9 @@ class OpencodeAdapter:
                 if failure_event is None:
                     yield StreamEvent(
                         kind="final",
-                        final_text="".join(chunks),
+                        final_text=_join_parts(chunks),
                         session_ref=last_session,
+                        final_answer=_join_parts(answer_parts) or None,
                     )
                     if exit_code != 0:
                         failure_event = StreamEvent(
@@ -437,6 +454,11 @@ class OpencodeAdapter:
         """
         proc, _created_group = await base.start_process(argv, workdir, env)
         return proc
+
+
+def _join_parts(parts: list[str]) -> str:
+    """Blank-line join of distinct text parts (F5); empty parts are dropped."""
+    return "\n\n".join(part for part in parts if part.strip())
 
 
 def _error_text(event_obj: Mapping[str, object]) -> str:

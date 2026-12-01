@@ -81,6 +81,14 @@ class StreamEvent:
     ``system`` relays; ``session_ref`` is set when the adapter knows the
     child's session identity. Unknown kinds raise ``ValueError`` on
     construction (closed set, :data:`EVENT_KINDS`).
+
+    ``final_answer`` (optional, ``final`` only; F5): the run's isolated final
+    answer when the adapter can tell it apart from interim narration —
+    opencode sets it to the text part(s) emitted after the last tool call (or
+    of the last assistant message when no tool ran) while ``final_text``
+    keeps the whole transcript of text parts. ``None`` means "not isolated":
+    consumers that need just the answer (pipeline phases) fall back to
+    ``final_text``; chat surfaces keep showing ``final_text``.
     """
 
     kind: str
@@ -92,6 +100,7 @@ class StreamEvent:
     exit_code: int | None = None
     session_ref: str | None = None
     raw: str | None = None
+    final_answer: str | None = None
 
     def __post_init__(self) -> None:
         if self.kind not in EVENT_KINDS:

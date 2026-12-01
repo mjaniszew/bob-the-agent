@@ -8,6 +8,7 @@ spawns) plus a :func:`install_fake_spawn` monkeypatch helper that intercepts
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -105,3 +106,104 @@ def qf_masked(argv: list[str]) -> list[str]:
         if part == "--query-file" and index + 1 < len(masked):
             masked[index + 1] = "<QF>"
     return masked
+
+
+def opencode_ndjson(
+    messages: list[list[tuple[str, str]]],
+    session: str = "ses_e2f00000000ffeMultiStepRun01",
+) -> list[bytes]:
+    """Synthesize opencode 1.18 ``--format json`` NDJSON lines (F5).
+
+    ``messages`` is one list per assistant message (= one step); each item is
+    ``("text", <text>)`` or ``("tool", <bash command>)``. Every step is wrapped
+    in ``step_start`` .. ``step_finish`` (reason ``tool-calls`` when the step
+    used a tool, else ``stop``) and every part carries its own part id plus
+    the step's ``messageID``, mirroring ``opencode-events.jsonl``.
+    """
+    lines: list[dict[str, Any]] = []
+    ts = 1794600000000
+    counter = 0
+
+    def pid() -> str:
+        nonlocal counter
+        counter += 1
+        return f"prt_1d2f{counter:04d}001PartIdAbcdefgh"
+
+    for index, items in enumerate(messages):
+        msg = f"msg_1d2f{index:04d}001MessageIdAbcdef"
+        base = {"sessionID": session}
+        lines.append(
+            {
+                "type": "step_start",
+                "timestamp": ts,
+                **base,
+                "part": {"id": pid(), "messageID": msg, **base, "type": "step-start"},
+            }
+        )
+        used_tool = False
+        for kind, value in items:
+            ts += 100
+            if kind == "text":
+                lines.append(
+                    {
+                        "type": "text",
+                        "timestamp": ts,
+                        **base,
+                        "part": {
+                            "id": pid(),
+                            "messageID": msg,
+                            **base,
+                            "type": "text",
+                            "text": value,
+                            "time": {"start": ts - 90, "end": ts - 10},
+                        },
+                    }
+                )
+            else:
+                used_tool = True
+                lines.append(
+                    {
+                        "type": "tool_use",
+                        "timestamp": ts,
+                        **base,
+                        "part": {
+                            "type": "tool",
+                            "tool": "bash",
+                            "callID": f"call_{counter}",
+                            "state": {
+                                "status": "completed",
+                                "input": {"command": value},
+                                "output": "ok\n",
+                                "title": value,
+                                "time": {"start": ts - 90, "end": ts - 10},
+                            },
+                            "id": pid(),
+                            **base,
+                            "messageID": msg,
+                        },
+                    }
+                )
+        ts += 100
+        lines.append(
+            {
+                "type": "step_finish",
+                "timestamp": ts,
+                **base,
+                "part": {
+                    "id": pid(),
+                    "reason": "tool-calls" if used_tool else "stop",
+                    "messageID": msg,
+                    **base,
+                    "type": "step-finish",
+                    "tokens": {
+                        "total": 100,
+                        "input": 80,
+                        "output": 20,
+                        "reasoning": 0,
+                        "cache": {"write": 0, "read": 0},
+                    },
+                    "cost": 0,
+                },
+            }
+        )
+    return [(json.dumps(line) + "\n").encode() for line in lines]
