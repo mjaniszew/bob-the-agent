@@ -28,8 +28,6 @@ __all__ = ["default_registry"]
 _SESSION_ID_RE = re.compile(r"[A-Z2-7]{8}")
 _SESSIONS_SHOWN = 20
 _HISTORY_KINDS = frozenset({"user", "router", "agent_final"})
-# Pipeline progress ticks are not persisted any more; any older ones stay out
-# of the history (they would crowd the window). Milestone status lines replay.
 _UNTITLED = "(untitled)"
 # straight and typographic quotes (phones and Discord autocorrect "" to “”)
 _QUOTES = "\"'\u201c\u201d\u2018\u2019"
@@ -105,6 +103,9 @@ async def _sessions(ctx: CommandContext, args: str) -> CommandResult:
 
 
 def _history_event(event: dict) -> bool:
+    # Pipeline progress ticks are not persisted any more; any older ones stay
+    # out of the history (they would crowd the window). Milestone status lines
+    # replay.
     kind = event.get("kind")
     if kind in _HISTORY_KINDS:
         return True

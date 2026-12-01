@@ -365,7 +365,7 @@ are configured under the top-level `pipelines:` key (`PipelinesConfig`,
 |---|---|---|---|
 | `pipelines.enabled` | `BOB_HARNESS_PIPELINES_ENABLED` | `true` | `false` = every turn is a single adapter run |
 | `pipelines.status_interval_s` | `BOB_HARNESS_PIPELINES_STATUS_INTERVAL_S` | `60` | Period of the `[status] <phase>: running …` ticks (bus/log only), > 0 |
-| `pipelines.stall_timeout_s` | `BOB_HARNESS_PIPELINES_STALL_TIMEOUT_S` | `600` | Seconds with no agent event and no probe change before the watchdog cancels a phase attempt (`stall`), > 0 |
+| `pipelines.stall_timeout_s` | `BOB_HARNESS_PIPELINES_STALL_TIMEOUT_S` | `600` | Seconds with no agent event and no probe change before the watchdog cancels a phase attempt (`stall`), > 0. Hermes liveness follows the shared profile dir (`logs/`, `sessions/`, `state.db`), so concurrent runs on the same profile can keep a stalled hermes phase alive until the adapter's run budget (`agents.hermes.profile_timeouts`, else `agents.hermes.timeout_s`) ends it |
 | `pipelines.phase_retries` | `BOB_HARNESS_PIPELINES_PHASE_RETRIES` | `1` | Extra attempts per phase after a stall / failure / validator rejection, ≥ 0 |
 | `pipelines.results_root` | `BOB_HARNESS_PIPELINES_RESULTS_ROOT` | `/app/results` | Research output root: `<results_root>/<YYYY-MM-DD>/<session-id>/` |
 
