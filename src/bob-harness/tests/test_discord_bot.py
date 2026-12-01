@@ -1510,3 +1510,44 @@ async def test_concurrent_sessions_get_their_own_responses(
     by_channel = {msg.channel.id: text for msg, text in client.edits}
     assert by_channel == {5100: "RESPONSE A", 5200: "RESPONSE B"}
     assert bot._stream == {}
+
+
+def _mark_agent_failed(cfg: HarnessConfig, session_id: str) -> None:
+    """Simulate boot replay: meta.json state rewritten to agent_failed on disk."""
+    from bob_harness.persist import AtomicCounter
+
+    AtomicCounter(Path(cfg.storage.data_dir, "sessions", session_id, "meta.json")).set(
+        {"state": "agent_failed"}
+    )
+
+
+async def test_chat_resumes_agent_failed_session_after_restart(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, _manager, _adapter, client = await _make_bot(cfg, monkeypatch, delay_s=0.0)
+    own = await _guild_turn(bot, client, 5100, 5101, "start")
+    _mark_agent_failed(cfg, own.id)
+    bot2, _bus2, manager2, adapter2, client2 = await _make_bot(cfg, monkeypatch, delay_s=0.0)
+    again = await _guild_turn(bot2, client2, 5100, 5101, "resume please")
+    assert again.id == own.id
+    assert not any("busy" in text for text in client2.sent_to[5100])
+    assert len(adapter2.specs) == 1
+    users = [r for r in transcript_records(cfg, own.id) if r.get("kind") == "user"]
+    assert users[-1]["data"]["text"] == "resume please"
+    assert (await manager2.get_or_create(own.id)).state == "idle"
+
+
+async def test_session_command_switches_to_agent_failed_target(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = await _web_session(SessionManager(cfg))
+    _mark_agent_failed(cfg, target.id)
+    bot, _bus, manager, _adapter, client = await _make_bot(
+        cfg, monkeypatch, users="5101", delay_s=0.0
+    )
+    chan = client.channels[5100]
+    await bot.on_message(
+        make_message(client, f"/session {target.id}", channel=chan, user=FakeUser(5101))
+    )
+    assert client.sent_to[chan.id][-1].startswith(f"```text\nresumed session {target.id}")
+    assert manager.find_by_channel("discord:5100").id == target.id

@@ -74,7 +74,7 @@ from bob_harness.gateway.reply_format import with_split
 from bob_harness.memory import MemoryEngine
 from bob_harness.persist import read_jsonl
 from bob_harness.router import Route, RouterBrain, resolve_run_profile
-from bob_harness.session import Session
+from bob_harness.session import ACCEPTS_USER_MESSAGE, Session
 from bob_harness.session_manager import SessionManager
 from bob_harness.skills import SkillsEngine
 
@@ -89,7 +89,7 @@ _COMMAND_MAX_PARTS = 3  # command replies never exceed three Discord messages
 # successful output of these commands is shown in a ```text code block
 _CODE_BLOCK_COMMANDS = frozenset({"sessions", "session", "status", "help"})
 _COMMAND_HISTORY_LIMIT = 6  # /session history events shown in Discord
-_SWITCHABLE_STATES = frozenset({"created", "idle", "failed"})
+_SWITCHABLE_STATES = frozenset({"created", "idle", "failed", "agent_failed"})
 _ROUTE_CHUNK_CHARS = 1900  # chunk_chars fallback mirror == cfg.discord.chunk_chars default
 _CHUNK_CHARS_MIN = 200  # cfg.discord.chunk_chars is clamped into [200, 1900]
 _CHUNK_CHARS_MAX = 1900
@@ -98,7 +98,7 @@ _FIRST_CONNECT_GRACE_S = 15.0
 _HOME_CHANNEL_ENVS: tuple[str, ...] = ("BOB_HARNESS_DISCORD_HOME_CHANNEL", "DISCORD_HOME_CHANNEL")
 GATE_ANSWER_PATTERN: re.Pattern[str] = re.compile(r"^answer\s+T(\S+)\s+(.+)$")
 HOME_CHANNEL_ENVS = _HOME_CHANNEL_ENVS
-_ALLOWED_STATES = frozenset({"created", "idle", "failed", "routing"})
+_ALLOWED_STATES = ACCEPTS_USER_MESSAGE  # shared with the web chat gate
 
 
 Reply = Callable[[str], Awaitable[None]]

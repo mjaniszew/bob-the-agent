@@ -81,7 +81,7 @@ from bob_harness.gateway.ui import render_page
 from bob_harness.memory import MemoryEngine
 from bob_harness.persist import read_jsonl
 from bob_harness.router import Route, RouterBrain, resolve_run_profile, validate_handoff_block
-from bob_harness.session import Session
+from bob_harness.session import ACCEPTS_USER_MESSAGE, Session
 from bob_harness.session_manager import SessionManager
 from bob_harness.skills import SkillsEngine
 from bob_harness.tasks import TaskSchemaError, TaskStore
@@ -193,7 +193,8 @@ class AnswerIn(BaseModel):
     text: str
 
 
-_SWITCHABLE_STATES = frozenset({"created", "idle", "failed"})  # /session targets
+# /session targets (agent_failed = restart-interrupted, resumable)
+_SWITCHABLE_STATES = frozenset({"created", "idle", "failed", "agent_failed"})
 
 
 def _command_response(
@@ -565,7 +566,7 @@ def create_app(
             raise _storage_failure() from exc
         created_new = raw_session_id is None
         # Busy check BEFORE the append: a rejected message never hits the transcript.
-        if session.state not in ("created", "idle", "failed", "agent_failed", "routing"):
+        if session.state not in ACCEPTS_USER_MESSAGE:
             raise HTTPException(status_code=409, detail=f"session busy: {session.state}")
         try:
             await session.append_event("user", {"text": text})

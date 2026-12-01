@@ -385,7 +385,12 @@ def test_tasks_runner_rejects_unknown(
 
 def test_pipelines_defaults(cfg: HarnessConfig) -> None:
     p = cfg.pipelines
-    assert (p.enabled, p.status_interval_s, p.stall_timeout_s, p.phase_retries) == (True, 60.0, 600.0, 1)
+    assert (p.enabled, p.status_interval_s, p.stall_timeout_s, p.phase_retries) == (
+        True,
+        60.0,
+        600.0,
+        1,
+    )
     assert p.results_root == "/app/results"
 
 
@@ -397,4 +402,32 @@ def test_pipelines_env_overrides(tmp_volume: pathlib.Path, monkeypatch: pytest.M
     monkeypatch.setenv("BOB_HARNESS_PIPELINES_RESULTS_ROOT", "/tmp/r")
     p = load_config().pipelines
     assert (p.enabled, p.status_interval_s, p.stall_timeout_s, p.phase_retries, p.results_root) == (
-        False, 15.0, 120.5, 2, "/tmp/r")
+        False,
+        15.0,
+        120.5,
+        2,
+        "/tmp/r",
+    )
+
+
+@pytest.mark.parametrize(
+    ("env_name", "value"),
+    [
+        ("BOB_HARNESS_PIPELINES_STATUS_INTERVAL_S", "0"),
+        ("BOB_HARNESS_PIPELINES_STALL_TIMEOUT_S", "-1"),
+        ("BOB_HARNESS_PIPELINES_PHASE_RETRIES", "-1"),
+    ],
+)
+def test_pipelines_rejects_non_positive_values(
+    tmp_volume: pathlib.Path, monkeypatch: pytest.MonkeyPatch, env_name: str, value: str
+) -> None:
+    monkeypatch.setenv(env_name, value)
+    with pytest.raises(ConfigValidationError):
+        load_config()
+
+
+def test_pipelines_phase_retries_zero_is_allowed(
+    tmp_volume: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BOB_HARNESS_PIPELINES_PHASE_RETRIES", "0")
+    assert load_config().pipelines.phase_retries == 0

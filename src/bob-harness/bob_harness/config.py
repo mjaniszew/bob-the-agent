@@ -746,9 +746,9 @@ class PipelinesConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", validate_assignment=False)
 
     enabled: bool = True
-    status_interval_s: float = 60.0
-    stall_timeout_s: float = 600.0
-    phase_retries: int = 1
+    status_interval_s: float = Field(default=60.0, gt=0)
+    stall_timeout_s: float = Field(default=600.0, gt=0)
+    phase_retries: int = Field(default=1, ge=0)
     results_root: str = "/app/results"
 
 
@@ -795,7 +795,7 @@ class HarnessConfig(BaseSettings):
     harness: HarnessHarnessConfig
     # test-long-running-tasks D2. Defaulted: the volume config.yaml is
     # template-copy-once (bootstrap.sh) so existing volumes have no key.
-    pipelines: PipelinesConfig = PipelinesConfig()
+    pipelines: PipelinesConfig = Field(default_factory=PipelinesConfig)
 
     @model_validator(mode="after")
     def _require_api_key(self) -> HarnessConfig:

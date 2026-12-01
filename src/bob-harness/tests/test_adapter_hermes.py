@@ -636,3 +636,17 @@ async def test_relay_keeps_echo_tail_when_no_init_marker(
         ("chunk", "ANSWER"),
     ]
     assert events[-1].kind == "final"
+
+
+async def test_cancel_with_reason_ledgers_the_reason(tmp_path: Path) -> None:
+    """The stall watchdog cancels with ``msg="stall"``; the ledger names it."""
+    adapter = _adapter(tmp_path)
+    adapter._build_argv = _pinned_sleep_argv  # type: ignore[method-assign]
+    agen = adapter.run(RunSpec(prompt="x")).__aiter__()
+    task = asyncio.ensure_future(agen.__anext__())
+    await asyncio.sleep(0.5)
+    task.cancel(msg="stall")
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+    row = read_jsonl(tmp_path / "runs_ledger.jsonl")[-1]
+    assert row["error"] == "cancelled by harness: stall"

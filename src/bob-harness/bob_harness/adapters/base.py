@@ -45,6 +45,8 @@ __all__ = [
     "RunSpec",
     "StreamEvent",
     "build_child_env",
+    "cancel_error",
+    "cancel_reader",
     "kill_process_group",
     "read_stream",
     "start_process",
@@ -226,6 +228,27 @@ def build_child_env(
     leaked = [key for key in result if key.startswith(ENV_DENY_PREFIX)]
     assert not leaked, f"build_child_env: BOB_HARNESS_* leaked into child env: {leaked}"
     return result
+
+
+def cancel_error(exc: asyncio.CancelledError) -> str:
+    """Ledger text for a harness cancel; names the reason when one was given
+    (the stall watchdog cancels with ``msg="stall"``)."""
+    if exc.args and exc.args[0]:
+        return f"cancelled by harness: {exc.args[0]}"
+    return "cancelled by harness (stall watchdog or consumer)"
+
+
+async def cancel_reader(task: asyncio.Task[bytes] | None) -> None:
+    """Cancel a pipe-reader task and wait (bounded, 1s) until it has finished.
+
+    Used on the cancel path, where the caller's own CancelledError must keep
+    propagating: ``asyncio.wait`` never raises the reader's cancellation, so
+    nothing has to be suppressed and the reader is never left un-awaited.
+    """
+    if task is None or task.done():
+        return
+    task.cancel()
+    await asyncio.wait({task}, timeout=1.0)
 
 
 async def read_stream(stream: asyncio.StreamReader | None) -> bytes:

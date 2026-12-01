@@ -466,3 +466,26 @@ def test_attach_file_log_writes_harness_records(
     finally:
         logging.getLogger().removeHandler(handler)
         handler.close()
+
+
+def test_attach_file_log_idempotent_with_relative_data_dir(
+    cfg: HarnessConfig,
+    supervisor_module: types.ModuleType,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """baseFilename is absolute: a relative data_dir must still match on re-attach."""
+    monkeypatch.chdir(tmp_path)
+    storage = cfg.storage.model_copy(update={"data_dir": "relvol"})
+    rel_cfg = cfg.model_copy(update={"storage": storage})
+    supervisor_module.ensure_data_tree(rel_cfg)
+    handler = supervisor_module.attach_file_log(rel_cfg)
+    try:
+        assert supervisor_module.attach_file_log(rel_cfg) is handler
+    finally:
+        for extra in [h for h in logging.getLogger().handlers if h is not handler]:
+            if getattr(extra, "baseFilename", "").endswith("relvol/logs/bob-harness.log"):
+                logging.getLogger().removeHandler(extra)
+                extra.close()
+        logging.getLogger().removeHandler(handler)
+        handler.close()

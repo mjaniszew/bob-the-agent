@@ -293,11 +293,12 @@ def attach_file_log(cfg: HarnessConfig) -> logging.Handler:
     task test-long-running-tasks: proof logs land on the volume).
     """
     path = pathlib.Path(cfg.storage.data_dir, "logs", "bob-harness.log")
+    abs_path = os.path.abspath(path)  # FileHandler.baseFilename is absolute
     root = logging.getLogger()
     for existing in root.handlers:
         if (
             isinstance(existing, logging.handlers.RotatingFileHandler)
-            and pathlib.Path(existing.baseFilename) == path
+            and existing.baseFilename == abs_path
         ):
             return existing
     handler = logging.handlers.RotatingFileHandler(

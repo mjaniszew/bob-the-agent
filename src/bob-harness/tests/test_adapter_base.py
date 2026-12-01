@@ -181,3 +181,18 @@ def test_registry_register_get_known_and_unknown_error() -> None:
         import bob_harness.adapters as adapters_module
 
         adapters_module._REGISTRY.pop("test-agent-r4", None)
+
+
+async def test_cancel_reader_cancels_and_awaits_the_reader() -> None:
+    """Cancel branches reap their stderr reader: cancelled AND finished, no
+    CancelledError leaking into the caller."""
+    from bob_harness.adapters.base import cancel_reader
+
+    reader = asyncio.ensure_future(asyncio.sleep(30))
+    await cancel_reader(reader)
+    assert reader.done() and reader.cancelled()
+    await cancel_reader(None)  # tolerated
+    finished = asyncio.ensure_future(asyncio.sleep(0, result=b"x"))
+    await finished
+    await cancel_reader(finished)  # already done: no-op
+    assert finished.result() == b"x"

@@ -64,6 +64,7 @@ from bob_harness.errors import SessionFSMError
 from bob_harness.persist import AtomicCounter, JsonlWriter
 
 __all__ = [
+    "ACCEPTS_USER_MESSAGE",
     "EVENTS",
     "META_KEYS",
     "STATES",
@@ -96,6 +97,12 @@ TRANSITIONS: dict[str, set[str]] = {
 STATES: set[str] = set(TRANSITIONS) | {
     target for targets in TRANSITIONS.values() for target in targets
 }
+# States in which a new user message is accepted (web chat + Discord share
+# this gate). ``routing`` is tolerated (a turn may be mid-route); the rest are
+# at rest, incl. the restart-interrupted ``agent_failed``.
+ACCEPTS_USER_MESSAGE: frozenset[str] = frozenset(
+    {"created", "idle", "failed", "agent_failed", "routing"}
+)
 
 # Transcript event kinds; unknown kinds raise ValueError (decision 4).
 EVENTS: set[str] = {

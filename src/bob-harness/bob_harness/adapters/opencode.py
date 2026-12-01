@@ -332,12 +332,12 @@ class OpencodeAdapter:
                     error = failure_event.error
                     if not error_is_exit and exit_code not in (None, 0):
                         error = f"{error}: {stderr_text}"
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
             # Stall watchdog / consumer cancel: the inner finally already
-            # killpg'd the child; ledger it honestly, then propagate.
-            error = "cancelled by harness (stall watchdog or consumer)"
-            if stderr_task is not None and not stderr_task.done():
-                stderr_task.cancel()
+            # killpg'd the child; ledger it honestly (with the cancel reason,
+            # e.g. ``cancel(msg="stall")``), reap the reader, then propagate.
+            error = base.cancel_error(exc)
+            await base.cancel_reader(stderr_task)
             raise
         except GeneratorExit:
             # Consumer abandoned the stream: cleanup already ran; the ledger

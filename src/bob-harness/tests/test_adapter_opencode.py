@@ -343,9 +343,7 @@ async def test_started_event_carries_session_ref_before_any_other_event(
     """The first sessionID (on step_start) surfaces as ONE early ``started``
     event, before any other event, so a stall-killed run still has a ref."""
     adapter = _adapter(tmp_path)
-    install_fake_start_process(
-        monkeypatch, _event_stream(fixture_lines("opencode-events.jsonl"))
-    )
+    install_fake_start_process(monkeypatch, _event_stream(fixture_lines("opencode-events.jsonl")))
     events = [e async for e in adapter.run(RunSpec(prompt="go", workdir=_workdir(tmp_path, "st")))]
     assert events[0].kind == "started"
     assert events[0].session_ref == "ses_e2e14039effe1cwxrU6lI5Tb4W"
@@ -686,3 +684,17 @@ async def test_live_opencode_run(tmp_path: Path) -> None:
     finals = [event for event in events if event.kind == "final"]
     assert finals and events[-1].kind != "failed"
     assert finals[0].session_ref is not None
+
+
+async def test_cancel_with_reason_ledgers_the_reason(tmp_path: Path) -> None:
+    """The stall watchdog cancels with ``msg="stall"``; the ledger names it."""
+    adapter = _adapter(tmp_path)
+    adapter._build_argv = lambda spec, wd: ["/bin/sleep", "30"]  # type: ignore[method-assign]
+    agen = adapter.run(RunSpec(prompt="x", workdir=_workdir(tmp_path, "cr"))).__aiter__()
+    task = asyncio.ensure_future(agen.__anext__())
+    await asyncio.sleep(0.5)
+    task.cancel(msg="stall")
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+    row = read_jsonl(tmp_path / "runs_ledger.jsonl")[-1]
+    assert row["error"] == "cancelled by harness: stall"
