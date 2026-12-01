@@ -15,6 +15,7 @@ from typing import ClassVar
 import pytest
 from fastapi.testclient import TestClient
 
+from bob_harness.config import HarnessConfig
 from bob_harness.supervisor import ensure_data_tree, main
 
 _DATA_DIR_NAMES = ("memory", "skills", "sessions", "tasks/inbox", "state", "logs")
@@ -448,3 +449,20 @@ def test_import_supervisor_does_not_import_scheduler() -> None:
         check=True,
     )
     assert result.stdout.strip() == "False"
+
+
+def test_attach_file_log_writes_harness_records(
+    cfg: HarnessConfig, supervisor_module: types.ModuleType
+) -> None:
+    """D7: root logging mirrors into <data_dir>/logs/bob-harness.log (idempotent)."""
+    supervisor_module.ensure_data_tree(cfg)
+    handler = supervisor_module.attach_file_log(cfg)
+    try:
+        logging.getLogger("bob_harness.pipelines").warning("proof-line-123")
+        handler.flush()
+        text = (pathlib.Path(cfg.storage.data_dir) / "logs" / "bob-harness.log").read_text()
+        assert "proof-line-123" in text and "bob_harness.pipelines" in text
+        assert supervisor_module.attach_file_log(cfg) is handler  # idempotent
+    finally:
+        logging.getLogger().removeHandler(handler)
+        handler.close()
