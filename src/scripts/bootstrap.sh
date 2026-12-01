@@ -31,6 +31,7 @@ write_profile_env() {
     cat > "$1/.env" <<EOF
 OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://ollama:11434}
 SEARXNG_BASE_URL=${SEARXNG_BASE_URL:-http://searxng:8888}
+SEARXNG_URL=${SEARXNG_URL:-${SEARXNG_BASE_URL:-http://searxng:8888}}
 NODE_ENV=production
 USER_X_COM_API_TOKEN=${USER_X_COM_API_TOKEN:-}
 USER_XAI_SEARCH_API_KEY=${USER_XAI_SEARCH_API_KEY:-}

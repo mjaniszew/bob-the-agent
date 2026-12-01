@@ -132,6 +132,28 @@ describe('bootstrap.sh', () => {
     expect(script()).toMatch(/SEARXNG_BASE_URL/);
   });
 
+  // hermes' searxng web provider reads SEARXNG_URL ("SEARXNG_URL is not set"
+  // otherwise); the profile env carries it as an alias of SEARXNG_BASE_URL.
+  test('per-profile env exports SEARXNG_URL alias of SEARXNG_BASE_URL', () => {
+    expect(script()).toMatch(
+      /SEARXNG_URL=\$\{SEARXNG_URL:-\$\{SEARXNG_BASE_URL:-http:\/\/searxng:8888\}\}/,
+    );
+    // Expand the write_profile_env heredoc body (to stdout, no file written)
+    // under controlled environments.
+    const m = script().match(/write_profile_env\(\) \{[\s\S]*?<<EOF\n([\s\S]*?)\nEOF\n/);
+    expect(m).not.toBeNull();
+    const body = m![1];
+    const expand = (env: Record<string, string>): string =>
+      execSync('bash -c \'eval "cat <<__X__\n$BODY\n__X__"\'', {
+        env: { PATH: process.env.PATH ?? '/usr/bin:/bin', BODY: body, ...env },
+      }).toString();
+    expect(expand({ SEARXNG_BASE_URL: 'http://s:1' })).toMatch(/^SEARXNG_URL=http:\/\/s:1$/m);
+    expect(expand({})).toMatch(/^SEARXNG_URL=http:\/\/searxng:8888$/m);
+    expect(expand({ SEARXNG_URL: 'http://u:2', SEARXNG_BASE_URL: 'http://s:1' })).toMatch(
+      /^SEARXNG_URL=http:\/\/u:2$/m,
+    );
+  });
+
   test('generates OpenCode config unconditionally (env-substituted template)', () => {
     expect(script()).toMatch(/opencode\.template\.jsonc/);
     expect(script()).toMatch(/OLLAMA_BASE_URL_PLACEHOLDER/);
