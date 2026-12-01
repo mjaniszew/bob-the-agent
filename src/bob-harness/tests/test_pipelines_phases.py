@@ -237,3 +237,24 @@ def test_research_prompts_confine_scratch_files_and_scope(tmp_path):
     out = RESEARCH_PHASES[2].render(ctx)
     assert f"The ONLY final deliverable is {rd}/report.md" in out
     assert f"scratch files (scripts, raw data) under {rd}/work/" in out
+
+
+LEAKY_REVIEW = (
+    "The user wants me to review the code. I should read files...</think>"
+    "Now I have read all code. Let me run the tests.</think>"
+    "Tests and lint confirmed passing.\n\nAll requirements are met.\n\nNO_ISSUES"
+)
+
+
+def test_clean_agent_text_strips_inline_reasoning():
+    """F4: reasoning leaked inline (``<think>`` blocks / dangling ``</think>``)."""
+    from bob_harness.pipelines.phases import clean_agent_text
+
+    cleaned = clean_agent_text(LEAKY_REVIEW)
+    assert cleaned == "Tests and lint confirmed passing.\n\nAll requirements are met.\n\nNO_ISSUES"
+    assert no_issues(cleaned) and not no_issues(LEAKY_REVIEW.replace("\n\nNO_ISSUES", ""))
+    assert clean_agent_text("<think>hmm\nplan</think>\n1. bug <b>x</b>\n") == "1. bug <b>x</b>"
+    assert clean_agent_text("a <THINK>x</THINK> b") == "a  b"
+    assert clean_agent_text("  plain text  ") == "plain text"
+    assert clean_agent_text("") == ""
+    assert clean_agent_text(None) == ""

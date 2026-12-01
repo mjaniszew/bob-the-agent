@@ -44,6 +44,7 @@ from bob_harness.pipelines.phases import (
     RESEARCH_PHASES,
     PhaseContext,
     PhaseSpec,
+    clean_agent_text,
     is_pruned_dir,
 )
 from bob_harness.pipelines.watchdog import Tick, mtime_probe, supervise_stream, tree_probe
@@ -371,7 +372,9 @@ class PipelineRunner:
                         last_tool = item.tool_brief or item.tool_name or last_tool
                         yield item
                     elif item.kind == "final":
-                        text = item.final_text or ""
+                        # F4: strip leaked inline reasoning before validation,
+                        # artifacts, NO_ISSUES detection and later phases.
+                        text = clean_agent_text(item.final_text)
                     elif item.kind == "failed":
                         error = item.error or "unknown error"
             except Exception as exc:  # noqa: BLE001 — an adapter bug is a failed attempt

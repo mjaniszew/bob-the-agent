@@ -117,6 +117,29 @@ async def test_fix_skipped_when_code_review_clean(cfg, tmp_path):
     assert phases[-1] == {**phases[-1], "name": "fix", "status": "skipped"}
 
 
+async def test_reasoning_leak_is_sanitised_before_artifacts_and_no_issues(cfg, tmp_path):
+    """F4: the reviewer's inline reasoning (ending in ``</think>``) is dropped
+    before artifact writes and NO_ISSUES detection, so fix is skipped."""
+    leaky = (
+        "The user wants a review. I should read files...</think>"
+        "Now I have read all code...</think>"
+        "Tests and lint confirmed passing.\nAll good.\n\nNO_ISSUES"
+    )
+    ad = PhaseAdapter(
+        {"plan": "<think>draft</think>" + PLAN, "code-reviewer": leaky, "build": "done"},
+        on_run=_touch,
+    )
+    (tmp_path / "s").mkdir()
+    _ = [e async for e in _runner(cfg, tmp_path, "coding", ad, {}).run(RunSpec(prompt="REQ"))]
+    assert [s.agent for s in ad.specs] == ["plan", "code-reviewer", "build", "code-reviewer"]
+    clean = "Tests and lint confirmed passing.\nAll good.\n\nNO_ISSUES"
+    assert (tmp_path / "w" / "docs" / "CODE_REVIEW.md").read_text() == clean
+    assert (tmp_path / "s" / "pipeline" / "run1-review_code.md").read_text() == clean
+    assert (tmp_path / "w" / "docs" / "PLAN.md").read_text() == PLAN.strip()
+    phases = load_pipeline_state(tmp_path / "s")["runs"][-1]["phases"]
+    assert phases[-1] == {**phases[-1], "name": "fix", "status": "skipped"}
+
+
 async def test_research_pipeline_profiles_and_report_path(cfg, tmp_path):
     def write(spec):
         r = tmp_path / "r"

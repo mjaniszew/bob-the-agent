@@ -27,6 +27,7 @@ __all__ = [
     "RESEARCH_PHASES",
     "PhaseContext",
     "PhaseSpec",
+    "clean_agent_text",
     "no_issues",
 ]
 
@@ -135,6 +136,19 @@ def _file_written(name: str, min_bytes: int = 500) -> Validator:
 
 _NO_ISSUES_RE = re.compile(r"no[ _]issues(?: found)?", re.IGNORECASE)
 _MARKUP_CHARS = "*`_#>-.,!:;\"' \t"
+
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+_THINK_CLOSE_RE = re.compile(r"</think>", re.IGNORECASE)
+
+
+def clean_agent_text(text: str | None) -> str:
+    """Drop reasoning a model leaked inline into its final text (F4): remove
+    ``<think>...</think>`` blocks; if a dangling ``</think>`` remains (the
+    opening tag was never emitted), keep only what follows the LAST one."""
+    cleaned = _THINK_BLOCK_RE.sub("", text or "")
+    parts = _THINK_CLOSE_RE.split(cleaned)
+    return parts[-1].strip()
 
 
 def no_issues(text: str) -> bool:
