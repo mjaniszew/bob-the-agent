@@ -107,7 +107,7 @@ Bootstrap writes a `.env` (chmod 600) into each secondary profile directory (`/o
 
 The Python bob-harness has its **own** YAML config, separate from the Hermes templates above:
 
-- **Template:** `src/bob-harness/bob-harness.template.yaml` (server bind port 8181, `logfire`, `api_key`, `rate_limit`, `router`, `agents.hermes.default_profile`, scheduler jobs)
+- **Template:** `src/bob-harness/bob-harness.template.yaml` (server bind port 8181, `logfire`, `api_key`, `rate_limit`, `router`, `agents.hermes.default_profile`, `pipelines`, scheduler jobs)
 - **Seeding:** `bootstrap.sh` copies it once to `/opt/data/bob-harness/config.yaml` (`[ -f ... ] || cp` — a boot that died mid-seed reruns safely; user edits on the volume are never overwritten)
 - **Resolution:** compose sets `BOB_HARNESS_CONFIG=/opt/data/bob-harness/config.yaml` so `load_config()` reads the seeded file. Without it the harness looks for `./config.yaml` in the CWD (`/app`), finds none, and silently falls back to built-in defaults — YAML-only settings are discarded. (Regression fixed in commit `ec2dd44`; `tests/harness-contracts.test.ts` asserts the seven `BOB_HARNESS_*` keys compose exposes, including `BOB_HARNESS_CONFIG`.)
 - **Precedence:** flat `BOB_HARNESS_*` env vars override the YAML values; everything else comes from the file
@@ -352,6 +352,29 @@ runs inbox tasks:
 policy OQ8, dev-tools-free.)
 
 <!-- append-anchor: P9 harness capability configuration end -->
+
+## Multi-phase pipelines (`pipelines:`)
+
+Chat/Discord pipelines (plan → review → implement → review → fix coding runs,
+gather → analyze research runs; see
+[ARCHITECTURE.md — Multi-phase pipelines](./ARCHITECTURE.md#multi-phase-pipelines))
+are configured under the top-level `pipelines:` key (`PipelinesConfig`,
+`extra="forbid"`):
+
+| Config key | Env var | Default | Purpose |
+|---|---|---|---|
+| `pipelines.enabled` | `BOB_HARNESS_PIPELINES_ENABLED` | `true` | `false` = every turn is a single adapter run |
+| `pipelines.status_interval_s` | `BOB_HARNESS_PIPELINES_STATUS_INTERVAL_S` | `60` | Period of the `[status] <phase>: running …` ticks (bus/log only), > 0 |
+| `pipelines.stall_timeout_s` | `BOB_HARNESS_PIPELINES_STALL_TIMEOUT_S` | `600` | Seconds with no agent event and no probe change before the watchdog cancels a phase attempt (`stall`), > 0 |
+| `pipelines.phase_retries` | `BOB_HARNESS_PIPELINES_PHASE_RETRIES` | `1` | Extra attempts per phase after a stall / failure / validator rejection, ≥ 0 |
+| `pipelines.results_root` | `BOB_HARNESS_PIPELINES_RESULTS_ROOT` | `/app/results` | Research output root: `<results_root>/<YYYY-MM-DD>/<session-id>/` |
+
+- Existing volume configs (`/opt/data/bob-harness/config.yaml`) need no edit:
+  a missing `pipelines:` key means the defaults above. The env vars are
+  flat-env bindings (not passed through by `compose.yaml`; add them to the
+  agent service's `environment:` to use them).
+- `logs/bob-harness.log` (under `/opt/data/bob-harness`) mirrors the harness
+  root log and now rotates at 10 MB × 5 backups.
 
 ## Model Configuration
 

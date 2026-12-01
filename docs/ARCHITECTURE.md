@@ -70,7 +70,7 @@ Agents are invoked **in-process** as one-shot subprocesses — there is no messa
 - **OpenCode**: `opencode run <prompt> --format json ...` inside a validated workdir under `/app/projects` (task-inbox tasks carry their own workdir; chat/Discord/scheduled runs get `/app/projects/bob-harness-sessions/<session-id>`)
 - **File handoff / results**: task result files land under the task dir (`tasks/<id>/result.md`); `/app/results` (mounted at `./volumes/results`) remains the payload drop for handoff-style flows
 
-Per-run timeouts live in the bob-harness config (`agents.*.timeout_s`, `agents.hermes.profile_timeouts`), enforced by the adapter watchdog (process-group kill). Runs are streamed into the session transcript and (for tasks) recorded in the runs ledger.
+Per-run timeouts live in the bob-harness config (`agents.*.timeout_s`, `agents.hermes.profile_timeouts`), enforced by the adapter watchdog (process-group kill). Runs are streamed into the session transcript and recorded in the runs ledger (`runs_ledger.jsonl`, incl. `cancelled by harness: <reason>` rows). A chat turn is either ONE adapter run or, when the turn is a multi-phase pipeline, a `PipelineRunner` that chains several adapter runs behind the same `AgentRun` protocol (see [Multi-phase pipelines](#multi-phase-pipelines)).
 
 ### Harness command layer
 
@@ -324,7 +324,7 @@ The bob-harness decides agent + profile per turn/task via `RouterBrain.route_asy
 
 1. The chat turn / Discord message / inbox task / scheduled job is routed to `hermes` or `opencode`
 2. A `RunSpec` is built: hermes always carries `-p <profile>` (LLM-picked `simple`/`researcher`; config default `agents.hermes.default_profile` when the route omits it), opencode carries a validated workdir under `/app/projects`
-3. The adapter streams the child's stdout into the session transcript (chunks, tool events, exactly one terminal `final`/`failed`)
+3. The adapter streams the child's stdout into the session transcript (chunks, tool events, exactly one terminal `final`/`failed`); a pipeline turn (chat/Discord only) runs one adapter run per phase instead and ends with one summary `final`/`failed` (see [Multi-phase pipelines](#multi-phase-pipelines))
 4. Task results are written to `tasks/<id>/result.md`; the FSM moves the task to DONE/FAILED; `/app/results` remains the payload drop
 
 
@@ -336,12 +336,84 @@ The bob-harness decides agent + profile per turn/task via `RouterBrain.route_asy
 | `/opt/data/hermes` (`HERMES_HOME`) | `./volumes/agent/hermes/...` | Hermes agent state: profiles/, memories/ |
 | `/opt/data/hermes/profiles/{researcher,simple}` | `./volumes/agent/hermes/profiles/...` | Profile workspaces (config, SOUL.md, skills, per-profile `.env`) |
 | `/opt/data/opencode` | `./volumes/agent/opencode/...` | OpenCode config (opencode.jsonc) + XDG state (`config/`, `data/`, `state/`, `cache/`) |
-| `/app/results` | `./volumes/results` | Agents results data |
+| `/app/results` | `./volumes/results` | Agents results data (research pipelines: `<YYYY-MM-DD>/<session-id>/`) |
 | `/app/projects` | `./volumes/projects` | Shared project workspace (git repos, code) |
 | `/root/.ollama` | `ollama_data` volume | Downloaded models |
 | `/etc/searxng` | `searxng_config` volume | SearXNG configuration |
 | `/var/cache/searxng` | `searxng_data` volume | SearXNG cache |
 | `/data` | `valkey_data` volume | Valkey/Redis data |
+
+## Multi-phase pipelines
+
+Long-running chat/Discord requests run as a deterministic chain of agent runs (`bob_harness/pipelines/`) instead of one adapter run. `PipelineRunner` satisfies the `AgentRun` protocol, so both relay loops consume it like an adapter; the shared turn logic lives in `gateway/pipeline_dispatch.py`. Inbox tasks and scheduled jobs never run pipelines.
+
+### Detection and follow-ups
+
+- **Router field:** `Route.pipeline` (`"coding" | "research" | null`) is filled by the router LLM, then `_finalize_route` applies the deterministic `detect_pipeline(text)`: coding = ("implementation plan" or "plan first") + ("code review" or "project"); research = "research" + (report/analysis/analyze) + (save/`.md`/"md file"). The detector beats the LLM; an LLM-only pipeline value is accepted only for requests of ≥200 characters. A pipeline route is forced onto its agent (`opencode`, or `hermes` with profile `researcher` unless set).
+- **Coding follow-up** (`pipeline_for`): in a session that already ran a coding pipeline, a later turn runs the coding pipeline again when `is_change_request(text)` (some clause starts, after politeness words, with a change verb — add/make/change/fix/… — AND names a code artifact — button/page/theme/dark mode/endpoint/…, with no inquiry word such as summary/status/report/explain in that clause; questions never qualify), or when the router picked `opencode` and `is_inquiry(text)` is false. Otherwise the turn is a normal single run.
+- **Follow-up runs** (`follow_up` = the session already has a run of this kind) skip `review_plan` (user decision), number their artifacts `-2`, `-3`, … and resume the session's opencode session (`agents_refs["opencode"]`).
+- `pipelines.enabled: false` turns everything back into single runs.
+
+### Phases
+
+| Pipeline | Phase | Agent / role | Output | Validator |
+|---|---|---|---|---|
+| coding | `plan` | opencode `--agent plan` | `docs/PLAN{-n}.md` | ≥200 chars |
+| coding | `review_plan` | opencode `--agent code-reviewer` | `docs/PLAN_REVIEW{-n}.md` | non-empty; skipped on follow-ups |
+| coding | `implement` | opencode `--agent build` | project files | some project file changed during the attempt |
+| coding | `review_code` | opencode `--agent code-reviewer` | `docs/CODE_REVIEW{-n}.md` | non-empty |
+| coding | `fix` | opencode `--agent build` | project files | non-empty; skipped when the review ends with `NO_ISSUES` |
+| research | `gather_news` | hermes `-p simple` | `materials-news.md` | file written by this attempt, ≥500 B |
+| research | `gather_markets` | hermes `-p simple` | `materials-markets.md` | file written by this attempt, ≥500 B |
+| research | `analyze` | hermes `-p researcher` | `report.md` | file written by this attempt, ≥1500 B |
+
+- Coding runs in the session workdir `/app/projects/bob-harness-sessions/<SID>`; all phases share ONE opencode session (`--session`). The harness writes the review/plan artifacts itself from the phase's final text.
+- Research writes to `<results_root>/<local date>/<SID>/` (default `/app/results/...`); the prompts confine helper scripts / raw data to its `work/` subdir and forbid the gather phases from analysing or writing a report. Each hermes phase starts a fresh session.
+- The final reply is a summary (phases with status/duration/attempts, artifact paths, tail of the last phase output).
+
+### Persistence
+
+| File | Content |
+|---|---|
+| `sessions/<SID>/pipeline.json` | session `kind` (first run's), `workdir`, `results_dir`, `runs[]` (`run`, `kind`, `request`, `follow_up`, `status` = running/done/failed/cancelled/interrupted — a run left `running` by a restart becomes `interrupted`, `phases[]` with name/agent/role/status/attempts/duration_s/session_ref/artifact/error/reason) |
+| `sessions/<SID>/pipeline/run<n>-<phase>.md` | each phase's final text |
+| `state/pipelines.jsonl` | one row per phase outcome (`done` / `skipped` / `retrying` / `failed`) |
+| `runs_ledger.jsonl` | one row per adapter run (each phase attempt), incl. `cancelled by harness: stall` |
+| `logs/bob-harness.log` | root harness log mirrored to the volume (rotating, 10 MB × 5; `supervisor.attach_file_log`) |
+
+(paths relative to `/opt/data/bob-harness`)
+
+### Status relay
+
+The runner emits `system` events whose `.text` starts with `[status] `; `relay_status` publishes each as a `reply.chunk` with `source:"status"` and logs it. **Milestones** (pipeline started, phase started/finished/skipped, `stepping in: …`) are also persisted as `system` transcript notes; **periodic ticks** (`[status] <phase>: running 5m00s, last activity: <tool> (Ns ago)`, every `status_interval_s`) go to SSE/bus and the harness log only. The web chat renders `[status]` lines; the Discord placeholder message shows the latest milestone.
+
+### Stall watchdog and step-in
+
+- Every phase stream runs through `supervise_stream`: liveness = any adapter event OR a change of the phase probe. After `stall_timeout_s` without either, the stream is cancelled exactly once with reason `stall`; the adapter's own `finally` reaps the process group (SIGTERM → grace → SIGKILL, also for SIGSTOP-ed children) and ledgers `cancelled by harness: stall`; the phase attempt then fails with `stalled: no agent activity for Ns (watchdog)`.
+- **Probes:** hermes prints nothing until the end, so hermes phases probe the profile dir + `logs/` + `sessions/` mtimes (`mtime_probe`); opencode phases probe the workdir (`tree_probe`: bounded walk, file mtimes only, host OS junk such as `.DS_Store` / `._*` ignored, pruned dirs like `node_modules` / dot-dirs counted by their own dir mtime but never descended).
+- **Retry** (`phase_retries`, default 1 → 2 attempts): stalls, adapter failures and validator rejections retry the phase with `Previous attempt problem: <reason>. Fix it.` appended. opencode resumes the phase's own session — its ref comes from the adapter's early `started` event (first `sessionID`), so it is known even when the run is killed; hermes retries resume the session the failed attempt reported or, when killed before `final`, the newest session recovered from the profile store. An inherited opencode ref (from an earlier run) that fails within 30 s with no output is treated as stale and dropped (retry without `--session`).
+- Phases exhausting their attempts fail the run (`failed` final event naming phase and reason).
+
+### Output hygiene
+
+- `clean_agent_text` strips leaked `<think>…</think>` reasoning (and anything before a dangling `</think>`) before validation, artifacts and `NO_ISSUES` detection.
+- The opencode adapter keeps text parts separate (blank-line joined) and sets `final_answer` = text parts after the last tool call of the last assistant message; pipelines prefer it over the whole narrated `final_text` for artifacts and `NO_ISSUES`.
+
+### Session refs and states
+
+- `agents_refs` keys are `opencode` and `hermes:<profile>` (`agent_ref_key`); a legacy bare `hermes` ref is used once for the default profile until the new key is recorded. Pipelines record per-phase refs via `record_ref`, also on failed attempts.
+- `ACCEPTS_USER_MESSAGE` (`created`, `idle`, `failed`, `agent_failed`, `routing`) is the shared web + Discord gate: a restart-interrupted `agent_failed` session takes a new message (`agent_failed → routing`) and can be switched to with `/session` on both surfaces.
+- Hermes profiles get `SEARXNG_URL` (bootstrap alias of `SEARXNG_BASE_URL`) so the hermes `searxng` web-search provider works.
+
+### Fixes found in live runs (F1–F5)
+
+- F1: the task inbox queue dir is skipped by `list_tasks` (no per-poll "not a task" warning).
+- F2: the watchdog tree probe ignores host OS junk and plain dir mtimes (Finder on a bind mount no longer resets the stall timer).
+- F3: research prompts confine scratch to `work/` and scope the gather phases (no early report).
+- F4: leaked inline reasoning is stripped from phase final text.
+- F5: opencode text parts are separated and the final answer is isolated for phase output.
+
+Operational note: the container sets `NODE_ENV=production`, so `npm install` inside it omits devDependencies (e.g. Vite for a generated frontend) unless run with `--include=dev`.
 
 ## Environment Variables
 

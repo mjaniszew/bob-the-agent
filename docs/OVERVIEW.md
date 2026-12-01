@@ -11,6 +11,7 @@ The project uses a **single-container architecture**. The orchestrator is a **cu
   - **researcher** — deep research and analysis specialist
   - **simple** — lightweight handler for simple tasks (the default chat fallback profile)
 - **OpenCode CLI** — the coding engine (`opencode run --format json` inside a validated workdir under `/app/projects`); there is no `coder` Hermes profile
+- **Multi-phase pipelines** — long chat/Discord requests run as a harness-driven phase chain instead of one agent run: coding (opencode `plan` → `code-reviewer` → `build` → `code-reviewer` → `build` fix, follow-ups resume the same session) and research (hermes `simple` news + markets gathering → `researcher` report under `/app/results/<date>/<session-id>/`), with `[status]` progress lines, a stall watchdog that kills and resumes stuck phases, and `pipeline.json` / `state/pipelines.jsonl` records (see [ARCHITECTURE.md](./ARCHITECTURE.md#multi-phase-pipelines))
 
 Ollama serves LLM inference (local + ollama.com cloud proxy) and SearXNG provides search. Bootstrap (`src/scripts/bootstrap.sh`) provisions the profiles and bob-harness state, then execs bob-harness directly (`python -m bob_harness.supervisor` — s6 stays PID 1; the legacy per-profile Hermes gateway is held down by the `02-bob-harness-only` cont-init hook so the bob-harness bot owns the Discord identity).
 

@@ -82,3 +82,25 @@ Results log template for [`scripts/host-smoke.sh`](../scripts/host-smoke.sh). Ru
 | 5. harness import | `-w /app/bob-harness` import prints `bob_harness` | `bob_harness` | PASS | 2026-12-01 |
 | 6. healthz / pins / capture doc / api-tasks 401 | as in the script | all PASS (taskloop runner SKIP: key not in host shell) | PASS | 2026-12-01 |
 | 8. compose ps | ollama, searxng, valkey, agent all Up | all Up | PASS | 2026-12-01 |
+
+## Run 2026-12-01 (long-running tasks: live web-UI scenarios, custom-harness-poc @ 50ad8ae)
+
+- trigger: test-long-running-tasks Chunk 5 (Tasks 15-17) — three long scenarios driven through the web UI (`scripts/ui-capture.py`), proof collected with `scripts/collect-proof.sh`; fixes F1-F5 found live were committed and redeployed (rebuild + `docker compose up -d agent`) before the final runs.
+- tests: in-container pytest `895 passed, 4 failed` (the 4 known pre-existing failures only).
+- invocation: `scripts/host-smoke.sh` after the rebuild — ALL PASS, 1 check skipped (`taskloop runner=executor`: needs `BOB_HARNESS_API_KEY` in the host shell; by design).
+
+| check | expected | actual | PASS/FAIL | date |
+|-------|----------|--------|-----------|------|
+| 1. build | image builds | built | PASS | 2026-12-01 |
+| 2. up | `docker compose up -d` | all services started | PASS | 2026-12-01 |
+| 3. gateway | HTTP 200 at `http://127.0.0.1:8181/` | 200 | PASS | 2026-12-01 |
+| 4. startup marker | full logs contain `starting bob-harness (python -m bob_harness.supervisor)` | found | PASS | 2026-12-01 |
+| 5. harness import | `-w /app/bob-harness` import prints `bob_harness` | `bob_harness` | PASS | 2026-12-01 |
+| 6. healthz / pins / capture doc / api-tasks 401 | as in the script | all PASS (taskloop runner SKIP: key not in host shell) | PASS | 2026-12-01 |
+| 8. compose ps | ollama, searxng, valkey, agent all Up | all Up | PASS | 2026-12-01 |
+
+| scenario | session | duration | result | notes |
+|----------|---------|----------|--------|-------|
+| S1 coding pipeline (web UI) | `MCJMJIAC` run 1 | 31.6 min | PASS | plan → review_plan → implement → review_code → fix; incl. opencode stall drill (SIGSTOP-ed child → watchdog `stall` cancel + retry with `--session`) |
+| S2 research pipeline (web UI) | `4Y56VPIZ` | 45.0 min | PASS | gather_news → gather_markets → analyze, report under `/app/results/<date>/4Y56VPIZ/`; incl. hermes stall drill (SIGSTOP-ed child → watchdog `stall` cancel + retry) |
+| S3 coding follow-up (dark mode) | `MCJMJIAC` run 2 | ~4 min | PASS | review_plan skipped, same opencode session resumed; dark mode verified by light/dark screenshots |
