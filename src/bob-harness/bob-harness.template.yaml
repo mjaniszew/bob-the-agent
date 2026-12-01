@@ -30,3 +30,4 @@ discord:
   home_channel_id: null    # Q4: home channel for notices with no originating thread; env BOB_HARNESS_DISCORD_HOME_CHANNEL (fallback DISCORD_HOME_CHANNEL) binds it
 storage:
   data_dir: "/opt/data/bob-harness"   # literal: config.py fail-fasts on unset ${VAR}, so "${BOB_HARNESS_DATA_DIR}" would need the env var; BOB_HARNESS_DATA_DIR env-override still wins at deploy
+pipelines: {enabled: true, status_interval_s: 60, stall_timeout_s: 600, phase_retries: 1, results_root: "/app/results"}   # long-running multi-phase pipelines

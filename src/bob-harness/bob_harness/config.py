@@ -220,6 +220,14 @@ _BUILTIN_DEFAULTS: dict[str, Any] = {
         "home_channel_id": None,  # reconciliation (d): Q4 home channel
     },
     "storage": {"data_dir": "/opt/data/bob-harness"},  # reconciliation (a): /data/harness superseded
+    # test-long-running-tasks D2: multi-phase pipelines (stall watchdog + status).
+    "pipelines": {
+        "enabled": True,
+        "status_interval_s": 60.0,
+        "stall_timeout_s": 600.0,
+        "phase_retries": 1,
+        "results_root": "/app/results",
+    },
 }
 
 # Flat env var -> dotted config path bindings for resolution step 4.
@@ -251,6 +259,12 @@ _FLAT_ENV_BINDINGS: tuple[tuple[str, str], ...] = (
     ("BOB_HARNESS_SUBAGENTS_MAX_DEPTH", "harness.subagents.max_depth"),
     ("BOB_HARNESS_DELEGATION_ENABLED", "harness.delegation.enabled"),
     ("BOB_HARNESS_TASKS_RUNNER", "tasks.runner"),
+    # test-long-running-tasks D2: pipelines group.
+    ("BOB_HARNESS_PIPELINES_ENABLED", "pipelines.enabled"),
+    ("BOB_HARNESS_PIPELINES_STATUS_INTERVAL_S", "pipelines.status_interval_s"),
+    ("BOB_HARNESS_PIPELINES_STALL_TIMEOUT_S", "pipelines.stall_timeout_s"),
+    ("BOB_HARNESS_PIPELINES_PHASE_RETRIES", "pipelines.phase_retries"),
+    ("BOB_HARNESS_PIPELINES_RESULTS_ROOT", "pipelines.results_root"),
 )
 
 # Flat env bindings carrying booleans: their raw string values are cast in
@@ -265,6 +279,7 @@ _FLAT_ENV_BOOL_PATHS: frozenset[str] = frozenset(
         "harness.ask_user.enabled",
         "harness.subagents.enabled",
         "harness.delegation.enabled",
+        "pipelines.enabled",
     }
 )
 
@@ -327,6 +342,15 @@ _FLAT_ENV_INT_PATHS: frozenset[str] = frozenset(
         "harness.memory.max_tokens",
         "harness.ask_user.timeout_s",
         "harness.subagents.max_depth",
+        "pipelines.phase_retries",
+    }
+)
+
+# Float-valued flat env paths (same raw-string story as the int paths).
+_FLAT_ENV_FLOAT_PATHS: frozenset[str] = frozenset(
+    {
+        "pipelines.status_interval_s",
+        "pipelines.stall_timeout_s",
     }
 )
 
@@ -336,6 +360,11 @@ def _coerce_flat_env_types(dotted_path: str, value: Any) -> Any:
     if dotted_path in _FLAT_ENV_INT_PATHS and isinstance(value, str):
         try:
             return int(value.strip())
+        except ValueError:
+            pass
+    if dotted_path in _FLAT_ENV_FLOAT_PATHS and isinstance(value, str):
+        try:
+            return float(value.strip())
         except ValueError:
             pass
     return value
@@ -711,6 +740,18 @@ class StorageConfig(BaseModel):
     data_dir: str = "/opt/data/bob-harness"
 
 
+class PipelinesConfig(BaseModel):
+    """Multi-phase pipelines (task test-long-running-tasks, D2)."""
+
+    model_config = ConfigDict(extra="forbid", validate_assignment=False)
+
+    enabled: bool = True
+    status_interval_s: float = 60.0
+    stall_timeout_s: float = 600.0
+    phase_retries: int = 1
+    results_root: str = "/app/results"
+
+
 class HarnessConfig(BaseSettings):
     """Top-level harness configuration (ARCHITECTURE.md section 4).
 
@@ -752,6 +793,9 @@ class HarnessConfig(BaseSettings):
     # P2 (plan §3.4): executor agent capability group under the top-level
     # ``harness:`` YAML key.
     harness: HarnessHarnessConfig
+    # test-long-running-tasks D2. Defaulted: the volume config.yaml is
+    # template-copy-once (bootstrap.sh) so existing volumes have no key.
+    pipelines: PipelinesConfig = PipelinesConfig()
 
     @model_validator(mode="after")
     def _require_api_key(self) -> HarnessConfig:

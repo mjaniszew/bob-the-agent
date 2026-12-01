@@ -381,3 +381,20 @@ def test_tasks_runner_rejects_unknown(
     with pytest.raises(ConfigValidationError) as excinfo:
         load_config(str(config_file))
     assert "runner" in str(excinfo.value)
+
+
+def test_pipelines_defaults(cfg: HarnessConfig) -> None:
+    p = cfg.pipelines
+    assert (p.enabled, p.status_interval_s, p.stall_timeout_s, p.phase_retries) == (True, 60.0, 600.0, 1)
+    assert p.results_root == "/app/results"
+
+
+def test_pipelines_env_overrides(tmp_volume: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BOB_HARNESS_PIPELINES_ENABLED", "false")
+    monkeypatch.setenv("BOB_HARNESS_PIPELINES_STATUS_INTERVAL_S", "15")
+    monkeypatch.setenv("BOB_HARNESS_PIPELINES_STALL_TIMEOUT_S", "120.5")
+    monkeypatch.setenv("BOB_HARNESS_PIPELINES_PHASE_RETRIES", "2")
+    monkeypatch.setenv("BOB_HARNESS_PIPELINES_RESULTS_ROOT", "/tmp/r")
+    p = load_config().pipelines
+    assert (p.enabled, p.status_interval_s, p.stall_timeout_s, p.phase_retries, p.results_root) == (
+        False, 15.0, 120.5, 2, "/tmp/r")
