@@ -37,6 +37,8 @@ The :class:`SessionManager` wraps the per-session machinery of
   "from_state": ...}`` via the raw :class:`bob_harness.persist.JsonlWriter`, no
   per-session lock needed at boot) and writes meta.json
   ``state = "agent_failed"`` — note-then-meta, so a second boot is idempotent.
+  Before the note, any ``running`` run in the session's ``pipeline.json`` is
+  rewritten (atomically) to ``interrupted``.
   Counters returned: ``{"sessions", "recovered_failed", "torn_skipped"}``;
   supervisor logs the ready line via :meth:`ready_line`. A per-session
   :class:`OSError` never crashes boot — warning + continue.
@@ -57,6 +59,7 @@ from typing import Any
 
 from bob_harness.config import HarnessConfig
 from bob_harness.persist import AtomicCounter, JsonlWriter, append_text, read_jsonl
+from bob_harness.pipelines.runner import mark_running_runs_interrupted
 from bob_harness.session import META_KEYS, Session, new_session_id
 
 __all__ = ["SessionManager"]
@@ -295,6 +298,19 @@ class SessionManager:
         state = winner["state"]
         if state in _RECOVERED_STATES:
             session_id = winner.get("session_id") or directory.name
+            # Before the note (which ends recovery for later boots): a run the
+            # restart cut off must not stay "running" in pipeline.json.
+            try:
+                marked = mark_running_runs_interrupted(directory)
+            except OSError as exc:
+                _LOG.warning("replay: session %s pipeline.json not updated: %s", session_id, exc)
+            else:
+                if marked:
+                    _LOG.warning(
+                        "replay: session %s: %d pipeline run(s) marked interrupted",
+                        session_id,
+                        marked,
+                    )
             self._ensure_trailing_newline(transcript_path)
             JsonlWriter(transcript_path).append(
                 {

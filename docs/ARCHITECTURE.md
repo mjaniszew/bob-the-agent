@@ -375,7 +375,7 @@ Long-running chat/Discord requests run as a deterministic chain of agent runs (`
 
 | File | Content |
 |---|---|
-| `sessions/<SID>/pipeline.json` | session `kind` (first run's), `workdir`, `results_dir`, `runs[]` (`run`, `kind`, `request`, `follow_up`, `status` = running/done/failed/cancelled/interrupted — a run left `running` by a restart becomes `interrupted`, `phases[]` with name/agent/role/status/attempts/duration_s/session_ref/artifact/error/reason) |
+| `sessions/<SID>/pipeline.json` | session `kind` (first run's), `workdir`, `results_dir`, `runs[]` (`run`, `kind`, `request`, `follow_up`, `status` = running/done/failed/cancelled/interrupted — a run left `running` by a restart is rewritten to `interrupted` by the boot replay when it marks the session `agent_failed` (atomic rewrite; the next pipeline run of the session also marks any leftover `running` run), `phases[]` with name/agent/role/status/attempts/duration_s/session_ref/artifact/error/reason) |
 | `sessions/<SID>/pipeline/run<n>-<phase>.md` | each phase's final text |
 | `state/pipelines.jsonl` | one row per phase outcome (`done` / `skipped` / `retrying` / `failed`) |
 | `runs_ledger.jsonl` | one row per adapter run (each phase attempt), incl. `cancelled by harness: stall` |

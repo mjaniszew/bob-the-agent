@@ -151,6 +151,33 @@ async def test_replay_marks_interrupted_sessions_agent_failed_f6(
         assert meta["state"] == "agent_failed"
 
 
+async def test_replay_marks_running_pipeline_runs_interrupted(tmp_volume: Path, cfg) -> None:
+    """A restart-killed session's pipeline.json runs still ``running`` become
+    ``interrupted``; healthy sessions' pipeline.json is left alone."""
+    from bob_harness.persist import AtomicCounter
+
+    builder = SessionManager(cfg)
+    running = await builder.get_or_create()
+    await _drive_to(builder, running, ("routing", "agent_running", "relaying"))
+    idle = await builder.get_or_create()
+    await _drive_to(builder, idle, ("routing", "agent_running", "relaying", "idle"))
+    runs = [
+        {"run": 1, "kind": "coding", "status": "done", "phases": []},
+        {"run": 2, "kind": "coding", "status": "running", "phases": []},
+    ]
+    for session in (running, idle):
+        AtomicCounter(session.session_dir / "pipeline.json").set(
+            {"kind": "coding", "runs": [dict(r) for r in runs]}
+        )
+    idle_before = (idle.session_dir / "pipeline.json").read_bytes()
+
+    counts = SessionManager(cfg).replay()
+    assert counts["recovered_failed"] == 1
+    state = json.loads((running.session_dir / "pipeline.json").read_text(encoding="utf-8"))
+    assert [r["status"] for r in state["runs"]] == ["done", "interrupted"]
+    assert (idle.session_dir / "pipeline.json").read_bytes() == idle_before
+
+
 async def test_replay_heals_torn_tail_before_recovery_note(
     tmp_volume: Path, cfg
 ) -> None:

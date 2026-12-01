@@ -57,6 +57,7 @@ __all__ = [
     "is_status_tick",
     "last_plan_suffix",
     "load_pipeline_state",
+    "mark_running_runs_interrupted",
     "results_dir_for",
 ]
 
@@ -125,6 +126,33 @@ def last_plan_suffix(state: dict) -> str | None:
         ) and isinstance(run.get("run"), int):
             return _suffix(run["run"])
     return None
+
+
+def _interrupt_running_runs(state: dict) -> int:
+    """Mark every run still ``running`` in ``state`` as ``interrupted`` (it was
+    cut off by a harness restart / crash); returns how many were marked."""
+    runs = state.get("runs")
+    if not isinstance(runs, list):
+        return 0
+    marked = 0
+    for run in runs:
+        if isinstance(run, dict) and run.get("status") == "running":
+            run["status"] = "interrupted"
+            marked += 1
+    return marked
+
+
+def mark_running_runs_interrupted(session_dir: Path | str) -> int:
+    """Rewrite ``<session_dir>/pipeline.json`` (atomically) with its ``running``
+    runs marked ``interrupted``; no write when none is running. Returns the
+    number of runs marked. Used by the boot replay for sessions killed
+    mid-run. Raises :class:`OSError` when the rewrite fails."""
+    state = load_pipeline_state(session_dir)
+    marked = _interrupt_running_runs(state)
+    if marked:
+        state["updated"] = _now()
+        AtomicCounter(Path(session_dir) / STATE_FILE).set(state)
+    return marked
 
 
 def results_dir_for(cfg: HarnessConfig, session_id: str, today: date | None = None) -> str:
@@ -223,10 +251,8 @@ class PipelineRunner:
                 "results_dir": self._results_dir,
             }
         )
-        for earlier in state["runs"]:
-            # A run still "running" here was cut off (harness restart / crash).
-            if isinstance(earlier, dict) and earlier.get("status") == "running":
-                earlier["status"] = "interrupted"
+        # A run still "running" here was cut off (harness restart / crash).
+        _interrupt_running_runs(state)
         run_no = len(state["runs"]) + 1
         suffix = _suffix(run_no)
         run: dict[str, Any] = {

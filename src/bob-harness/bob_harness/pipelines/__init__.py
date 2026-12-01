@@ -21,6 +21,7 @@ from bob_harness.pipelines.runner import (
     is_status_tick,
     last_plan_suffix,
     load_pipeline_state,
+    mark_running_runs_interrupted,
     results_dir_for,
 )
 from bob_harness.pipelines.watchdog import Tick, mtime_probe, supervise_stream
@@ -36,6 +37,7 @@ __all__ = [
     "is_status_tick",
     "last_plan_suffix",
     "load_pipeline_state",
+    "mark_running_runs_interrupted",
     "mtime_probe",
     "no_issues",
     "results_dir_for",
