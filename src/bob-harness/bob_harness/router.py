@@ -47,6 +47,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -73,9 +74,12 @@ __all__ = [
     "Analysis",
     "Route",
     "RouterBrain",
+    "detect_pipeline",
+    "is_change_request",
     "long_session_guard",
     "resolve_run_profile",
     "validate_handoff_block",
+    "with_pipeline",
 ]
 
 _LOG = logging.getLogger("bob_harness.router")
@@ -92,11 +96,14 @@ You are the router of a 24/7 harness: pick the agent that handles the next turn.
 - task_title: short title for the conversation thread (at most 80 characters).
 - need_context: true only when the turn clearly needs prior transcript context.
 - skill_hints: up to 3 skill names worth preloading; use [] when none apply.
+- pipeline: "coding" when the user asks for a plan + review + implementation of a
+  project; "research" for multi-source research saved as a report; else null.
 - Emit ONLY the JSON object below. No prose, no code fence, lowercase names.
 
 ## Output contract
 {"agent": "hermes" | "opencode", "profile": "simple" | "researcher" | null,
- "task_title": "<str>", "need_context": <bool>, "skill_hints": ["<str>"]}
+ "task_title": "<str>", "need_context": <bool>, "skill_hints": ["<str>"],
+ "pipeline": "coding" | "research" | null}
 """
 
 # The D16 schema extension appended for the analyze() flavor.
@@ -119,7 +126,18 @@ _ANALYZE_SCHEMA = """\
 
 # Keyword fallback table (plan R5): route() ONLY; analyze() never keyword-maps.
 _FALLBACK_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "opencode": ("code", "implement", "refactor", "bug", "fix"),
+    "opencode": (
+        "code",
+        "implement",
+        "refactor",
+        "bug",
+        "fix",
+        # test-long-running-tasks: project follow-ups ("additional feature ...",
+        # scenario 3 "make dark mode for entire interface ...").
+        "feature",
+        "interface",
+        "dark mode",
+    ),
     "hermes": ("research", "summarize", "deploy", "chat"),
 }
 
@@ -325,11 +343,72 @@ class Route(BaseModel):
     # fallback rules and cfg.agents.hermes.default_profile cover the
     # provider-down / omitted cases.
     profile: str | None = None
+    # test-long-running-tasks: multi-phase pipeline for this turn (appended
+    # LAST: frozen field order). Filled by the LLM or detect_pipeline().
+    pipeline: Literal["coding", "research"] | None = None
 
     @field_validator("profile")
     @classmethod
     def _known_profile(cls, value: str | None) -> str | None:
         return _normalize_profile(value)
+
+
+_PIPELINE_AGENT: dict[str, Literal["hermes", "opencode"]] = {
+    "coding": "opencode",
+    "research": "hermes",
+}
+
+# is_change_request(): verbs/nouns that mark a turn as a change to an existing
+# project (word-boundary matched; "dark mode" etc. as phrases).
+_CHANGE_REQUEST = re.compile(
+    r"\b(add|make|create|change|update|implement|fix|refactor|remove|rename|build|"
+    r"improve|redesign|restyle|feature|button|dark mode|light mode|theme|toggle|"
+    r"bug|code|page|component|endpoint)s?\b"
+)
+
+
+def detect_pipeline(text: str) -> str | None:
+    """Deterministic pipeline detection (task test-long-running-tasks).
+
+    ``"coding"`` when the turn asks for an implementation plan (or "plan
+    first") together with a code review or a project; ``"research"`` when it
+    asks for research with a report/analysis that is saved to a file; else
+    ``None``. Pure keyword logic so it also works when the router model is
+    down.
+    """
+    t = (text or "").lower()
+    if ("implementation plan" in t or "plan first" in t) and ("code review" in t or "project" in t):
+        return "coding"
+    if (
+        "research" in t
+        and ("report" in t or "analysis" in t or "analyze" in t)
+        and ("save" in t or ".md" in t or "md file" in t)
+    ):
+        return "research"
+    return None
+
+
+def is_change_request(text: str) -> bool:
+    """Whether ``text`` reads like a change request for an existing project
+    ("add ...", "make dark mode ...", "fix ..."). The gateway uses it to keep
+    follow-ups in a coding-pipeline session on the coding pipeline even when
+    the router picked hermes."""
+    return _CHANGE_REQUEST.search((text or "").lower()) is not None
+
+
+def with_pipeline(route: Route, pipeline: str) -> Route:
+    """``route`` forced onto ``pipeline``'s agent (hermes keeps/gets a profile)."""
+    agent = _PIPELINE_AGENT[pipeline]
+    profile = (route.profile or "researcher") if agent == "hermes" else None
+    return route.model_copy(update={"pipeline": pipeline, "agent": agent, "profile": profile})
+
+
+def _finalize_route(route: Route, text: str) -> Route:
+    """Apply the LLM pipeline field or the deterministic detector."""
+    pipeline = route.pipeline or detect_pipeline(text)
+    if pipeline is None:
+        return route
+    return with_pipeline(route, pipeline)
 
 
 class Analysis(BaseModel):
@@ -821,6 +900,7 @@ class RouterBrain:
             session_id=session.id if session is not None else None,
             fallback_result=partial(self._fallback_route, text),
         )
+        result = _finalize_route(result, text)
         if session is not None:
             _emit(self._bus, "route.decided", {"session_id": session.id, "route": result.agent})
         return result, engaged
@@ -874,6 +954,7 @@ class RouterBrain:
             session_id=session.id if session is not None else None,
             fallback_result=partial(self._fallback_route, text),
         )
+        result = _finalize_route(result, text)
         if session is not None:
             _emit(self._bus, "route.decided", {"session_id": session.id, "route": result.agent})
         if engaged and session is not None:

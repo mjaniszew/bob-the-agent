@@ -205,6 +205,15 @@ def test_budget_constants_unchanged() -> None:
     assert router_mod._LAST_EVENTS == 3
     assert "workdir MUST start with" in router_mod._ANALYZE_SCHEMA
     assert router_mod._FALLBACK_KEYWORDS == {
-        "opencode": ("code", "implement", "refactor", "bug", "fix"),
+        "opencode": (
+            "code",
+            "implement",
+            "refactor",
+            "bug",
+            "fix",
+            "feature",
+            "interface",
+            "dark mode",
+        ),
         "hermes": ("research", "summarize", "deploy", "chat"),
     }
