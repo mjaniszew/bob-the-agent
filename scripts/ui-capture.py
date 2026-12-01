@@ -179,14 +179,6 @@ def api_get(base_url: str, key: str, path: str) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _answer_dialog(dialog, key):
-    """Answer only the API-key prompt; dismiss anything else."""
-    if dialog.type == "prompt" and "API key" in dialog.message:
-        dialog.accept(key)
-    else:
-        dialog.dismiss()
-
-
 def wait_done(base_url: str, key: str, sid: str, sent_ts: str, timeout_s: int,
               shot_every_s: int, shot, rec: Recorder) -> tuple[dict, str]:
     """Poll /api/session until the session is terminal (idle/failed/agent_failed)
@@ -337,11 +329,14 @@ def main() -> int:
         browser = pw.chromium.launch(executable_path=CHROMIUM, args=["--no-sandbox"])
         context = browser.new_context(viewport={"width": 1280, "height": 900})
         page = context.new_page()
-        page.on("dialog", lambda dialog: _answer_dialog(dialog, key))
 
         def login() -> None:
+            # API-key login: the response cookie lands in the shared context jar.
+            resp = context.request.post(args.base_url + "/api/login", data={"api_key": key})
+            if not resp.ok:
+                raise SystemExit(f"ui-capture: login failed (HTTP {resp.status})")
             page.goto(args.base_url + "/")
-            page.wait_for_selector("text=signed in: cookie issued", timeout=30000)
+            page.wait_for_selector("#chat-form", timeout=30000)
 
         def send(text: str) -> None:
             page.fill("#chat-text", text)
@@ -403,7 +398,7 @@ def main() -> int:
             wait_reply()
             match = re.search(r"[A-Z2-7]{8}", page.inner_text("#session-label"))
             sid = match.group(0) if match else "UNKNOWN0"
-            page.reload()  # cookie + sessionStorage survive: no new login prompt
+            page.reload()  # the session cookie survives: no redirect to /login
             page.wait_for_selector("#chat-form")
             page.wait_for_timeout(1000)
             shot("1-after-refresh.png")

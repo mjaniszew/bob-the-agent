@@ -74,23 +74,31 @@ else
   fail "2/9" "docker compose up -d" "compose up failed"
 fi
 
-echo "== polling ${GATEWAY_URL} (up to ${POLL_TIMEOUT}s; first boot may pull/bootstrap a model) =="
+echo "== polling ${GATEWAY_URL}login (up to ${POLL_TIMEOUT}s; first boot may pull/bootstrap a model) =="
 start_ts="$(date +%s)"
 deadline=$((start_ts + POLL_TIMEOUT))
 next_report=$((start_ts + 60))
 last_status=000
 while :; do
-  last_status="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$GATEWAY_URL" 2>/dev/null || true)"
+  last_status="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "${GATEWAY_URL}login" 2>/dev/null || true)"
   [ -n "$last_status" ] || last_status=000
   now_ts="$(date +%s)"
   elapsed=$((now_ts - start_ts))
 
   if [ "$last_status" = "200" ]; then
-    pass "3/9" "gateway HTTP 200 at ${GATEWAY_URL}" "elapsed ${elapsed}s"
+    # the page itself must bounce unauthenticated browsers to the login page
+    root_head="$(curl -s -D - -o /dev/null --max-time 5 "$GATEWAY_URL" 2>/dev/null | tr -d '\r' || true)"
+    if printf '%s' "$root_head" | head -n1 | grep -q ' 303' \
+      && printf '%s' "$root_head" | grep -qi '^location: /login'; then
+      pass "3/9" "gateway HTTP 200 at ${GATEWAY_URL}login; / redirects 303 -> /login" "elapsed ${elapsed}s"
+    else
+      fail "3/9" "gateway HTTP 200 at ${GATEWAY_URL}login; / redirects 303 -> /login" \
+        "GET / did not answer 303 location: /login"
+    fi
     break
   fi
   if [ "$now_ts" -ge "$deadline" ]; then
-    fail "3/9" "gateway HTTP 200 at ${GATEWAY_URL}" \
+    fail "3/9" "gateway HTTP 200 at ${GATEWAY_URL}login" \
       "timed out after ${elapsed}s (last status ${last_status})"
   fi
   if [ "$now_ts" -ge "$next_report" ]; then
@@ -182,7 +190,9 @@ fi
 # 7. screenshot e2e entry (P7): the gateway serves the capture-ready page and
 # the screenshot capture commands are documented; the scripted login -> chat ->
 # task board -> answer capture flow lives in src/bob-harness/docs/.
-page="$(curl -fsS --max-time 10 "$GATEWAY_URL" 2>/dev/null || true)"
+# The page needs auth now: fetch it inside the container with the API key
+# (never printed), as collect-proof.sh does.
+page="$(docker compose exec -T agent sh -c 'curl -fsS --max-time 10 -H "X-API-Key: $BOB_HARNESS_API_KEY" http://127.0.0.1:8181/' 2>/dev/null || true)"
 for needle in 'id="tasks"' 'id="chat-form"' 'id="fallback-banner"' 'data-answer-swap="/api/tasks/answer/"'; do
   if printf '%s' "$page" | grep -qF "$needle"; then
     : # capture-ready DOM state present
