@@ -92,6 +92,10 @@ services:
       # router defaults to the same ollama OpenAI-compatible endpoint the profiles
       # use; home channel is the pinned Discord notices channel (Q4).
       BOB_HARNESS_API_KEY: ${BOB_HARNESS_API_KEY:-}
+      # Web UI login (http://127.0.0.1:8181/login). Empty password = browser login
+      # disabled (API key + Discord + CLI keep working). Compared server-side only.
+      BOB_HARNESS_UI_USERNAME: ${BOB_HARNESS_UI_USERNAME:-admin}
+      BOB_HARNESS_UI_PASSWORD: ${BOB_HARNESS_UI_PASSWORD:-}
       # Point bob-harness at the config bootstrap.sh seeds onto the volume
       # (/opt/data/bob-harness/config.yaml). Without it, load_config() looks for
       # ./config.yaml in the CWD (/app) which does not exist and silently falls

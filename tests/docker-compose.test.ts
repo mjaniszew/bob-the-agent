@@ -177,6 +177,7 @@ describe('compose.yaml single-agent architecture', () => {
   test('agent env wires the BOB_HARNESS_* contract (dashboard-era keys gone)', () => {
     const b = agentBlock();
     expect(b).toMatch(/BOB_HARNESS_API_KEY: \$\{BOB_HARNESS_API_KEY:-\}/);
+    expect(b).toMatch(/BOB_HARNESS_UI_PASSWORD: \$\{BOB_HARNESS_UI_PASSWORD:-\}/);
     expect(b).toMatch(/BOB_HARNESS_ROUTER_BASE_URL/);
     expect(b).toMatch(/BOB_HARNESS_ROUTER_MODEL/);
     expect(b).toMatch(/BOB_HARNESS_DATA_DIR: \/opt\/data\/bob-harness/);

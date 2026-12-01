@@ -147,7 +147,7 @@ describe('main profile removed', () => {
 });
 
 describe('BOB_HARNESS_* env names + per-agent folder split (single source of truth)', () => {
-  test('compose agent env exposes exactly the eight BOB_HARNESS_ keys', () => {
+  test('compose agent env exposes exactly the ten BOB_HARNESS_ keys', () => {
     const compose = yaml.load(read('compose.yaml')) as any;
     const env = compose.services.agent.environment;
     const harnessKeys = Object.keys(env).filter((k) => k.startsWith('BOB_HARNESS_')).sort();
@@ -159,8 +159,13 @@ describe('BOB_HARNESS_* env names + per-agent folder split (single source of tru
       'BOB_HARNESS_DISCORD_SYNC_COMMANDS',
       'BOB_HARNESS_ROUTER_BASE_URL',
       'BOB_HARNESS_ROUTER_MODEL',
+      'BOB_HARNESS_UI_PASSWORD',
+      'BOB_HARNESS_UI_USERNAME',
       'BOB_HARNESS_WORKDIR',
     ]);
+    // Web UI login credentials: plain env passthrough (empty password = login disabled).
+    expect(env.BOB_HARNESS_UI_USERNAME).toBe('${BOB_HARNESS_UI_USERNAME:-admin}');
+    expect(env.BOB_HARNESS_UI_PASSWORD).toBe('${BOB_HARNESS_UI_PASSWORD:-}');
     // BOB_HARNESS_CONFIG must point at the config bootstrap.sh seeds onto the
     // volume (bootstrap.sh seeds /opt/data/bob-harness/config.yaml) — without
     // it load_config() finds no ./config.yaml in the CWD (/app) and silently
@@ -171,9 +176,9 @@ describe('BOB_HARNESS_* env names + per-agent folder split (single source of tru
     // default ON (bob-harness bulk-overwrites the app's global commands on start).
     expect(env.BOB_HARNESS_DISCORD_SYNC_COMMANDS).toBe('${BOB_HARNESS_DISCORD_SYNC_COMMANDS:-true}');
     // No legacy HARNESS_* names and no extra BOB_HARNESS_* keys beyond the
-    // eight above, and no dashboard-era HERMES_ keys in the agent env.
+    // ten above, and no dashboard-era HERMES_ keys in the agent env.
     const banned = Object.keys(env).filter(
-      (k) => /^(?!BOB_HARNESS_(API_KEY|CONFIG|DATA_DIR|DISCORD_HOME_CHANNEL|DISCORD_SYNC_COMMANDS|ROUTER_BASE_URL|ROUTER_MODEL|WORKDIR)$)BOB_HARNESS_/.test(k) ||
+      (k) => /^(?!BOB_HARNESS_(API_KEY|CONFIG|DATA_DIR|DISCORD_HOME_CHANNEL|DISCORD_SYNC_COMMANDS|ROUTER_BASE_URL|ROUTER_MODEL|UI_PASSWORD|UI_USERNAME|WORKDIR)$)BOB_HARNESS_/.test(k) ||
              (/(?<![A-Z_])HARNESS_/.test(k)) ||
              /^HERMES_(DASHBOARD|API_TIMEOUT)/.test(k));
     expect(banned).toEqual([]);
