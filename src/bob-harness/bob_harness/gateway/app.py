@@ -31,6 +31,14 @@ test_limiter=None, taskloop_=None, scheduler_=None, commands_=None)` wires:
   already-seen ``reply.chunk`` events received on that same connection). Agent
   runs are spawned as tasks (never awaited in the request); their chunks and
   finals fan out on the bus AND land on the transcript (transcript ⊇ SSE).
+- **Pipelines** (test-long-running-tasks) — a chat turn whose route carries
+  ``pipeline`` (or an opencode/change-request follow-up in a session whose
+  ``pipeline.json`` kind is ``coding``) runs a ``PipelineRunner`` via
+  :mod:`bob_harness.gateway.pipeline_dispatch` (shared with Discord). Its
+  ``[status]`` lines go out as ``source="status"`` chunks and land on the
+  transcript as ``system`` notes; ``GET /api/session/{id}`` exposes
+  ``pipeline`` (pipeline.json or null). ``agents_refs`` keys are
+  ``opencode`` / ``hermes:<profile>`` and refs are recorded from any event.
 - **M-5b** — the reverse-proxy/``--proxy-headers`` fold lives in
   ``bob_harness.supervisor._serve`` driven by ``cfg.server.behind_proxy``; this
   module only reads it (nothing here is socket-level).
@@ -76,10 +84,20 @@ from bob_harness.bus import Bus
 from bob_harness.commands import CommandContext, CommandRegistry, CommandResult, default_registry
 from bob_harness.config import HarnessConfig
 from bob_harness.errors import SessionFSMError
+from bob_harness.gateway.pipeline_dispatch import (
+    dispatch,
+    ref_key,
+    remember_ref,
+    status_text,
+)
+from bob_harness.gateway.pipeline_dispatch import (
+    route_line as format_route_line,
+)
 from bob_harness.gateway.reply_format import with_split
 from bob_harness.gateway.ui import render_page
 from bob_harness.memory import MemoryEngine
 from bob_harness.persist import read_jsonl
+from bob_harness.pipelines import load_pipeline_state
 from bob_harness.router import Route, RouterBrain, resolve_run_profile, validate_handoff_block
 from bob_harness.session import ACCEPTS_USER_MESSAGE, Session
 from bob_harness.session_manager import SessionManager
@@ -387,11 +405,27 @@ def create_app(
                     return True
         return False
 
-    async def _run_agent(session: Session, adapter: AgentRun, spec: RunSpec, route: Route) -> None:
+    async def _run_agent(
+        session: Session, adapter: AgentRun, spec: RunSpec, route: Route, key: str | None
+    ) -> None:
         """One spawned agent run (chat or handoff): relay the stream onto the
-        bus + transcript, then move the session ``relaying`` -> ``idle``."""
+        bus + transcript, then move the session ``relaying`` -> ``idle``.
+
+        ``key`` is the ``agents_refs`` key for refs seen on ANY event (a run
+        that fails after ``started`` still records its ref); ``None`` for
+        pipeline runs, which record their per-phase refs themselves. Pipeline
+        ``[status]`` lines (``system`` events with text) are relayed as
+        ``source="status"`` chunks and persisted as ``system`` notes."""
         started = time.perf_counter()
         seq = 0
+
+        async def _status(text: str) -> None:
+            await bus.publish(
+                "reply.chunk",
+                {"session_id": session.id, "seq": None, "text": text, "source": "status"},
+            )
+            await session.append_event("system", {"note": text, "source": "status"})
+            _LOG.info("session %s %s", session.id, text)
 
         async def _chunk(text: str) -> None:
             nonlocal seq
@@ -417,24 +451,20 @@ def create_app(
         terminal_seen = False
         try:
             async for event in adapter.run(spec):
+                # P7 impl step (1) + D6: record the adapter's per-agent session
+                # ref (multi-turn continuity) from ANY event that carries it.
+                if key is not None and event.session_ref:
+                    await remember_ref(session, key, event.session_ref)
+                status = status_text(event)
+                if status is not None:
+                    await _status(status)
+                    continue
                 if event.kind == "chunk":
                     await _chunk(event.text or "")
                 elif event.kind == "tool":
                     brief = event.tool_brief or event.tool_name or "?"
                     await _chunk(f"[tool] {brief}")
                 elif event.kind == "final":
-                    # P7 impl step (1): the terminal carries the adapter's
-                    # per-agent session ref; record it into meta.json's
-                    # agents_refs (multi-turn continuity, session.py API).
-                    ref = event.session_ref
-                    if ref:
-                        try:
-                            await session.set_agent_ref(route.agent, ref)
-                        except Exception as exc:  # noqa: BLE001 — ref recording must never fail a run
-                            _LOG.warning(
-                                "session %s: agents_ref(%s) recording failed: %s",
-                                session.id, route.agent, exc,
-                            )
                     await _final(event.final_text or "", failed=False)
                     terminal_seen = True
                     break
@@ -458,8 +488,10 @@ def create_app(
             except SessionFSMError as exc:
                 _LOG.warning("session %s post-run moves skipped: %s", session.id, exc)
 
-    def _spawn(session: Session, adapter: AgentRun, spec: RunSpec, route: Route) -> None:
-        task = asyncio.create_task(_run_agent(session, adapter, spec, route))
+    def _spawn(
+        session: Session, adapter: AgentRun, spec: RunSpec, route: Route, key: str | None
+    ) -> None:
+        task = asyncio.create_task(_run_agent(session, adapter, spec, route, key))
         app.state.agent_tasks.add(task)
         task.add_done_callback(app.state.agent_tasks.discard)
 
@@ -585,16 +617,28 @@ def create_app(
             raise HTTPException(status_code=409, detail=f"illegal session transition: {exc}") from exc
 
         fallback_engaged = _just_fell_back(session, pre_len)
-        adapter = _resolve_adapter(route.agent)  # 503 honestly BEFORE the route line
-        route_line = f"[routed to {route.agent}] {route.task_title}"
+        # 503 honestly BEFORE the route line (dispatch resolves the adapter);
+        # a pipeline turn (router field or coding-session follow-up) gets a
+        # PipelineRunner behind the same AgentRun protocol.
+        run = dispatch(
+            cfg,
+            session,
+            route,
+            text,
+            resolve_adapter=_resolve_adapter,
+            single_prompt=lambda r: _assemble_prompt(session, r, text),
+        )
+        route = run.route
+        route_line = format_route_line(route, run.pipeline)
         await bus.publish(
             "reply.chunk",
             {"session_id": session.id, "seq": 0, "text": route_line, "source": "router"},
         )
+        router_data = {"agent": route.agent, "task_title": route.task_title}
+        if run.pipeline:
+            router_data["pipeline"] = run.pipeline
         try:
-            await session.append_event(
-                "router", {"agent": route.agent, "task_title": route.task_title}
-            )
+            await session.append_event("router", router_data)
         except OSError as exc:
             raise _storage_failure() from exc
         if fallback_engaged:
@@ -617,14 +661,13 @@ def create_app(
         except OSError as exc:
             raise _storage_failure() from exc
 
-        spec = RunSpec(
-            prompt=_assemble_prompt(session, route, text),
-            profile=resolve_run_profile(cfg, route.agent, route.profile),
-            workdir=_opencode_workdir(session, route),
-            resume_ref=session.agents_refs.get(route.agent),
-            timeout_s=getattr(cfg.agents, route.agent).timeout_s,
+        _spawn(
+            session,
+            run.adapter,
+            run.spec,
+            route,
+            None if run.pipeline else ref_key(cfg, route),
         )
-        _spawn(session, adapter, spec, route)
 
         if request.headers.get("hx-request"):
             fragment = (
@@ -795,6 +838,7 @@ def create_app(
                 "title": meta["title"],
                 "state": meta["state"],
                 "events": events,
+                "pipeline": load_pipeline_state(directory) or None,
             }
         )
 
@@ -1089,10 +1133,10 @@ def create_app(
             prompt=_assemble_prompt(child, route, prompt),
             profile=resolve_run_profile(cfg, route.agent, route.profile),
             workdir=_opencode_workdir(child, route),
-            resume_ref=child.agents_refs.get(route.agent),
+            resume_ref=child.agents_refs.get(ref_key(cfg, route)),
             timeout_s=getattr(cfg.agents, route.agent).timeout_s,
         )
-        _spawn(child, adapter, spec, route)
+        _spawn(child, adapter, spec, route, ref_key(cfg, route))
         return JSONResponse(
             {
                 "session_id": child.id,

@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import json
+import re
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
+from bob_harness.adapters.base import StreamEvent
 from bob_harness.config import HarnessConfig
-from bob_harness.persist import AtomicCounter
+from bob_harness.persist import AtomicCounter, read_jsonl
+from bob_harness.pipelines import load_pipeline_state
 from tests.test_e2e_scenarios import HEADERS, make_app, wait_idle
+from tests.test_pipelines_runner import PLAN, PhaseAdapter, _touch
+from tests.test_router_pipelines import SCENARIO1, SCENARIO2, SCENARIO3
 
 
 def test_chat_on_agent_failed_session_is_accepted(cfg: HarnessConfig) -> None:
@@ -54,3 +61,227 @@ def test_accepts_user_message_is_the_shared_gate() -> None:
     assert discord_bot._ALLOWED_STATES is ACCEPTS_USER_MESSAGE
     assert "agent_failed" in app_module._SWITCHABLE_STATES
     assert "agent_failed" in discord_bot._SWITCHABLE_STATES
+
+
+# ----------------------------------------------------------------------
+# Task 10: pipeline dispatch + follow-up, [status] relay, per-profile refs
+# ----------------------------------------------------------------------
+_DOWN = ["not json at all", "still not json"]
+
+
+def _pipeline_app(cfg: HarnessConfig, tmp_path: Path, outputs: list) -> tuple:
+    cfg.agents.opencode.workdir_root = str(tmp_path / "projects")
+    cfg.pipelines.results_root = str(tmp_path / "results")
+    ad = PhaseAdapter({"plan": PLAN, "code-reviewer": "NO_ISSUES", "build": "done"}, on_run=_touch)
+    app, _a, _bus, manager = make_app(cfg, outputs=outputs, adapters={"opencode": ad, "hermes": ad})
+    return app, ad, manager
+
+
+def _status_notes(data: dict) -> list[str]:
+    return [
+        e["data"]["note"]
+        for e in data["events"]
+        if e["kind"] == "system" and e["data"].get("source") == "status"
+    ]
+
+
+def _run_scenario1(client: TestClient) -> str:
+    body = client.post("/api/chat", json={"text": SCENARIO1}, headers=HEADERS).json()
+    assert body["route"]["pipeline"] == "coding" and body["route"]["agent"] == "opencode"
+    sid = body["session_id"]
+    assert wait_idle(client, sid, timeout_s=15) == "idle"
+    return sid
+
+
+def test_coding_pipeline_end_to_end_and_follow_up(cfg: HarnessConfig, tmp_path: Path) -> None:
+    app, ad, _m = _pipeline_app(cfg, tmp_path, [{"agent": "opencode", "task_title": "news app"}])
+    with TestClient(app) as client:
+        sid = _run_scenario1(client)
+        data = client.get(f"/api/session/{sid}?tail=500", headers=HEADERS).json()
+        notes = _status_notes(data)
+        assert notes and notes[0].startswith("[status] pipeline coding run 1 started")
+        assert data["pipeline"]["kind"] == "coding"
+        assert data["pipeline"]["runs"][0]["status"] == "done"
+        assert [s.agent for s in ad.specs][:3] == ["plan", "code-reviewer", "build"]
+        assert ad.specs[0].workdir.endswith(f"bob-harness-sessions/{sid}")
+        assert ad.specs[0].prompt.count(SCENARIO1) == 1
+        router = [e for e in data["events"] if e["kind"] == "router"]
+        assert router[-1]["data"].get("pipeline") == "coding"
+        finals = [e for e in data["events"] if e["kind"] == "agent_final"]
+        assert len(finals) == 1 and "docs/PLAN.md" in finals[0]["data"]["text"]
+        ad.specs.clear()
+        client.post("/api/chat", json={"text": SCENARIO3, "session_id": sid}, headers=HEADERS)
+        assert wait_idle(client, sid, timeout_s=15) == "idle"
+        assert ad.specs[0].agent == "plan" and ad.specs[0].resume_ref == "ses_1"
+        assert ad.specs[0].workdir.endswith(f"bob-harness-sessions/{sid}")
+        state = client.get(f"/api/session/{sid}", headers=HEADERS).json()["pipeline"]
+        assert len(state["runs"]) == 2 and state["runs"][1]["follow_up"] is True
+        assert state["runs"][1]["status"] == "done"
+    meta = json.loads(Path(cfg.storage.data_dir, "sessions", sid, "meta.json").read_text())
+    assert meta["agents_refs"] == {"opencode": "ses_1"}
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        [{"agent": "hermes", "task_title": "dark mode", "profile": "simple"}],  # LLM says hermes
+        _DOWN,  # provider down -> keyword fallback
+    ],
+)
+def test_scenario3_follow_up_stays_on_coding_pipeline(
+    cfg: HarnessConfig, tmp_path: Path, second: list
+) -> None:
+    outputs = [{"agent": "opencode", "task_title": "news app"}, *second]
+    app, ad, _m = _pipeline_app(cfg, tmp_path, outputs)
+    with TestClient(app) as client:
+        sid = _run_scenario1(client)
+        ad.specs.clear()
+        body = client.post(
+            "/api/chat", json={"text": SCENARIO3, "session_id": sid}, headers=HEADERS
+        ).json()
+        assert wait_idle(client, sid, timeout_s=15) == "idle"
+        assert body["route"]["agent"] == "opencode"
+        assert [s.agent for s in ad.specs][:2] == ["plan", "build"]  # review_plan skipped
+        assert ad.specs[0].resume_ref == "ses_1"
+        runs = client.get(f"/api/session/{sid}", headers=HEADERS).json()["pipeline"]["runs"]
+        assert [r["follow_up"] for r in runs] == [False, True]
+
+
+def test_chat_turn_in_coding_session_stays_single_hermes_run(
+    cfg: HarnessConfig, tmp_path: Path
+) -> None:
+    outputs = [
+        {"agent": "opencode", "task_title": "news app"},
+        {"agent": "hermes", "task_title": "status", "profile": "simple"},
+    ]
+    app, ad, _m = _pipeline_app(cfg, tmp_path, outputs)
+    ad.replies["simple"] = ["it is done"]
+    with TestClient(app) as client:
+        sid = _run_scenario1(client)
+        ad.specs.clear()
+        client.post(
+            "/api/chat", json={"text": "what is the status?", "session_id": sid}, headers=HEADERS
+        )
+        assert wait_idle(client, sid, timeout_s=15) == "idle"
+        assert [(s.agent, s.profile) for s in ad.specs] == [(None, "simple")]
+        runs = client.get(f"/api/session/{sid}", headers=HEADERS).json()["pipeline"]["runs"]
+        assert len(runs) == 1
+
+
+def test_research_pipeline_dispatch(cfg: HarnessConfig, tmp_path: Path) -> None:
+    cfg.pipelines.results_root = str(tmp_path / "results")
+
+    def write(spec):
+        if spec.profile == "researcher":
+            name = "report.md"
+        elif "materials-news.md" in spec.prompt:
+            name = "materials-news.md"
+        else:
+            name = "materials-markets.md"
+        target = Path(re.search(r"(\S+)/" + re.escape(name), spec.prompt).group(1))
+        target.mkdir(parents=True, exist_ok=True)
+        (target / name).write_text("# x\n" + "y" * 2000)
+
+    ad = PhaseAdapter({"simple": "saved", "researcher": "saved report"}, on_run=write)
+    app, *_ = make_app(
+        cfg,
+        outputs=[{"agent": "hermes", "task_title": "news"}],
+        adapters={"opencode": ad, "hermes": ad},
+    )
+    with TestClient(app) as client:
+        body = client.post("/api/chat", json={"text": SCENARIO2}, headers=HEADERS).json()
+        sid = body["session_id"]
+        assert body["route"]["pipeline"] == "research"
+        assert wait_idle(client, sid, timeout_s=15) == "idle"
+        data = client.get(f"/api/session/{sid}?tail=500", headers=HEADERS).json()
+    assert [s.profile for s in ad.specs] == ["simple", "simple", "researcher"]
+    assert data["pipeline"]["kind"] == "research"
+    assert data["pipeline"]["runs"][0]["status"] == "done"
+    assert data["pipeline"]["results_dir"].endswith(f"/{sid}")
+    assert _status_notes(data)[0].startswith("[status] pipeline research run 1 started")
+    meta = json.loads(Path(cfg.storage.data_dir, "sessions", sid, "meta.json").read_text())
+    assert meta["agents_refs"] == {"hermes:simple": "ses_1", "hermes:researcher": "ses_1"}
+
+
+def test_status_lines_are_not_agent_chunks(cfg: HarnessConfig, tmp_path: Path) -> None:
+    app, _ad, _m = _pipeline_app(cfg, tmp_path, [{"agent": "opencode", "task_title": "x"}])
+    with TestClient(app) as client:
+        sid = _run_scenario1(client)
+        data = client.get(f"/api/session/{sid}?tail=500", headers=HEADERS).json()
+    assert any("phase plan started" in n for n in _status_notes(data))
+    chunks = [e["data"]["text"] for e in data["events"] if e["kind"] == "agent_chunk"]
+    assert chunks and not any("[status]" in t for t in chunks)
+
+
+def test_pipelines_disabled_falls_back_to_single_run(cfg: HarnessConfig, tmp_path: Path) -> None:
+    cfg.pipelines.enabled = False
+    app, ad, _m = _pipeline_app(cfg, tmp_path, [{"agent": "opencode", "task_title": "x"}])
+    ad.replies["build"] = ["done"]
+    with TestClient(app) as client:
+        body = client.post("/api/chat", json={"text": SCENARIO1}, headers=HEADERS).json()
+        assert wait_idle(client, body["session_id"], timeout_s=15) == "idle"
+        assert (
+            client.get(f"/api/session/{body['session_id']}", headers=HEADERS).json()["pipeline"]
+            is None
+        )
+    assert len(ad.specs) == 1 and ad.specs[0].agent is None
+
+
+def test_hermes_single_run_ref_keyed_by_profile(cfg: HarnessConfig) -> None:
+    app, ad, *_ = make_app(
+        cfg,
+        outputs=[{"agent": "hermes", "task_title": "t", "profile": "researcher"}],
+        events=[StreamEvent(kind="final", final_text="ok", session_ref="h_1")],
+    )
+    with TestClient(app) as client:
+        sid = client.post("/api/chat", json={"text": "hello"}, headers=HEADERS).json()["session_id"]
+        wait_idle(client, sid)
+        client.post("/api/chat", json={"text": "more", "session_id": sid}, headers=HEADERS)
+        wait_idle(client, sid)
+    meta = json.loads(Path(cfg.storage.data_dir, "sessions", sid, "meta.json").read_text())
+    assert meta["agents_refs"] == {"hermes:researcher": "h_1"}
+    assert [s.resume_ref for s in ad.specs] == [None, "h_1"]
+
+
+def test_failed_run_still_records_known_ref(cfg: HarnessConfig) -> None:
+    app, *_ = make_app(
+        cfg,
+        events=[
+            StreamEvent(kind="started", session_ref="ses_9"),
+            StreamEvent(kind="failed", error="boom"),
+        ],
+    )
+    with TestClient(app) as client:
+        sid = client.post("/api/chat", json={"text": "code it"}, headers=HEADERS).json()[
+            "session_id"
+        ]
+        wait_idle(client, sid)
+    meta = json.loads(Path(cfg.storage.data_dir, "sessions", sid, "meta.json").read_text())
+    assert meta["agents_refs"] == {"opencode": "ses_9"}
+
+
+async def test_discord_turn_dispatches_pipeline(
+    cfg: HarnessConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_discord_bot import _guild_turn, _make_bot
+
+    cfg.agents.opencode.workdir_root = str(tmp_path / "projects")
+    bot, _bus, _manager, _scripted, client = await _make_bot(cfg, monkeypatch, delay_s=0.0)
+    ad = PhaseAdapter({"plan": PLAN, "code-reviewer": "NO_ISSUES", "build": "done"}, on_run=_touch)
+    bot._adapters = {"opencode": ad, "hermes": ad}
+    bot._adapter_cache.clear()
+    try:
+        session = await _guild_turn(bot, client, 5100, 5101, SCENARIO1)
+        assert [s.agent for s in ad.specs] == ["plan", "code-reviewer", "build", "code-reviewer"]
+        assert load_pipeline_state(session.session_dir)["runs"][0]["status"] == "done"
+        notes = [
+            r
+            for r in read_jsonl(session.transcript_path)
+            if r.get("kind") == "system" and (r.get("data") or {}).get("source") == "status"
+        ]
+        assert notes
+        assert session.agents_refs == {"opencode": "ses_1"}
+        shown = client.sent_to[5100] + [edit[1] for edit in client.edits]
+        assert any("docs/PLAN.md" in m for m in shown), shown
+    finally:
+        await bot.stop()

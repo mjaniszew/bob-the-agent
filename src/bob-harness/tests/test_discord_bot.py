@@ -748,7 +748,7 @@ async def _web_session(manager: SessionManager, *, title: str = "Web chat") -> o
     await manager.move(session, "agent_running")
     await manager.move(session, "relaying")
     await manager.move(session, "idle")
-    await session.set_agent_ref("hermes", "hermes-ref-web-1")
+    await session.set_agent_ref("hermes:simple", "hermes-ref-web-1")
     return session
 
 

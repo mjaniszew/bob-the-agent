@@ -70,10 +70,19 @@ from bob_harness.gateway.discord_format import (
     route_title,
     split_for_discord,
 )
+from bob_harness.gateway.pipeline_dispatch import (
+    dispatch,
+    ref_key,
+    remember_ref,
+    status_text,
+)
+from bob_harness.gateway.pipeline_dispatch import (
+    route_line as format_route_line,
+)
 from bob_harness.gateway.reply_format import with_split
 from bob_harness.memory import MemoryEngine
 from bob_harness.persist import read_jsonl
-from bob_harness.router import Route, RouterBrain, resolve_run_profile
+from bob_harness.router import Route, RouterBrain
 from bob_harness.session import ACCEPTS_USER_MESSAGE, Session
 from bob_harness.session_manager import SessionManager
 from bob_harness.skills import SkillsEngine
@@ -380,7 +389,16 @@ class DiscordBot:
                 },
             )
         try:
-            adapter = self._resolve_adapter(route.agent)
+            # Shared with the web gateway: single run or PipelineRunner
+            # (router pipeline field / coding-session follow-up).
+            run = dispatch(
+                self._cfg,
+                session,
+                route,
+                text,
+                resolve_adapter=self._resolve_adapter,  # type: ignore[arg-type]
+                single_prompt=lambda r: self._assemble_prompt(session, r, text),
+            )
         except Exception as exc:  # noqa: BLE001 — resolve failures are honest 503-parity
             await self._bus.publish(
                 "reply.final",
@@ -391,29 +409,27 @@ class DiscordBot:
                 },
             )
             return
-        route_line = f"[routed to {route.agent}] {route.task_title}"
+        route = run.route
         await self._bus.publish(
             "reply.chunk",
-            {"session_id": session.id, "seq": 0, "text": route_line, "source": "router"},
+            {
+                "session_id": session.id,
+                "seq": 0,
+                "text": format_route_line(route, run.pipeline),
+                "source": "router",
+            },
         )
-        await session.append_event("router", {"agent": route.agent, "task_title": route.task_title})
+        router_data = {"agent": route.agent, "task_title": route.task_title}
+        if run.pipeline:
+            router_data["pipeline"] = run.pipeline
+        await session.append_event("router", router_data)
         if (fresh or session.title is None) and route.task_title:
             session.rename(route.task_title[:_TITLE_MAX])
         await self._manager.move(session, "agent_running")
-        spec = RunSpec(
-            prompt=self._assemble_prompt(session, route, text),
-            profile=resolve_run_profile(
-                self._cfg, route.agent, getattr(route, "profile", None)
-            ),
-            workdir=(
-                f"{self._cfg.agents.opencode.workdir_root}/bob-harness-sessions/{session.id}"
-                if route.agent == "opencode"
-                else None
-            ),
-            resume_ref=session.agents_refs.get(route.agent),
-            timeout_s=getattr(self._cfg.agents, route.agent).timeout_s,
+        key = None if run.pipeline else ref_key(self._cfg, route)
+        task = asyncio.get_running_loop().create_task(
+            self._run_agent(session, route, run.spec, run.adapter, key)
         )
-        task = asyncio.get_running_loop().create_task(self._run_agent(session, route, spec, adapter))
         self._turn_tasks.add(task)
         task.add_done_callback(self._turn_tasks.discard)
 
@@ -435,10 +451,17 @@ class DiscordBot:
         return adapter
 
     async def _run_agent(
-        self, session: Session, route: Route, spec: RunSpec, adapter: object
+        self,
+        session: Session,
+        route: Route,
+        spec: RunSpec,
+        adapter: object,
+        key: str | None = None,
     ) -> None:
-        """Mirror of the gateway relay loop (chunk/tool/final/failed + FSM),
-        plus the R7 deviation: session_ref recording on terminal events."""
+        """Mirror of the gateway relay loop (chunk/tool/status/final/failed +
+        FSM): session refs from any event under ``key`` (``None`` for
+        pipelines, which record per-phase refs), ``[status]`` lines relayed as
+        ``source="status"`` chunks + ``system`` transcript notes."""
         started = time.perf_counter()
         seq = 0
 
@@ -472,20 +495,27 @@ class DiscordBot:
         terminal_seen = False
         try:
             async for event in adapter.run(spec):  # type: ignore[attr-defined]
+                if key is not None and event.session_ref:
+                    await remember_ref(session, key, event.session_ref)
+                status = status_text(event)
+                if status is not None:
+                    await self._bus.publish(
+                        "reply.chunk",
+                        {"session_id": session.id, "seq": None, "text": status, "source": "status"},
+                    )
+                    await session.append_event("system", {"note": status, "source": "status"})
+                    self._log.info("session %s %s", session.id, status)
+                    continue
                 if event.kind == "chunk":
                     await _chunk(event.text or "")
                 elif event.kind == "tool":
                     brief = event.tool_brief or event.tool_name or "?"
                     await _chunk(f"[tool] {brief}")
                 elif event.kind == "final":
-                    if event.session_ref:
-                        await session.set_agent_ref(route.agent, event.session_ref)
                     await _final(event.final_text or "", failed=False)
                     terminal_seen = True
                     break
                 elif event.kind == "failed":
-                    if event.session_ref:
-                        await session.set_agent_ref(route.agent, event.session_ref)
                     await _final(f"[run failed] {event.error or 'unknown error'}", failed=True)
                     terminal_seen = True
                     break
