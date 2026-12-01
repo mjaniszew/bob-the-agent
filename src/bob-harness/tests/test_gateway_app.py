@@ -523,6 +523,32 @@ def test_handoff_runspec_hermes_profile(tmp_volume: Path, cfg: HarnessConfig) ->
     assert adapter.specs and adapter.specs[-1].profile == "researcher"
 
 
+def test_handoff_research_wording_keeps_llm_route(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    """Handoff children never run pipelines: a research-worded prompt keeps
+    the LLM's agent/profile instead of being forced onto hermes/researcher."""
+    app, adapter, _bus, _manager = make_app(
+        cfg,
+        outputs=[{"agent": "opencode", "task_title": "Research"}],
+        delay_s=0.01,
+    )
+    with TestClient(app) as client:
+        parent = client.post("/api/chat", json={"text": "start the work"}, headers=HEADERS)
+        parent_id = parent.json()["session_id"]
+        wait_idle(client, parent_id)
+        handoff_text = (
+            "```HANDOFF\nAGENT: opencode\n"
+            "PROMPT: research the news and save the report as md file\n```"
+        )
+        child_resp = client.post(
+            "/api/handoff", json={"session_id": parent_id, "text": handoff_text}, headers=HEADERS
+        )
+        assert child_resp.status_code == 200
+        route = child_resp.json()["route"]
+        wait_idle(client, child_resp.json()["session_id"])
+    assert (route["agent"], route["profile"], route["pipeline"]) == ("opencode", None, None)
+    assert adapter.specs[-1].workdir is not None  # ran as opencode
+
+
 # ----------------------------------------------------------------------
 # Never-exposed negatives (row 12)
 # ----------------------------------------------------------------------

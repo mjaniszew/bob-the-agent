@@ -1117,7 +1117,10 @@ def create_app(
             raise HTTPException(status_code=409, detail=f"illegal session transition: {exc}") from exc
         prompt = str(parsed.get("prompt") or "")
         try:
-            route = await brain.route_async(prompt, session=child, session_manager=manager)
+            # Handoff children never run pipelines: keep the LLM's agent/profile.
+            route = await brain.route_async(
+                prompt, session=child, session_manager=manager, finalize_pipeline=False
+            )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         adapter = _resolve_adapter(route.agent)

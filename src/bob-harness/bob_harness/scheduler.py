@@ -746,8 +746,9 @@ class SchedulerEngine:
             None, channel_handle=None, title=f"schedule:{record['id']}"
         )
         await manager.move(session, "routing")
+        # Scheduled jobs never run pipelines: keep the LLM's agent/profile.
         route = await self._router.route_async(
-            prompt_text, session=session, session_manager=manager
+            prompt_text, session=session, session_manager=manager, finalize_pipeline=False
         )
         await manager.move(session, "agent_running")
         adapter = self._resolve_adapter(route.agent)

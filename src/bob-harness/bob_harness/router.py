@@ -467,9 +467,13 @@ def with_pipeline(route: Route, pipeline: str) -> Route:
 _LLM_PIPELINE_MIN_CHARS = 200
 
 
-def _finalize_route(route: Route, text: str) -> Route:
+def _finalize_route(route: Route, text: str, *, finalize_pipeline: bool = True) -> Route:
     """The deterministic detector wins; else the LLM pipeline field when the
-    text is substantial; else no pipeline."""
+    text is substantial; else no pipeline. ``finalize_pipeline=False``
+    (scheduler / handoff turns, which never run pipelines): no detection, the
+    LLM's agent/profile stay as decided and the route carries no pipeline."""
+    if not finalize_pipeline:
+        return route.model_copy(update={"pipeline": None}) if route.pipeline else route
     pipeline = detect_pipeline(text)
     if pipeline is None and route.pipeline and len(text.strip()) >= _LLM_PIPELINE_MIN_CHARS:
         pipeline = route.pipeline
@@ -955,6 +959,7 @@ class RouterBrain:
         session: Session | None,
         session_manager: Any | None,
         need_skill_index: bool | None,
+        finalize_pipeline: bool = True,
     ) -> tuple[Route, bool]:
         """Shared decision body of route()/route_async() (banner handled by wrappers)."""
         del session_manager  # R6 wiring passes it; signature parity only
@@ -967,7 +972,7 @@ class RouterBrain:
             session_id=session.id if session is not None else None,
             fallback_result=partial(self._fallback_route, text),
         )
-        result = _finalize_route(result, text)
+        result = _finalize_route(result, text, finalize_pipeline=finalize_pipeline)
         if session is not None:
             _emit(self._bus, "route.decided", {"session_id": session.id, "route": result.agent})
         return result, engaged
@@ -979,8 +984,12 @@ class RouterBrain:
         session: Session | None = None,
         session_manager: Any | None = None,
         need_skill_index: bool | None = None,
+        finalize_pipeline: bool = True,
     ) -> Route:
         """Route a chat turn to hermes/opencode; NEVER raises for provider problems.
+
+        ``finalize_pipeline=False`` skips pipeline detection (callers that
+        never run pipelines: scheduler, handoff) — see :func:`_finalize_route`.
 
         Sync flavor: on fallback-with-session the banner transcript line fires
         ONLY when an event loop is already running (fire-and-forget task) —
@@ -995,6 +1004,7 @@ class RouterBrain:
             session=session,
             session_manager=session_manager,
             need_skill_index=need_skill_index,
+            finalize_pipeline=finalize_pipeline,
         )
         if engaged and session is not None:
             self._schedule_banner(session)
@@ -1007,6 +1017,7 @@ class RouterBrain:
         session: Session | None = None,
         session_manager: Any | None = None,
         need_skill_index: bool | None = None,
+        finalize_pipeline: bool = True,
     ) -> Route:
         """Awaitable flavor: identical decision; the fallback banner IS awaited."""
         if not isinstance(text, str) or not text.strip():
@@ -1021,7 +1032,7 @@ class RouterBrain:
             session_id=session.id if session is not None else None,
             fallback_result=partial(self._fallback_route, text),
         )
-        result = _finalize_route(result, text)
+        result = _finalize_route(result, text, finalize_pipeline=finalize_pipeline)
         if session is not None:
             _emit(self._bus, "route.decided", {"session_id": session.id, "route": result.agent})
         if engaged and session is not None:

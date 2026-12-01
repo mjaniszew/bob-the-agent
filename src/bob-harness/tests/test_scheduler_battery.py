@@ -860,6 +860,36 @@ async def test_battery_spawn_agent_hermes_profile(tmp_volume, cfg) -> None:
     assert adapter.specs[0].profile == "researcher"
 
 
+async def test_battery_spawn_agent_research_wording_keeps_llm_route(tmp_volume, cfg) -> None:
+    """Scheduled jobs never run pipelines: research-worded text keeps the
+    LLM's agent/profile (no pipeline detection forcing hermes/researcher)."""
+    adapter, hermes = _BRecordingAdapter(), _BRecordingAdapter()
+    brain = RouterBrain(cfg, model=make_fake_model([{"agent": "opencode", "task_title": "R"}]))
+    engine = _b_engine(
+        cfg,
+        tmp_volume,
+        clock=None,
+        router=brain,
+        adapters={"opencode": adapter, "hermes": hermes},
+        manager=SessionManager(cfg, bus=Bus()),
+    )
+    await engine.restore()
+    await engine.start()
+    try:
+        await engine._handle_spawn_agent(
+            {
+                "id": "T22C2345",
+                "kind": "spawn_agent",
+                "prompt": "research today's news and save the report as md file",
+            }
+        )
+        assert await _b_spin_until(lambda: bool(adapter.specs or hermes.specs), attempts=60)
+    finally:
+        await engine.stop()
+    assert not hermes.specs
+    assert adapter.specs[0].workdir is not None  # the LLM's opencode route
+
+
 async def test_battery_spawn_agent_opencode_workdir(tmp_volume, cfg) -> None:
     adapter = _BRecordingAdapter()
     brain = RouterBrain(

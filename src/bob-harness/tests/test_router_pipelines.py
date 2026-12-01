@@ -217,3 +217,28 @@ def test_agent_ref_key_and_legacy_lookup(cfg: HarnessConfig) -> None:
     assert lookup_agent_ref(cfg, refs, "hermes", other) is None
     refs[f"hermes:{default}"] = "new"
     assert lookup_agent_ref(cfg, refs, "hermes", None) == "new"
+
+
+async def test_finalize_pipeline_false_keeps_llm_agent_and_profile(cfg: HarnessConfig) -> None:
+    """Scheduler / handoff turns never run pipelines: detection must not
+    force their route onto a pipeline agent (and no pipeline is reported)."""
+    brain = RouterBrain(
+        cfg,
+        model=make_fake_model([{"agent": "opencode", "task_title": "x", "pipeline": "research"}]),
+    )
+    route = await brain.route_async(SCENARIO2, finalize_pipeline=False)
+    assert (route.agent, route.profile, route.pipeline) == ("opencode", None, None)
+    brain = RouterBrain(
+        cfg, model=make_fake_model([{"agent": "hermes", "profile": "simple", "task_title": "x"}])
+    )
+    route = await brain.route_async(SCENARIO1, finalize_pipeline=False)
+    assert (route.agent, route.profile, route.pipeline) == ("hermes", "simple", None)
+    # chat default unchanged
+    route = await brain.route_async(SCENARIO1)
+    assert (route.agent, route.pipeline) == ("opencode", "coding")
+
+
+def test_route_sync_finalize_pipeline_false(cfg: HarnessConfig) -> None:
+    brain = RouterBrain(cfg, model=make_fake_model([{"agent": "opencode", "task_title": "x"}]))
+    route = brain.route(SCENARIO2, finalize_pipeline=False)
+    assert (route.agent, route.profile, route.pipeline) == ("opencode", None, None)
