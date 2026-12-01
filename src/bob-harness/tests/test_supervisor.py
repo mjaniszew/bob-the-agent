@@ -547,3 +547,22 @@ def test_main_no_ui_warning_when_password_set(
     from tests.conftest import UI_PASSWORD
 
     assert UI_PASSWORD not in caplog.text
+
+
+def test_main_warns_when_yaml_ui_password_empty(
+    tmp_volume: pathlib.Path,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A YAML ``ui.password: ""`` is "not configured" for both the app and
+    the supervisor warning (one shared helper)."""
+    monkeypatch.delenv("BOB_HARNESS_UI_PASSWORD")
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        'api_key: "${BOB_HARNESS_API_KEY}"\nui:\n  password: ""\n', encoding="utf-8"
+    )
+    _stub_serve(monkeypatch, [])
+    with caplog.at_level(logging.WARNING, logger="bob_harness.supervisor"):
+        assert main(["--config", str(config_file)]) == 0
+    assert "BOB_HARNESS_UI_PASSWORD" in caplog.text

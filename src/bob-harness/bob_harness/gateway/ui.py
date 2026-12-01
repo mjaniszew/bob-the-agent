@@ -375,7 +375,11 @@ PAGE: str = """<!DOCTYPE html>
     });
     // Heartbeat marker: the stream is alive; shown in the status bar only.
     evtSource.addEventListener("heartbeat", function () { setStatus("alive"); });
-    evtSource.onerror = function () { setStatus("interrupted (reconnects auto)"); };
+    evtSource.onerror = function () {
+      // CONNECTING = the browser retries by itself; CLOSED = it gave up.
+      setStatus(this.readyState === EventSource.CLOSED
+        ? "closed" : "interrupted (reconnects auto)");
+    };
   }
 
   // Harness command "/new": forget the pinned session; the next message
@@ -390,12 +394,18 @@ PAGE: str = """<!DOCTYPE html>
   }
 
   // Any 401 (htmx polls, chat form) means the session is gone: go to /login.
+  // The chat-form 401 branch below redirects too (harmless duplicate).
   document.body.addEventListener("htmx:responseError", function (evt) {
     if (evt.detail.xhr && evt.detail.xhr.status === 401) { window.location.assign("/login"); }
   });
 
   el("logout").addEventListener("click", function () {
-    fetch("/api/logout", { method: "POST", credentials: "same-origin" }).finally(function () {
+    fetch("/api/logout", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+      credentials: "same-origin"
+    }).finally(function () {
       window.location.assign("/login");
     });
   });
@@ -406,6 +416,7 @@ PAGE: str = """<!DOCTYPE html>
     var xhr = detail.xhr;
     if (!xhr) { return; }
     if (xhr.status === 401) {
+      // The global htmx:responseError listener redirects too (harmless duplicate).
       restoreUnsent();
       window.location.assign("/login");
       return;

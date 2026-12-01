@@ -764,6 +764,14 @@ class UiAuthConfig(BaseModel):
     username: str = "admin"
     password: SecretStr | None = None
 
+    def password_value(self) -> str | None:
+        """The configured UI password, or ``None`` when unset OR empty: the
+        single "is web UI login configured" check shared by the gateway and
+        the supervisor startup warning."""
+        if self.password is None:
+            return None
+        return self.password.get_secret_value() or None
+
 
 class HarnessConfig(BaseSettings):
     """Top-level harness configuration (ARCHITECTURE.md section 4).

@@ -455,3 +455,14 @@ def test_ui_password_empty_means_unset(
 ) -> None:
     monkeypatch.setenv("BOB_HARNESS_UI_PASSWORD", "")
     assert load_config().ui.password is None
+
+
+def test_ui_password_value_helper() -> None:
+    """Task 25: one shared "is the UI password configured" check."""
+    from pydantic import SecretStr
+
+    from bob_harness.config import UiAuthConfig
+
+    assert UiAuthConfig().password_value() is None
+    assert UiAuthConfig(password=SecretStr("")).password_value() is None
+    assert UiAuthConfig(password=SecretStr("pw")).password_value() == "pw"

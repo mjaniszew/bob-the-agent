@@ -10,7 +10,8 @@ from fastapi.testclient import TestClient
 
 from bob_harness.config import load_config
 from tests.conftest import UI_PASSWORD, UI_USER
-from tests.test_gateway_app import API_KEY, make_app
+from bob_harness.gateway.ui_sessions import UiSessionStore
+from tests.test_gateway_app import API_KEY, make_app, wait_idle
 
 COOKIE = "bob_harness_session"
 
@@ -18,6 +19,19 @@ COOKIE = "bob_harness_session"
 def _client(cfg):
     app, *_ = make_app(cfg)
     return TestClient(app, follow_redirects=False)
+
+
+def _store_of(client) -> UiSessionStore:
+    """The app's UiSessionStore (closure cell of the login route)."""
+    for route in client.app.routes:
+        if getattr(route, "path", None) == "/api/login":
+            endpoint = route.endpoint
+            while hasattr(endpoint, "__wrapped__"):
+                endpoint = endpoint.__wrapped__
+            for cell in endpoint.__closure__ or ():
+                if isinstance(cell.cell_contents, UiSessionStore):
+                    return cell.cell_contents
+    raise AssertionError("no UiSessionStore found")
 
 
 def _login(client):
@@ -109,7 +123,7 @@ def test_logout_revokes_server_side(tmp_volume, cfg):
     with _client(cfg) as client:
         _login(client)
         token = client.cookies.get(COOKIE)
-        r = client.post("/api/logout")
+        r = client.post("/api/logout", json={})
         assert r.status_code == 200
         sc = r.headers["set-cookie"].lower()
         assert "max-age=0" in sc or 'bob_harness_session=""' in sc
@@ -153,7 +167,29 @@ def test_password_never_in_any_response(tmp_volume, cfg):
             grab(client.post("/api/chat", json={"text": cmd}))
         for path in ("/api/sessions", "/api/tasks", "/materials", "/healthz"):
             grab(client.get(path))
-        grab(client.post("/api/logout"))
+        # a normal chat turn creates a session: its transcript route too
+        turn = grab(client.post("/api/chat", json={"text": "fix the bug"}))
+        assert turn.status_code == 200
+        session_id = turn.json()["session_id"]
+        wait_idle(client, session_id)
+        grab(client.get(f"/api/session/{session_id}"))
+        # storage failure while issuing a session -> 503, nothing echoed
+        store = _store_of(client)
+
+        def boom() -> None:
+            raise OSError("disk full")
+
+        original_save = store._save
+        store._save = boom
+        failed = grab(_login(client))
+        assert failed.status_code == 503
+        store._save = original_save
+        grab(client.post("/api/logout", json={}))
+    # unconfigured password: the 503 credential path
+    with _client(cfg.model_copy(update={"ui": cfg.ui.model_copy(update={"password": None})})) as client:
+        grab(client.get("/login"))
+        r = grab(client.post("/api/login", json={"username": UI_USER, "password": UI_PASSWORD}))
+        assert r.status_code == 503
     blob = "\n".join(seen)
     assert UI_PASSWORD not in blob
     assert API_KEY not in blob
@@ -164,5 +200,32 @@ def test_password_never_logged(tmp_volume, cfg, caplog):
     with _client(cfg) as client:
         client.post("/api/login", json={"username": UI_USER, "password": "wrong-" + UI_PASSWORD})
         _login(client)
-        client.post("/api/logout")
+        client.post("/api/logout", json={})
     assert UI_PASSWORD not in caplog.text
+
+
+def test_logout_requires_json_content_type(tmp_volume, cfg):
+    """CSRF: a cross-site form POST cannot log the user out."""
+    with _client(cfg) as client:
+        _login(client)
+        token = client.cookies.get(COOKIE)
+        r = client.post("/api/logout", data={"x": "1"})
+        assert r.status_code == 415
+        assert "set-cookie" not in r.headers
+        client.cookies.set(COOKIE, token)
+        assert client.get("/").status_code == 200
+
+
+def test_relogin_revokes_previous_session(tmp_volume, cfg):
+    with _client(cfg) as client:
+        _login(client)
+        token_a = client.cookies.get(COOKIE)
+        _login(client)
+        token_b = client.cookies.get(COOKIE)
+        assert token_a != token_b
+        client.cookies.clear()  # send exactly one cookie per request
+        client.cookies.set(COOKIE, token_a)
+        assert client.get("/").status_code == 303
+        client.cookies.clear()
+        client.cookies.set(COOKIE, token_b)
+        assert client.get("/").status_code == 200

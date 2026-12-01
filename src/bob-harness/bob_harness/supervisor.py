@@ -340,7 +340,7 @@ def main(argv: list[str] | None = None) -> int:
         _print_tree(cfg)
         return 0
     attach_file_log(cfg)
-    if cfg.ui.password is None:  # task 25 D2: boot anyway; one warning in the file log
+    if cfg.ui.password_value() is None:  # task 25 D2: boot anyway; one warning in the file log
         logging.getLogger("bob_harness.supervisor").warning(
             "web UI login disabled: BOB_HARNESS_UI_PASSWORD is not set"
         )

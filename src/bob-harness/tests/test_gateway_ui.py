@@ -50,6 +50,16 @@ def test_login_page_zero_external_urls() -> None:
         assert banned not in LOGIN_PAGE, f"login page must not use {banned}"
 
 
+def test_stream_error_status_and_logout_csrf_header() -> None:
+    # the stream status never promises reconnects once the browser gave up
+    assert "EventSource.CLOSED" in PAGE
+    assert '"closed"' in PAGE
+    # logout is a JSON POST (the gateway 415s anything else: CSRF)
+    assert 'fetch("/api/logout"' in PAGE
+    logout_js = PAGE[PAGE.index('fetch("/api/logout"'):][:200]
+    assert '"Content-Type": "application/json"' in logout_js and "body: \"{}\"" in logout_js
+
+
 def test_banner_semantics() -> None:
     # banner div + the JS branch that raises it (>= 2 occurrences, row 13)
     assert PAGE.count("fallback") >= 2

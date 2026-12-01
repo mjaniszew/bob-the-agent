@@ -84,9 +84,14 @@ class UiSessionStore:
 
     def issue(self, username: str) -> str:
         token = secrets.token_urlsafe(32)
+        before = dict(self._sessions)
         self._sessions[_digest(token)] = {"user": username, "exp": self._clock() + self._ttl_s}
         self._prune()
-        self._save()
+        try:
+            self._save()
+        except BaseException:
+            self._sessions = before  # memory must keep matching the file
+            raise
         return token
 
     def validate(self, token: str | None) -> bool:
@@ -96,5 +101,14 @@ class UiSessionStore:
         return bool(entry) and entry.get("exp", 0) > self._clock()
 
     def revoke(self, token: str | None) -> None:
-        if token and self._sessions.pop(_digest(token), None) is not None:
+        if not token:
+            return
+        key = _digest(token)
+        entry = self._sessions.pop(key, None)
+        if entry is None:
+            return
+        try:
             self._save()
+        except BaseException:
+            self._sessions[key] = entry  # memory must keep matching the file
+            raise

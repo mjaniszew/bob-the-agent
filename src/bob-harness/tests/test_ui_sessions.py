@@ -90,3 +90,39 @@ def test_malformed_entries_are_ignored(tmp_path):
     assert store.validate(good) is True
     store.issue("admin")  # _prune must not crash on what the file held
     assert set(store._sessions) & {"a", "b", "c", "d", "e", "f"} == set()
+
+
+def test_issue_rolls_back_when_save_fails(tmp_path, monkeypatch):
+    store = _store(tmp_path)
+    kept = store.issue("admin")
+
+    def boom() -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "_save", boom)
+    before = dict(store._sessions)
+    try:
+        store.issue("admin")
+    except OSError:
+        pass
+    else:
+        raise AssertionError("issue must re-raise the save failure")
+    assert store._sessions == before
+    assert store.validate(kept) is True
+
+
+def test_revoke_rolls_back_when_save_fails(tmp_path, monkeypatch):
+    store = _store(tmp_path)
+    token = store.issue("admin")
+
+    def boom() -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "_save", boom)
+    try:
+        store.revoke(token)
+    except OSError:
+        pass
+    else:
+        raise AssertionError("revoke must re-raise the save failure")
+    assert store.validate(token) is True  # memory still matches the file

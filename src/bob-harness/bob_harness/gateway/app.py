@@ -297,7 +297,7 @@ def create_app(
     brain = router_brain if router_brain is not None else RouterBrain(cfg, bus=bus)
     api_key = cfg.api_key
     ui_user = cfg.ui.username
-    ui_password = cfg.ui.password.get_secret_value() if cfg.ui.password else None
+    ui_password = cfg.ui.password_value()  # None = UI login not configured
     fingerprint = hmac.new(
         api_key.encode("utf-8"),
         b"ui-cred-v1|" + ui_user.encode("utf-8") + b"|" + (ui_password or "").encode("utf-8"),
@@ -567,6 +567,8 @@ def create_app(
             ):
                 raise _unauthorized()
         try:
+            # Re-login replaces the caller's previous session (no orphans).
+            ui_sessions.revoke(request.cookies.get(_COOKIE_NAME))
             token = ui_sessions.issue(ui_user)
         except OSError as exc:
             raise _storage_failure() from exc
@@ -584,7 +586,11 @@ def create_app(
     @app.post("/api/logout")
     async def logout(request: Request) -> Response:
         """Revoke the caller's server-side UI session (if any) and clear the
-        cookie. No auth, idempotent."""
+        cookie. No auth, idempotent. JSON only (``415`` otherwise): a
+        cross-site HTML form cannot send ``application/json``, so another
+        site cannot log the user out (CSRF)."""
+        if not request.headers.get("content-type", "").lower().startswith("application/json"):
+            raise HTTPException(status_code=415, detail="use a JSON logout request")
         try:
             ui_sessions.revoke(request.cookies.get(_COOKIE_NAME))
         except OSError as exc:
