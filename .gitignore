@@ -148,3 +148,6 @@ volumes
 # Agents
 tmp/
 Claude outputs/
+# Python bytecode
+__pycache__/
+*.pyc
