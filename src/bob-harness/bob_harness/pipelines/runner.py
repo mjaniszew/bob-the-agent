@@ -55,6 +55,7 @@ __all__ = [
     "STATUS_PREFIX",
     "PipelineRunner",
     "is_status_tick",
+    "last_plan_suffix",
     "load_pipeline_state",
     "results_dir_for",
 ]
@@ -100,6 +101,30 @@ def load_pipeline_state(session_dir: Path | str) -> dict:
         _LOG.warning("%s is not a JSON object (ignored)", path)
         return {}
     return data
+
+
+def last_plan_suffix(state: dict) -> str | None:
+    """Artifact suffix of the session's "plan-complete run" — the LAST coding
+    run whose ``plan`` phase finished (``done``), whatever the run's own final
+    status — or ``None`` when no coding run finished its plan. A coding turn
+    is a follow-up exactly when this is not ``None``; its plan prompt then
+    references ``docs/PLAN<suffix>.md``. Legacy runs without ``kind`` inherit
+    the session kind."""
+    runs = state.get("runs")
+    if not isinstance(runs, list):
+        return None
+    for run in reversed(runs):
+        if not isinstance(run, dict) or run.get("kind", state.get("kind")) != "coding":
+            continue
+        phases = run.get("phases")
+        if not isinstance(phases, list):
+            continue
+        if any(
+            isinstance(p, dict) and p.get("name") == "plan" and p.get("status") == "done"
+            for p in phases
+        ) and isinstance(run.get("run"), int):
+            return _suffix(run["run"])
+    return None
 
 
 def results_dir_for(cfg: HarnessConfig, session_id: str, today: date | None = None) -> str:
@@ -151,6 +176,7 @@ class PipelineRunner:
         resolve_adapter: Callable[[str], AgentRun],
         record_ref: Callable[[str, str], Awaitable[None]],
         follow_up: bool = False,
+        prev_plan_suffix: str | None = None,
         clock: Callable[[], float] = time.monotonic,
         hermes_home: str | None = None,
     ) -> None:
@@ -166,6 +192,9 @@ class PipelineRunner:
         self._resolve_adapter = resolve_adapter
         self._record_ref = record_ref
         self._follow_up = follow_up
+        # Suffix of the plan-complete run a follow-up builds on (see
+        # last_plan_suffix); None -> docs/PLAN.md.
+        self._prev_plan_suffix = prev_plan_suffix or ""
         self._clock = clock
         self._hermes_home = hermes_home or os.environ.get("HERMES_HOME", "/opt/data/hermes")
         self._ledger = JsonlWriter(Path(cfg.storage.data_dir) / PIPELINES_LEDGER)
@@ -317,7 +346,7 @@ class PipelineRunner:
                 follow_up=self._follow_up,
                 suffix=suffix,
                 started_at=time.time(),
-                prev_suffix=_suffix(run["run"] - 1),
+                prev_suffix=self._prev_plan_suffix,
             )
             if phase.agent == "opencode":
                 resume_ref = self._resume_ref  # one shared opencode session per pipeline

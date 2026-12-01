@@ -611,12 +611,72 @@ async def test_follow_up_note_names_previous_runs_plan(cfg, tmp_path):
         ad.specs.clear()
         _ = [
             e
-            async for e in _runner(cfg, tmp_path, "coding", ad, {}, follow_up=True).run(
-                RunSpec(prompt="more", resume_ref="ses_1")
-            )
+            async for e in _runner(
+                cfg, tmp_path, "coding", ad, {}, follow_up=True, prev_plan_suffix=f"-{_n - 1}"
+            ).run(RunSpec(prompt="more", resume_ref="ses_1"))
         ]
     assert "previous plan: docs/PLAN-2.md" in ad.specs[0].prompt
     assert (tmp_path / "w" / "docs" / "PLAN-3.md").exists()
+
+
+async def test_follow_up_plan_reference_is_passed_in_not_run_minus_one(cfg, tmp_path):
+    """The previous plan is the caller's plan-complete run, not run_no - 1
+    (run 2 may be a research run or a coding run that never finished plan)."""
+    ad = PhaseAdapter({"plan": PLAN, "code-reviewer": "NO_ISSUES", "build": "done"}, on_run=_touch)
+    (tmp_path / "s").mkdir()
+    for _n in (1, 2):
+        _ = [e async for e in _runner(cfg, tmp_path, "coding", ad, {}).run(RunSpec(prompt="REQ"))]
+    ad.specs.clear()
+    _ = [
+        e
+        async for e in _runner(
+            cfg, tmp_path, "coding", ad, {}, follow_up=True, prev_plan_suffix=""
+        ).run(RunSpec(prompt="more", resume_ref="ses_1"))
+    ]
+    assert "previous plan: docs/PLAN.md" in ad.specs[0].prompt
+    assert (tmp_path / "w" / "docs" / "PLAN-3.md").exists()
+
+
+def test_last_plan_suffix_picks_last_coding_run_with_plan_done():
+    from bob_harness.pipelines.runner import last_plan_suffix
+
+    def run(n, kind, plan_status, status="done"):
+        phases = [{"name": "plan", "status": plan_status}] if plan_status else []
+        return {"run": n, "kind": kind, "status": status, "phases": phases}
+
+    assert last_plan_suffix({}) is None
+    assert last_plan_suffix({"runs": [run(1, "coding", "failed", "failed")]}) is None
+    assert last_plan_suffix({"runs": [run(1, "coding", None, "cancelled")]}) is None
+    assert last_plan_suffix({"runs": [run(1, "coding", "retrying", "interrupted")]}) is None
+    assert last_plan_suffix({"runs": [run(1, "coding", "done"), run(2, "research", None)]}) == ""
+    assert (
+        last_plan_suffix(
+            {
+                "runs": [
+                    run(1, "coding", "done"),
+                    run(2, "coding", "done", "failed"),
+                    run(3, "coding", "failed", "failed"),
+                ]
+            }
+        )
+        == "-2"
+    )
+    # legacy runs without "kind" inherit the session kind
+    assert (
+        last_plan_suffix(
+            {"kind": "coding", "runs": [{"run": 1, "phases": [{"name": "plan", "status": "done"}]}]}
+        )
+        == ""
+    )
+    assert (
+        last_plan_suffix(
+            {
+                "kind": "research",
+                "runs": [{"run": 1, "phases": [{"name": "plan", "status": "done"}]}],
+            }
+        )
+        is None
+    )
 
 
 async def test_new_run_marks_stale_running_runs_interrupted(cfg, tmp_path):

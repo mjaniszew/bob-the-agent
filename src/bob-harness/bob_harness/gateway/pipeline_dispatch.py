@@ -37,6 +37,7 @@ from bob_harness.pipelines import (
     STATUS_PREFIX,
     PipelineRunner,
     is_status_tick,
+    last_plan_suffix,
     load_pipeline_state,
     results_dir_for,
 )
@@ -142,6 +143,14 @@ def dispatch(
     route = with_pipeline(route, pipeline)
     resolve_adapter(route.agent)  # fail honestly before the route line
     state = load_pipeline_state(session.session_dir)
+    if pipeline == "coding":
+        # Follow-up = the session has a plan-complete coding run (its plan is
+        # the one this run builds on); a run that never finished its plan
+        # (failed at plan / interrupted / cancelled) leaves nothing to follow.
+        prev_plan_suffix = last_plan_suffix(state)
+        follow_up = prev_plan_suffix is not None
+    else:
+        prev_plan_suffix, follow_up = None, bool(_runs_of(state, pipeline))
     runner = PipelineRunner(
         cfg,
         kind=pipeline,
@@ -151,7 +160,8 @@ def dispatch(
         results_dir=results_dir_for(cfg, session.id),
         resolve_adapter=resolve_adapter,
         record_ref=session.set_agent_ref,
-        follow_up=bool(_runs_of(state, pipeline)),
+        follow_up=follow_up,
+        prev_plan_suffix=prev_plan_suffix,
     )
     spec = RunSpec(
         prompt=text,

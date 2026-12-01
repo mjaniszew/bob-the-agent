@@ -372,6 +372,8 @@ def test_research_turn_in_coding_session_keeps_coding_follow_up(
         state = client.get(f"/api/session/{sid}", headers=HEADERS).json()["pipeline"]
     assert body["route"]["agent"] == "opencode"
     assert ad.specs[0].agent == "plan" and ad.specs[0].resume_ref == "ses_1"
+    # run 3's previous plan is run 1's (the research run 2 wrote no plan)
+    assert "previous plan: docs/PLAN.md" in ad.specs[0].prompt
     assert state["kind"] == "coding"
     assert [(r["kind"], r["follow_up"]) for r in state["runs"]] == [
         ("coding", False),
@@ -436,3 +438,40 @@ def test_status_ticks_go_to_bus_but_not_transcript(cfg: HarnessConfig) -> None:
             published.append(payload["text"])
     assert published == [tick, milestone]
     assert _status_notes(data) == [milestone]
+
+
+@pytest.mark.parametrize("first_outcome", ["failed", "interrupted", "cancelled"])
+def test_resend_after_coding_run_without_finished_plan_is_not_a_follow_up(
+    cfg: HarnessConfig, tmp_path: Path, first_outcome: str
+) -> None:
+    """A first coding run that never finished its plan phase (failed at plan,
+    restart-interrupted or cancelled before plan done) leaves no plan to
+    follow up on: the resend runs as a fresh pipeline (review_plan runs)."""
+    outputs = [
+        {"agent": "opencode", "task_title": "news app"},
+        {"agent": "opencode", "task_title": "news app"},
+    ]
+    app, ad, _m = _pipeline_app(cfg, tmp_path, outputs)
+    ad.replies["plan"] = ["too short"]  # plan validator (>=200 chars) rejects it
+    with TestClient(app) as client:
+        body = client.post("/api/chat", json={"text": SCENARIO1}, headers=HEADERS).json()
+        sid = body["session_id"]
+        assert wait_idle(client, sid, timeout_s=15) in ("idle", "failed")
+        state_path = Path(cfg.storage.data_dir, "sessions", sid, "pipeline.json")
+        state = load_pipeline_state(state_path.parent)
+        assert state["runs"][0]["status"] == "failed"
+        if first_outcome != "failed":
+            state["runs"][0]["status"] = first_outcome
+            # cancelled between plan attempts / interrupted before plan recorded
+            plan = [{"name": "plan", "status": "retrying"}] if first_outcome == "cancelled" else []
+            state["runs"][0]["phases"] = plan
+            AtomicCounter(state_path).set(state)
+        ad.replies["plan"] = [PLAN]
+        ad.specs.clear()
+        client.post("/api/chat", json={"text": SCENARIO1, "session_id": sid}, headers=HEADERS)
+        assert wait_idle(client, sid, timeout_s=15) == "idle"
+        runs = client.get(f"/api/session/{sid}", headers=HEADERS).json()["pipeline"]["runs"]
+    assert [s.agent for s in ad.specs][:2] == ["plan", "code-reviewer"]  # review_plan ran
+    assert "previous plan" not in ad.specs[0].prompt
+    assert [r["follow_up"] for r in runs] == [False, False]
+    assert runs[1]["status"] == "done"

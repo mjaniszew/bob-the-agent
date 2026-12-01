@@ -19,6 +19,7 @@ from bob_harness.pipelines.runner import (
     STATUS_PREFIX,
     PipelineRunner,
     is_status_tick,
+    last_plan_suffix,
     load_pipeline_state,
     results_dir_for,
 )
@@ -33,6 +34,7 @@ __all__ = [
     "PipelineRunner",
     "Tick",
     "is_status_tick",
+    "last_plan_suffix",
     "load_pipeline_state",
     "mtime_probe",
     "no_issues",
