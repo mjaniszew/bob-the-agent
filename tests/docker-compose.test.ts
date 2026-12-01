@@ -178,6 +178,7 @@ describe('compose.yaml single-agent architecture', () => {
     const b = agentBlock();
     expect(b).toMatch(/BOB_HARNESS_API_KEY: \$\{BOB_HARNESS_API_KEY:-\}/);
     expect(b).toMatch(/BOB_HARNESS_UI_PASSWORD: \$\{BOB_HARNESS_UI_PASSWORD:-\}/);
+    expect(b).toMatch(/BOB_HARNESS_UI_USERNAME: \$\{BOB_HARNESS_UI_USERNAME:-admin\}/);
     expect(b).toMatch(/BOB_HARNESS_ROUTER_BASE_URL/);
     expect(b).toMatch(/BOB_HARNESS_ROUTER_MODEL/);
     expect(b).toMatch(/BOB_HARNESS_DATA_DIR: \/opt\/data\/bob-harness/);

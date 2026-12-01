@@ -535,6 +535,9 @@ def create_app(
         ``401`` + ``WWW-Authenticate: APIKey`` on mismatch). JSON or form body,
         parsed manually (no pydantic body model, so no 422 input echo);
         constant-time compares; submitted values are never logged or echoed.
+        Non-string credentials are rejected (401). A successful form-encoded
+        username/password login (the login form posted without JS) answers
+        ``303`` -> ``/``; every other success answers ``{"ok": true}``.
         Rate-limited as a write."""
         data: Mapping[str, object] = {}
         content_type = request.headers.get("content-type", "").lower()
@@ -549,16 +552,18 @@ def create_app(
             data = await request.form()
         else:
             raise HTTPException(status_code=415, detail="use JSON or form-encoded login")
-        if "username" in data or "password" in data:
+        via_form = content_type.startswith("application/x-www-form-urlencoded")
+        credential_login = "username" in data or "password" in data
+        if credential_login:
             if ui_password is None:
                 raise HTTPException(status_code=503, detail="web UI login is not configured")
+            username = data.get("username")
+            password = data.get("password")
+            if not isinstance(username, str) or not isinstance(password, str):
+                raise HTTPException(status_code=401, detail="invalid username or password")
             # Both compares always run (no short-circuit timing hint).
-            user_ok = hmac.compare_digest(
-                str(data.get("username", "")).encode("utf-8"), ui_user.encode("utf-8")
-            )
-            pass_ok = hmac.compare_digest(
-                str(data.get("password", "")).encode("utf-8"), ui_password.encode("utf-8")
-            )
+            user_ok = hmac.compare_digest(username.encode("utf-8"), ui_user.encode("utf-8"))
+            pass_ok = hmac.compare_digest(password.encode("utf-8"), ui_password.encode("utf-8"))
             if not (user_ok and pass_ok):
                 raise HTTPException(status_code=401, detail="invalid username or password")
         else:
@@ -573,7 +578,13 @@ def create_app(
             token = ui_sessions.issue(ui_user)
         except OSError as exc:
             raise _storage_failure() from exc
-        response = JSONResponse({"ok": True})
+        # A natively posted login form (no JS) lands on the chat page; JSON
+        # callers (the page's fetch, scripts) and the api_key form keep {"ok": true}.
+        response: Response
+        if credential_login and via_form:
+            response = RedirectResponse("/", status_code=303)
+        else:
+            response = JSONResponse({"ok": True})
         response.set_cookie(
             _COOKIE_NAME,
             token,

@@ -57,10 +57,30 @@ def test_credential_login_opens_chat(tmp_volume, cfg):
         assert client.get("/login").headers.get("location") == "/"
 
 
-def test_credential_login_form_encoded(tmp_volume, cfg):
+def test_credential_login_form_encoded_redirects_to_chat(tmp_volume, cfg):
+    """No-JS browsers post the login form natively: success lands on the chat
+    page via 303 (not a raw JSON document)."""
     with _client(cfg) as client:
         r = client.post("/api/login", data={"username": UI_USER, "password": UI_PASSWORD})
-        assert r.status_code == 200
+        assert r.status_code == 303 and r.headers["location"] == "/"
+        assert "httponly" in r.headers["set-cookie"].lower()
+        assert client.get("/").status_code == 200
+
+
+def test_json_credential_login_keeps_json_answer(tmp_volume, cfg):
+    with _client(cfg) as client:
+        r = _login(client)
+        assert r.status_code == 200 and r.json() == {"ok": True}
+
+
+def test_non_string_credentials_rejected(tmp_volume, cfg):
+    with _client(cfg) as client:
+        for body in ({"username": UI_USER, "password": 123},
+                     {"username": ["admin"], "password": UI_PASSWORD},
+                     {"username": UI_USER, "password": None},
+                     {"username": UI_USER, "password": {"$ne": ""}}):
+            assert client.post("/api/login", json=body).status_code == 401, body
+        assert client.cookies.get(COOKIE) is None
 
 
 def test_wrong_credentials_rejected(tmp_volume, cfg):
