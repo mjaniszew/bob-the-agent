@@ -313,6 +313,7 @@ def create_app(
 
     app = FastAPI(title="bob-harness-gateway")
     app.state.limiter = limiter
+    app.state.ui_sessions = ui_sessions
     app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
     app.add_middleware(SlowAPIMiddleware)
     app.state.agent_tasks: set[asyncio.Task] = set()

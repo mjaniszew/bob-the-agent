@@ -22,16 +22,8 @@ def _client(cfg):
 
 
 def _store_of(client) -> UiSessionStore:
-    """The app's UiSessionStore (closure cell of the login route)."""
-    for route in client.app.routes:
-        if getattr(route, "path", None) == "/api/login":
-            endpoint = route.endpoint
-            while hasattr(endpoint, "__wrapped__"):
-                endpoint = endpoint.__wrapped__
-            for cell in endpoint.__closure__ or ():
-                if isinstance(cell.cell_contents, UiSessionStore):
-                    return cell.cell_contents
-    raise AssertionError("no UiSessionStore found")
+    """The app's UiSessionStore (exposed on ``app.state``)."""
+    return client.app.state.ui_sessions
 
 
 def _login(client):
