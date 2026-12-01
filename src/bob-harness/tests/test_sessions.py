@@ -11,8 +11,9 @@ from pathlib import Path
 import pytest
 
 from bob_harness.errors import SessionFSMError
-from bob_harness.persist import read_jsonl
+from bob_harness.persist import AtomicCounter, read_jsonl
 from bob_harness.session import EVENTS, STATES, TRANSITIONS, Session, new_session_id
+from bob_harness.session_manager import SessionManager
 
 # base32 alphabet A-Z2-7 (ids draw from it; '=' padding is stripped).
 _BASE32_ALPHABET = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
@@ -41,7 +42,11 @@ def test_fsm_table_contract() -> None:
     assert TRANSITIONS["idle"] == {"routing", "archived"}
     assert TRANSITIONS["failed"] == {"routing"}
     assert TRANSITIONS["archived"] == set()  # terminal
-    assert "agent_failed" not in STATES  # boot-recovery only, never transitioned
+    # agent_failed is written by replay only, and is resumable by a new user
+    # message (agent_failed -> routing), never entered by a runtime transition.
+    assert TRANSITIONS["agent_failed"] == {"routing"}
+    assert all("agent_failed" not in targets for targets in TRANSITIONS.values())
+    assert "agent_failed" in STATES
     assert EVENTS == {
         "user",
         "router",
@@ -349,3 +354,13 @@ async def test_bind_channel_rejects_unknown_and_archived(tmp_volume: Path, cfg) 
     with pytest.raises(ValueError):
         await manager.bind_channel(archived.id, "discord:1")
     assert archived.channel is None
+
+
+async def test_agent_failed_resumes_to_routing(cfg) -> None:
+    """D6: a restart-interrupted (agent_failed) session accepts a new turn."""
+    manager = SessionManager(cfg)
+    s = await manager.get_or_create(None, channel_handle=None)
+    AtomicCounter(s.meta_path).set({"state": "agent_failed"})
+    s2 = Session.load(s.session_dir, cfg)
+    await s2.transition("routing")
+    assert s2.state == "routing"

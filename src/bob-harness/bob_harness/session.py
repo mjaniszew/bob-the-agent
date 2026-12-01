@@ -24,10 +24,12 @@ State machine (module constants ``STATES`` and ``TRANSITIONS``; section 2.4):
     idle -> routing (new turn)     idle -> archived (terminal, 30-day duty)
     routing/agent_running/relaying -> failed
     failed -> routing (resumable by a new user msg)
+    agent_failed -> routing (resumable by a new user msg)
 
-The boot-recovery state ``agent_failed`` is deliberately absent: replay writes
-it directly into meta.json (never a runtime transition — see
-:mod:`bob_harness.session_manager`). Transitions are validated against the
+The boot-recovery state ``agent_failed`` is written by replay only (directly
+into meta.json, never entered by a runtime transition — see
+:mod:`bob_harness.session_manager`), and is resumable by a new user message
+(agent_failed -> routing). Transitions are validated against the
 table; an illegal move raises :class:`bob_harness.errors.SessionFSMError`, logs a
 warning, and leaves state, transcript and meta untouched.
 
@@ -79,7 +81,8 @@ _TRANSCRIPT_FILENAME = "transcript.jsonl"
 _ID_PATTERN = re.compile(r"[A-Z2-7]{8}")
 
 # Session state machine (ARCHITECTURE.md section 2.4; decision 3 table). The
-# boot state agent_failed is written by replay only, never transitioned.
+# boot state agent_failed is written by replay only (never transitioned INTO);
+# a new user message resumes it (agent_failed -> routing).
 TRANSITIONS: dict[str, set[str]] = {
     "created": {"routing"},
     "routing": {"agent_running", "failed"},
@@ -87,6 +90,7 @@ TRANSITIONS: dict[str, set[str]] = {
     "relaying": {"idle", "failed"},
     "idle": {"routing", "archived"},
     "failed": {"routing"},
+    "agent_failed": {"routing"},
     "archived": set(),
 }
 STATES: set[str] = set(TRANSITIONS) | {

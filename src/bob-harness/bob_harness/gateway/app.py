@@ -565,7 +565,7 @@ def create_app(
             raise _storage_failure() from exc
         created_new = raw_session_id is None
         # Busy check BEFORE the append: a rejected message never hits the transcript.
-        if session.state not in ("created", "idle", "failed", "routing"):
+        if session.state not in ("created", "idle", "failed", "agent_failed", "routing"):
             raise HTTPException(status_code=409, detail=f"session busy: {session.state}")
         try:
             await session.append_event("user", {"text": text})
