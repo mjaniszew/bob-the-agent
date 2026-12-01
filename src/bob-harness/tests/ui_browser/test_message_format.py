@@ -203,3 +203,37 @@ def test_fallback_notice_from_post_answer(page) -> None:
     _turn(page, "again", 2)
     assert page.evaluate(_FALLBACK_AFTER_ROUTE) == ["msg msg-router", "msg msg-router"]
     shot(page, "ui3-after-fallback")
+
+
+@pytest.mark.parametrize(
+    "ui_events",
+    [
+        [
+            StreamEvent(kind="system", text="[status] pipeline coding run 1 started"),
+            StreamEvent(kind="chunk", text="working"),
+            StreamEvent(kind="system", text="[status] phase plan finished in 5s"),
+            StreamEvent(kind="final", final_text="all done"),
+        ]
+    ],
+    indirect=True,
+)
+def test_pipeline_status_lines_render_live_and_on_replay(page) -> None:
+    """test-long-running-tasks: [status] chunks are visible blocks, live and
+    after a /session history replay; the final still renders as [response]."""
+    _send(page, "hi bob")
+    page.wait_for_function("document.querySelectorAll('#chatlog .msg-response').length >= 1")
+    status = page.locator("#chatlog .msg-harness", has_text="phase plan finished")
+    assert status.count() == 1
+    assert status.locator(".tag").inner_text() == "[status]"
+    assert status.locator(".body").inner_text() == "phase plan finished in 5s"
+    assert page.locator("#chatlog .msg-response .body").inner_text() == "all done"
+    shot(page, "pipeline-status-live")
+    sid = page.input_value("input[name=session_id]")
+    _reload(page)
+    _send(page, f"/session {sid}")
+    page.wait_for_function(
+        "Array.from(document.querySelectorAll('#chatlog .msg-harness .tag'))"
+        ".filter(t => t.textContent === '[status]').length >= 2"
+    )
+    tags = [t for t in page.locator("#chatlog .msg-harness .tag").all_inner_texts()]
+    assert tags.count("[status]") == 2

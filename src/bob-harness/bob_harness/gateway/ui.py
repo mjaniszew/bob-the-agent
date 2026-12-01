@@ -45,6 +45,10 @@ Design notes (bounded polish per D8):
   stream is closed/replaced or a new turn starts), ``[error]`` and
   ``[harness]``; an empty reply shows ``[response] (empty reply)``.
   ``session.status`` transitions update the header label, not the log.
+- Pipeline progress (test-long-running-tasks): a ``reply.chunk`` with
+  ``source == "status"`` renders as a ``[status]`` block (handled before
+  the ``system`` banner branch); the history replay renders the transcript's
+  ``system`` notes with ``source == "status"`` the same way.
 - Harness commands (``/sessions``, ``/session "<id>"``, ``/new`` ...) are
   executed by the gateway; the page renders their ``.command-result``
   fragment as a ``[harness]`` (``data-ok="true"``) or ``[error]`` block and
@@ -232,6 +236,15 @@ PAGE: str = """<!DOCTYPE html>
     if (ev.kind === "user") { renderMsg("user", "[you]", d.text, ev.ts); }
     else if (ev.kind === "router") { renderRoute(d.agent, d.task_title, ev.ts); }
     else if (ev.kind === "agent_final") { renderFinal({ text: d.text, meta: d.meta }, ev.ts); }
+    else if (ev.kind === "system" && d.source === "status") {
+      renderMsg("harness", "[status]", statusBody(d.note), ev.ts);
+    }
+  }
+
+  // A pipeline status text without its "[status] " prefix (the tag shows it).
+  function statusBody(text) {
+    text = String(text || "");
+    return text.indexOf("[status] ") === 0 ? text.slice(9) : text;
   }
 
   // No new message while a history replay is in flight.
@@ -317,6 +330,12 @@ PAGE: str = """<!DOCTYPE html>
     evtSource.addEventListener("reply.chunk", function (ev) {
       var payload = JSON.parse(ev.data);
       setStatus("live");
+      // Pipeline progress lines ("[status] ..."): one [status] block each.
+      if (payload.source === "status") {
+        renderMsg("harness", "[status]", statusBody(payload.text));
+        el("chatlog").scrollTop = el("chatlog").scrollHeight;
+        return;
+      }
       // The fallback notice block comes from the POST answer; the SSE
       // system chunk only (re)shows the banner.
       if (payload.source === "system") { showBanner(); return; }

@@ -361,3 +361,29 @@ async def test_session_history_skips_empty_final(cfg) -> None:
     await session.append_event("user", {"text": "again"})
     result = await default_registry().dispatch(f"/session {session.id}", ctx(cfg, manager))
     assert result.text.split("\n")[1:] == ["[you] hi", "[you] again"]
+
+
+async def test_session_history_shows_pipeline_status_milestones(cfg) -> None:
+    """test-long-running-tasks: [status] milestones replay; periodic ticks do not."""
+    manager = SessionManager(cfg)
+    session = await manager.get_or_create()
+    await session.append_event("user", {"text": "build it"})
+    await session.append_event(
+        "router", {"agent": "opencode", "task_title": "news app", "pipeline": "coding"}
+    )
+    for note in (
+        "[status] pipeline coding run 1 started: plan(plan) → fix(build)",
+        "[status] plan: running 1m00s, last activity: bash (3s ago)",
+        "[status] phase plan finished in 2m10s",
+    ):
+        await session.append_event("system", {"note": note, "source": "status"})
+    await session.append_event("system", {"note": "routed by fallback (keyword table)"})
+    await session.append_event("agent_final", {"text": "done", "meta": {"agent": "opencode"}})
+    result = await default_registry().dispatch(f"/session {session.id}", ctx(cfg, manager))
+    assert result.text.splitlines()[1:] == [
+        "[you] build it",
+        "[routed to opencode] news app [pipeline coding]",
+        "[status] pipeline coding run 1 started: plan(plan) → fix(build)",
+        "[status] phase plan finished in 2m10s",
+        "done",
+    ]

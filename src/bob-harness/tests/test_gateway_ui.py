@@ -130,3 +130,14 @@ def test_command_result_hooks_present() -> None:
 def test_renderer_markers() -> None:
     for needle in ("function renderMsg(", "msg-response", "msg-info", "meta.response", "meta.info", "[response]", "[info]"):
         assert needle in PAGE
+
+
+def test_status_chunks_render_as_status_lines() -> None:
+    """test-long-running-tasks: pipeline [status] chunks are shown (not swallowed
+    by the system->banner branch) and replayed from the transcript."""
+    assert 'payload.source === "status"' in PAGE
+    assert 'renderMsg("harness", "[status]"' in PAGE
+    # status lines must be handled BEFORE the system->banner branch
+    assert PAGE.index('payload.source === "status"') < PAGE.index('payload.source === "system"')
+    # history replay renders transcript status notes too
+    assert 'd.source === "status"' in PAGE

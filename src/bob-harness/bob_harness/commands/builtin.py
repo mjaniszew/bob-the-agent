@@ -27,6 +27,9 @@ __all__ = ["default_registry"]
 _SESSION_ID_RE = re.compile(r"[A-Z2-7]{8}")
 _SESSIONS_SHOWN = 20
 _HISTORY_KINDS = frozenset({"user", "router", "agent_final"})
+# Pipeline progress ticks ("[status] <phase>: running 5m00s, ...") stay out of
+# the history (they would crowd the window); milestone status lines replay.
+_STATUS_TICK_RE = re.compile(r"^\[status\] \S+: running ")
 _UNTITLED = "(untitled)"
 # straight and typographic quotes (phones and Discord autocorrect "" to “”)
 _QUOTES = "\"'\u201c\u201d\u2018\u2019"
@@ -101,6 +104,16 @@ async def _sessions(ctx: CommandContext, args: str) -> CommandResult:
     return CommandResult(text="\n".join(lines), data={"sessions": rows})
 
 
+def _history_event(event: dict) -> bool:
+    kind = event.get("kind")
+    if kind in _HISTORY_KINDS:
+        return True
+    data = event.get("data")
+    if kind != "system" or not isinstance(data, dict) or data.get("source") != "status":
+        return False
+    return _STATUS_TICK_RE.match(str(data.get("note", ""))) is None
+
+
 def _render_event(event: dict) -> str:
     data = event.get("data")
     data = data if isinstance(data, dict) else {}
@@ -108,7 +121,10 @@ def _render_event(event: dict) -> str:
     if kind == "user":
         return f"[you] {data.get('text', '')}"
     if kind == "router":
-        return f"[routed to {data.get('agent', '?')}] {data.get('task_title') or ''}".rstrip()
+        line = f"[routed to {data.get('agent', '?')}] {data.get('task_title') or ''}".rstrip()
+        return line + (f" [pipeline {data['pipeline']}]" if data.get("pipeline") else "")
+    if kind == "system":
+        return str(data.get("note", ""))  # pipeline [status] line (already prefixed)
     meta = data.get("meta")
     meta = meta if isinstance(meta, dict) else {}
     text = str(data.get("text", ""))
@@ -138,7 +154,7 @@ async def _session(ctx: CommandContext, args: str) -> CommandResult:
         transcript = read_jsonl(directory / "transcript.jsonl")
     except (OSError, ValueError):
         transcript = []
-    events = [event for event in transcript if event.get("kind") in _HISTORY_KINDS]
+    events = [event for event in transcript if _history_event(event)]
     events = events[-ctx.history_limit :] if ctx.history_limit > 0 else []
     title = meta.get("title")
     state = meta.get("state")
