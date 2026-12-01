@@ -299,6 +299,7 @@ async def test_discord_turn_dispatches_pipeline(
         ),
         ({"agent": "opencode", "task_title": "s"}, "what is the status?"),
         ({"agent": "opencode", "task_title": "s"}, "make a summary of what was done"),
+        ({"agent": "opencode", "task_title": "s"}, "thanks, looks good"),
     ],
 )
 def test_inquiry_in_coding_session_is_single_run(
@@ -475,3 +476,31 @@ def test_resend_after_coding_run_without_finished_plan_is_not_a_follow_up(
     assert "previous plan" not in ad.specs[0].prompt
     assert [r["follow_up"] for r in runs] == [False, False]
     assert runs[1]["status"] == "done"
+
+
+def test_pipeline_for_opencode_follow_up_needs_change_or_substantial_text(
+    cfg: HarnessConfig, tmp_path: Path
+) -> None:
+    """In a coding-pipeline session a bare opencode route re-runs the coding
+    pipeline only for a change request or a substantial (>=60 chars),
+    non-inquiry text; short acknowledgements stay single runs."""
+    from types import SimpleNamespace
+
+    from bob_harness.gateway.pipeline_dispatch import pipeline_for
+    from bob_harness.router import Route
+
+    AtomicCounter(tmp_path / "pipeline.json").set(
+        {"kind": "coding", "runs": [{"run": 1, "kind": "coding", "status": "done", "phases": []}]}
+    )
+    session = SimpleNamespace(session_dir=tmp_path)
+    opencode = Route(agent="opencode", task_title="t", need_context=False, skill_hints=[])
+    hermes = Route(
+        agent="hermes", task_title="t", need_context=False, skill_hints=[], profile="simple"
+    )
+    assert pipeline_for(cfg, session, opencode, "thanks, looks good") is None
+    assert pipeline_for(cfg, session, opencode, "ok") is None
+    long_text = "please also wire the news feed to the backend pagination and keep the styling"
+    assert len(long_text) >= 60
+    assert pipeline_for(cfg, session, opencode, long_text) == "coding"
+    assert pipeline_for(cfg, session, opencode, "add a dark mode button") == "coding"
+    assert pipeline_for(cfg, session, hermes, long_text) is None

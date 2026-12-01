@@ -13,7 +13,8 @@ sync:
 - :func:`pipeline_for` — which pipeline (if any) a routed turn runs: the
   route's own ``pipeline`` field, or a coding follow-up in a session that
   already ran a coding pipeline (a change request whatever the router said,
-  or an opencode turn that is not a question / report-style ask).
+  or an opencode turn of >= 60 chars that is not a question / report-style
+  ask).
 - :func:`dispatch` — builds the ``(route, adapter, spec, pipeline)`` for the
   turn; pipeline runs get the raw request as prompt, the session workdir and
   (coding) the session's ``opencode`` ref.
@@ -65,6 +66,9 @@ __all__ = [
 ]
 
 _LOG = logging.getLogger("bob_harness.gateway")
+# A bare opencode route (no change-request match) re-runs the coding pipeline
+# only for a request at least this long.
+_FOLLOW_UP_MIN_CHARS = 60
 
 
 @dataclass(frozen=True)
@@ -105,8 +109,15 @@ def pipeline_for(cfg: HarnessConfig, session: Session, route: Route, text: str) 
     if not _runs_of(load_pipeline_state(session.session_dir), "coding"):
         return None
     # Follow-up in a coding-pipeline session: a change request (whatever the
-    # router said), or an opencode turn that is not a question/report ask.
-    if is_change_request(text) or (route.agent == "opencode" and not is_inquiry(text)):
+    # router said), or a substantial opencode turn that is not a
+    # question/report ask (a short "thanks, looks good" stays a single run).
+    if is_change_request(text):
+        return "coding"
+    if (
+        route.agent == "opencode"
+        and len(text.strip()) >= _FOLLOW_UP_MIN_CHARS
+        and not is_inquiry(text)
+    ):
         return "coding"
     return None
 
