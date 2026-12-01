@@ -67,6 +67,9 @@ _non_empty = _min_chars(1)
 # Harness-written / dependency paths that never count as "the agent changed the project".
 _PRUNE_DIRS = frozenset({"node_modules", ".git"})
 _IGNORED_FILES = ("docs/PLAN*", "docs/*REVIEW*", "opencode.json")
+# Kernel file timestamps come from a coarse clock that can lag time.time() by a
+# few ms, so a file written right after started_at may look older than it.
+_MTIME_SLACK_S = 2.0
 
 
 def _workdir_changed(ctx: PhaseContext, final_text: str) -> tuple[bool, str]:
@@ -81,7 +84,7 @@ def _workdir_changed(ctx: PhaseContext, final_text: str) -> tuple[bool, str]:
             if any(fnmatch(rel, pat) for pat in _IGNORED_FILES):
                 continue
             try:
-                if os.stat(full).st_mtime >= ctx.started_at:
+                if os.stat(full).st_mtime >= ctx.started_at - _MTIME_SLACK_S:
                     return True, ""
             except OSError:
                 continue
