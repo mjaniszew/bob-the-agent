@@ -315,6 +315,13 @@ class HermesAdapter:
                     if exit_code != 0:
                         tail = stderr_text[-_STDERR_TAIL_CHARS:]
                         error = f"hermes exited with code {exit_code}: {tail}"
+        except asyncio.CancelledError:
+            # Stall watchdog / consumer cancel: the inner finally already
+            # killpg'd the child; ledger it honestly, then propagate.
+            error = "cancelled by harness (stall watchdog or consumer)"
+            if stderr_task is not None and not stderr_task.done():
+                stderr_task.cancel()
+            raise
         except GeneratorExit:
             # Consumer abandoned the stream mid-chunk: the finally blocks above
             # already killed the child and wrote the ledger; re-raise so the

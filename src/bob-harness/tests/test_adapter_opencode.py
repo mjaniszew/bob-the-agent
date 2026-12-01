@@ -3,6 +3,8 @@ F11 pre-seed, NDJSON parse, failures, watchdog, ledger)."""
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import os
 import time
@@ -141,7 +143,7 @@ async def test_session_id_resume_composition(
 
     monkeypatch.setattr(base_module, "start_process", fake_start_process)
     run1 = [event async for event in adapter.run(RunSpec(prompt="go", workdir=workdir))]
-    assert [event.kind for event in run1] == ["chunk", "final"]
+    assert [event.kind for event in run1] == ["started", "chunk", "final"]
     assert run1[-1].session_ref == "ses_compose123"
     row1 = read_jsonl(tmp_path / "runs_ledger.jsonl")[-1]
     assert row1["session_ref"] == "ses_compose123"
@@ -153,7 +155,7 @@ async def test_session_id_resume_composition(
             RunSpec(prompt="go", workdir=workdir, resume_ref=session_ref)
         )
     ]
-    assert [event.kind for event in run2] == ["chunk", "final"]
+    assert [event.kind for event in run2] == ["started", "chunk", "final"]
     argv2 = list(calls[1]["argv"])
     assert argv2[argv2.index("--session") : argv2.index("--session") + 2] == [
         "--session",
@@ -309,12 +311,12 @@ async def test_ndjson_parse_recorded_fixture(
         monkeypatch, _event_stream(fixture_lines("opencode-events.jsonl"))
     )
     events = [event async for event in adapter.run(RunSpec(prompt="go", workdir=workdir))]
-    assert [event.kind for event in events] == ["tool", "chunk", "final"]
-    assert events[0].tool_name == "bash"
-    assert events[0].tool_brief == "echo THIRD_MARKER"
-    assert events[1].text == "THIRD_MARKER"
-    assert events[2].final_text == "THIRD_MARKER"
-    assert events[2].session_ref == "ses_e2e14039effe1cwxrU6lI5Tb4W"
+    assert [event.kind for event in events] == ["started", "tool", "chunk", "final"]
+    assert events[1].tool_name == "bash"
+    assert events[1].tool_brief == "echo THIRD_MARKER"
+    assert events[2].text == "THIRD_MARKER"
+    assert events[3].final_text == "THIRD_MARKER"
+    assert events[3].session_ref == "ses_e2e14039effe1cwxrU6lI5Tb4W"
 
 
 async def test_ndjson_parse_live_probe_fixture(
@@ -328,10 +330,42 @@ async def test_ndjson_parse_live_probe_fixture(
         monkeypatch, _event_stream(fixture_lines("opencode-live-probe.out"))
     )
     events = [event async for event in adapter.run(RunSpec(prompt="go", workdir=workdir))]
-    assert [event.kind for event in events] == ["chunk", "final"]
-    assert events[0].text == "PROBE_OK"
-    assert events[1].final_text == "PROBE_OK"
-    assert events[1].session_ref == "ses_e2e152e36ffe9Mn2MUCCEG6vuA"
+    assert [event.kind for event in events] == ["started", "chunk", "final"]
+    assert events[1].text == "PROBE_OK"
+    assert events[2].final_text == "PROBE_OK"
+    assert events[2].session_ref == "ses_e2e152e36ffe9Mn2MUCCEG6vuA"
+
+
+async def test_started_event_carries_session_ref_before_any_other_event(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first sessionID (on step_start) surfaces as ONE early ``started``
+    event, before any other event, so a stall-killed run still has a ref."""
+    adapter = _adapter(tmp_path)
+    install_fake_start_process(
+        monkeypatch, _event_stream(fixture_lines("opencode-events.jsonl"))
+    )
+    events = [e async for e in adapter.run(RunSpec(prompt="go", workdir=_workdir(tmp_path, "st")))]
+    assert events[0].kind == "started"
+    assert events[0].session_ref == "ses_e2e14039effe1cwxrU6lI5Tb4W"
+    assert [e.kind for e in events].count("started") == 1
+
+
+async def test_cancelled_run_kills_child_and_ledgers_error(tmp_path: Path) -> None:
+    """Stall watchdog / consumer cancel: the child is killpg'd and the ledger
+    row carries an honest ``cancelled by harness`` error."""
+    adapter = _adapter(tmp_path)
+    adapter._build_argv = lambda spec, wd: ["/bin/sleep", "30"]  # type: ignore[method-assign]
+    agen = adapter.run(RunSpec(prompt="x", workdir=_workdir(tmp_path, "cx"))).__aiter__()
+    task = asyncio.ensure_future(agen.__anext__())
+    await asyncio.sleep(0.5)
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+    row = read_jsonl(tmp_path / "runs_ledger.jsonl")[-1]
+    assert row["exit_code"] in (-15, -9)
+    assert row["error"].startswith("cancelled by harness")
 
 
 async def test_f3_garbage_line_relayed_as_system_raw(
@@ -352,7 +386,7 @@ async def test_f3_garbage_line_relayed_as_system_raw(
     )
     events = [event async for event in adapter.run(RunSpec(prompt="go", workdir=workdir))]
     kinds = [event.kind for event in events]
-    assert kinds == ["system", "chunk", "final"]
+    assert kinds == ["system", "started", "chunk", "final"]
     assert events[0].raw == "this is not json at all"
 
 
@@ -367,9 +401,10 @@ async def test_f3_unknown_type_relayed_as_system_raw(
     )
     events = [event async for event in adapter.run(RunSpec(prompt="go", workdir=workdir))]
     kinds = [event.kind for event in events]
-    assert kinds == ["system", "final"]
-    assert events[0].raw == '{"type":"mystery","sessionID":"ses_xyz"}'
-    assert events[1].session_ref == "ses_xyz"
+    assert kinds == ["started", "system", "final"]
+    assert events[0].session_ref == "ses_xyz"
+    assert events[1].raw == '{"type":"mystery","sessionID":"ses_xyz"}'
+    assert events[2].session_ref == "ses_xyz"
 
 
 async def test_tool_brief_falls_back_to_input_preview(
@@ -397,7 +432,8 @@ async def test_tool_brief_falls_back_to_input_preview(
         ),
     )
     events = [event async for event in adapter.run(RunSpec(prompt="go", workdir=workdir))]
-    tool = events[0]
+    assert events[0].kind == "started"
+    tool = events[1]
     assert tool.kind == "tool" and tool.tool_name == "bash"
     assert tool.tool_brief is not None and len(tool.tool_brief) <= 80
 
@@ -416,15 +452,15 @@ async def test_error_event_maps_to_failed_and_stops(
         monkeypatch, _event_stream(fixture_lines("opencode-failure-probe.out"))
     )
     events = [event async for event in adapter.run(RunSpec(prompt="go", workdir=workdir))]
-    assert [event.kind for event in events] == ["failed"]
+    assert [event.kind for event in events] == ["started", "failed"]
     assert (
-        events[0].error == "Unexpected server error. Check server logs for details."
+        events[-1].error == "Unexpected server error. Check server logs for details."
     )
-    assert events[0].exit_code is None
+    assert events[-1].exit_code is None
     row = read_jsonl(tmp_path / "runs_ledger.jsonl")[-1]
     assert row["agent"] == "opencode"
     assert row["argv_redacted"] == calls[0]["argv"]
-    assert row["error"] == events[0].error
+    assert row["error"] == events[-1].error
     assert "duration_s" in row and "ts" in row
 
 
@@ -449,8 +485,8 @@ async def test_failure_probe_real_stderr_reaches_failed_error(
         ),
     )
     events = [event async for event in adapter.run(RunSpec(prompt="go", workdir=workdir))]
-    assert [event.kind for event in events] == ["failed"]
-    failed = events[0]
+    assert [event.kind for event in events] == ["started", "failed"]
+    failed = events[-1]
     assert failed.error is not None
     assert failed.error.startswith(
         "Unexpected server error. Check server logs for details.: "
@@ -476,8 +512,8 @@ async def test_malformed_error_event_falls_back_to_placeholder(
         monkeypatch, _event_stream([b'{"type":"error","sessionID":"ses_z"}\n'])
     )
     events = [event async for event in adapter.run(RunSpec(prompt="go", workdir=workdir))]
-    assert [event.kind for event in events] == ["failed"]
-    assert events[0].error == "unknown opencode error"
+    assert [event.kind for event in events] == ["started", "failed"]
+    assert events[-1].error == "unknown opencode error"
 
 
 async def test_f1_nonzero_exit_maps_to_failed_with_stderr_tail(
@@ -497,7 +533,7 @@ async def test_f1_nonzero_exit_maps_to_failed_with_stderr_tail(
         ),
     )
     events = [event async for event in adapter.run(RunSpec(prompt="go", workdir=workdir))]
-    assert [event.kind for event in events] == ["chunk", "final", "failed"]
+    assert [event.kind for event in events] == ["started", "chunk", "final", "failed"]
     failed = events[-1]
     assert failed.exit_code == 1
     assert len(failed.error or "") > 500  # includes the prefix; tail alone <= 500

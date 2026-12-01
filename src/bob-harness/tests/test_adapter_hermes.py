@@ -3,6 +3,8 @@ filtering, session ids, watchdog, ledger)."""
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import os
 import sqlite3
@@ -513,6 +515,21 @@ async def test_f2_watchdog_timeout_kills_sleeping_child(tmp_path: Path) -> None:
     row = read_jsonl(tmp_path / "runs_ledger.jsonl")[-1]
     assert row["error"] == "timeout after 1s"
     assert row["exit_code"] == -15  # SIGTERM reaped the sleep immediately
+
+
+async def test_cancelled_run_kills_child_and_ledgers_error(tmp_path: Path) -> None:
+    """Stall watchdog / consumer cancel: killpg'd child + honest ledger error."""
+    adapter = _adapter(tmp_path)
+    adapter._build_argv = _pinned_sleep_argv  # type: ignore[method-assign]
+    agen = adapter.run(RunSpec(prompt="x")).__aiter__()
+    task = asyncio.ensure_future(agen.__anext__())
+    await asyncio.sleep(0.5)
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+    row = read_jsonl(tmp_path / "runs_ledger.jsonl")[-1]
+    assert row["exit_code"] in (-15, -9)
+    assert row["error"].startswith("cancelled by harness")
 
 
 async def test_f12_missing_bin_maps_to_failed(tmp_path: Path) -> None:

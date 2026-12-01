@@ -251,6 +251,16 @@ class OpencodeAdapter:
                             yield StreamEvent(kind="system", raw=line)
                             continue
                         kind = event_obj.get("type")
+                        # Session ref BEFORE the step-noise skip: the first
+                        # sessionID arrives on step_start. One early
+                        # ``started`` event lets the stall watchdog resume a
+                        # run that never reaches ``final``.
+                        event_session = event_obj.get("sessionID")
+                        if event_session and last_session is None:
+                            last_session = str(event_session)
+                            yield StreamEvent(kind="started", session_ref=last_session)
+                        elif event_session:
+                            last_session = str(event_session)
                         part = event_obj.get("part")
                         part_dict: dict = part if isinstance(part, dict) else {}
                         if kind == "step_start" or kind == "step_finish":
@@ -274,9 +284,6 @@ class OpencodeAdapter:
                         else:
                             # Unknown type: relay the full raw line (F3 family).
                             yield StreamEvent(kind="system", raw=line)
-                        event_session = event_obj.get("sessionID")
-                        if event_session:
-                            last_session = str(event_session)
                         if failure_event is not None:
                             break
                     try:
@@ -325,6 +332,13 @@ class OpencodeAdapter:
                     error = failure_event.error
                     if not error_is_exit and exit_code not in (None, 0):
                         error = f"{error}: {stderr_text}"
+        except asyncio.CancelledError:
+            # Stall watchdog / consumer cancel: the inner finally already
+            # killpg'd the child; ledger it honestly, then propagate.
+            error = "cancelled by harness (stall watchdog or consumer)"
+            if stderr_task is not None and not stderr_task.done():
+                stderr_task.cancel()
+            raise
         except GeneratorExit:
             # Consumer abandoned the stream: cleanup already ran; the ledger
             # write below happens on the unwind and yields are forbidden.

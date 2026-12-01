@@ -83,6 +83,15 @@ describe('OpenCode Template Config', () => {
     const config = JSON.parse(content);
     expect(config.agent.build.model).toBe('ollama/glm-5.3-flash:cloud');
   });
+
+  it('defines the coding-pipeline agents plan/build/code-reviewer as primary agents', () => {
+    const cfg = JSON.parse(fs.readFileSync(templatePath, 'utf-8'));
+    for (const name of ['plan', 'build', 'code-reviewer']) {
+      expect(cfg.agent[name]).toBeDefined();
+      expect(cfg.agent[name].mode).toBe('primary');
+    }
+    expect(cfg.agent['code-reviewer'].tools).toEqual({ write: false, edit: false });
+  });
 });
 
 // ============================================================
