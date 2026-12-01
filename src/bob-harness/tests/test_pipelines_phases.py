@@ -220,3 +220,20 @@ def test_follow_up_note_references_previous_plan(tmp_path):
     assert "previous plan: docs/PLAN-2.md" in out
     out = CODING_PHASES[0].render(_ctx(tmp_path, follow_up=True, suffix="-2"))
     assert "previous plan: docs/PLAN.md" in out
+
+
+def test_research_prompts_confine_scratch_files_and_scope(tmp_path):
+    """F3: gather phases write ONLY their materials file (scratch under work/,
+    no analysis/report); analyze's only deliverable is report.md."""
+    ctx = _ctx(tmp_path)
+    rd = ctx.results_dir
+    for phase, materials in zip(
+        RESEARCH_PHASES[:2], ("materials-news.md", "materials-markets.md"), strict=True
+    ):
+        out = phase.render(ctx)
+        assert f"write ONLY {rd}/{materials}" in out
+        assert f"helper scripts, raw data or downloads under {rd}/work/" in out
+        assert "Do NOT analyse" in out and "do NOT write a report" in out
+    out = RESEARCH_PHASES[2].render(ctx)
+    assert f"The ONLY final deliverable is {rd}/report.md" in out
+    assert f"scratch files (scripts, raw data) under {rd}/work/" in out

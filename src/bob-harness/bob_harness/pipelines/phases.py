@@ -253,6 +253,14 @@ CODING_PHASES: tuple[PhaseSpec, ...] = (
     ),
 )
 
+# F3: gather phases cluttered the results dir with scratch scripts / raw
+# dumps and even wrote a report — confine their output and scope.
+_GATHER_RULES = (
+    " Output rules: write ONLY {results_dir}/{materials} in {results_dir}; put any "
+    "helper scripts, raw data or downloads under {results_dir}/work/. Do NOT analyse "
+    "the material and do NOT write a report — a later phase does that."
+)
+
 RESEARCH_PHASES: tuple[PhaseSpec, ...] = (
     PhaseSpec(
         name="gather_news",
@@ -263,8 +271,9 @@ RESEARCH_PHASES: tuple[PhaseSpec, ...] = (
             "Today is {date}. Use web search to collect news published in the LAST 24 HOURS: "
             "(1) global/world, (2) Poland. For each item: headline, 1-2 sentence summary, "
             "source URL, publish time. Create the folder {results_dir} if needed and save "
-            "Markdown to {results_dir}/materials-news.md. Reply with the file path.\n\n"
-            "Context (user request):\n{request}"
+            "Markdown to {results_dir}/materials-news.md."
+            + _GATHER_RULES.replace("{materials}", "materials-news.md")
+            + " Reply with the file path.\n\nContext (user request):\n{request}"
         ),
     ),
     PhaseSpec(
@@ -277,8 +286,9 @@ RESEARCH_PHASES: tuple[PhaseSpec, ...] = (
             "global (S&P 500, Nasdaq, Dow, Nikkei 225, Hang Seng), Europe (STOXX 600, DAX, "
             "CAC 40, FTSE 100), Poland (WIG20, WIG, mWIG40, sWIG80, EUR/PLN, USD/PLN). For "
             "each: level, daily % change, notable movers, source URL. Create the folder "
-            "{results_dir} if needed and save Markdown to {results_dir}/materials-markets.md. "
-            "Reply with the file path.\n\nContext (user request):\n{request}"
+            "{results_dir} if needed and save Markdown to {results_dir}/materials-markets.md."
+            + _GATHER_RULES.replace("{materials}", "materials-markets.md")
+            + " Reply with the file path.\n\nContext (user request):\n{request}"
         ),
     ),
     PhaseSpec(
@@ -292,7 +302,9 @@ RESEARCH_PHASES: tuple[PhaseSpec, ...] = (
             "Analyse how these news can affect stock markets (global, Europe, Poland) and the "
             "Polish economy over the next 30 days: drivers, scenarios with probabilities, "
             "sectors/instruments, risks, sources. Save the final report as Markdown to "
-            "{results_dir}/report.md and reply with its path.\n\nOriginal user request:\n"
+            "{results_dir}/report.md and reply with its path. The ONLY final deliverable is "
+            "{results_dir}/report.md: put any scratch files (scripts, raw data) under "
+            "{results_dir}/work/.\n\nOriginal user request:\n"
             "{request}"
         ),
     ),
