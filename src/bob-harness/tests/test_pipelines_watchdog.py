@@ -183,3 +183,34 @@ def test_tree_probe_sees_pruned_dir_entries_without_descending(tmp_path):
     os.utime(f, (base + 20, base + 20))
     assert probe() == base + 20
     assert tree_probe(tmp_path / "missing")() is None
+
+
+def test_tree_probe_ignores_host_os_junk_and_plain_dir_mtimes(tmp_path):
+    """F2: macOS Finder/Spotlight junk in a bind-mounted workdir (and the
+    root / non-pruned dir mtimes it bumps) must not count as agent activity;
+    real files and new packages in pruned dirs still do."""
+    import os
+
+    from bob_harness.pipelines.watchdog import tree_probe
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "node_modules").mkdir()
+    old = time.time() - 1000
+    for path in (tmp_path / "src", tmp_path / "node_modules", tmp_path):
+        os.utime(path, (old, old))
+    probe = tree_probe(tmp_path, prune=lambda name: name == "node_modules")
+    base = probe()
+    for name in (".DS_Store", "._foo", "Thumbs.db", "desktop.ini"):
+        (tmp_path / name).write_text("x")
+        (tmp_path / "src" / name).write_text("x")
+    for name in (".Spotlight-V100", ".Trashes", ".fseventsd"):
+        (tmp_path / name).mkdir()
+    assert probe() == base  # junk + the root/src dir mtimes it bumped ignored
+    (tmp_path / "src" / "app.js").write_text("x")
+    after_file = probe()
+    assert after_file is not None and after_file > base
+    os.utime(tmp_path / "src" / "app.js", (old, old))
+    assert probe() == base  # dir mtime of src (bumped) is not counted
+    (tmp_path / "node_modules" / "left-pad").mkdir()  # silent npm install
+    after_pkg = probe()
+    assert after_pkg is not None and after_pkg > base

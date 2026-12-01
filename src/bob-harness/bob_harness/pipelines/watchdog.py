@@ -26,7 +26,15 @@ from pathlib import Path
 
 from bob_harness.adapters.base import StreamEvent
 
-__all__ = ["STALL_CANCEL_MSG", "Tick", "mtime_probe", "supervise_stream", "tree_probe"]
+__all__ = [
+    "HOST_JUNK_NAMES",
+    "STALL_CANCEL_MSG",
+    "Tick",
+    "is_host_junk",
+    "mtime_probe",
+    "supervise_stream",
+    "tree_probe",
+]
 
 STALL_CANCEL_MSG = "stall"
 
@@ -62,6 +70,17 @@ def mtime_probe(paths: Iterable[Path | str]) -> Callable[[], float | None]:
     return probe
 
 
+# Host OS metadata that Finder / Spotlight / Explorer drop into bind mounts.
+HOST_JUNK_NAMES = frozenset(
+    {".DS_Store", "Thumbs.db", "desktop.ini", ".Spotlight-V100", ".Trashes", ".fseventsd"}
+)
+
+
+def is_host_junk(name: str) -> bool:
+    """True for host OS junk entries (incl. AppleDouble ``._*`` files)."""
+    return name in HOST_JUNK_NAMES or name.startswith("._")
+
+
 def tree_probe(
     root: Path | str,
     *,
@@ -74,7 +93,11 @@ def tree_probe(
     Pruned dirs (``node_modules``, dot-dirs ...) are stat-ed but never
     descended into: a new package dir still bumps ``node_modules``' own mtime,
     so a silent ``npm install`` counts as activity while the walk stays cheap.
-    At most ``max_entries`` entries down to ``max_depth`` levels are stat-ed.
+    Otherwise only FILE mtimes count: host OS junk (``.DS_Store`` & co., see
+    :data:`HOST_JUNK_NAMES`) is skipped, and the root / non-pruned dir mtimes
+    it would bump are ignored, so Finder on a bind mount never resets the
+    stall timer (F2). At most ``max_entries`` entries down to ``max_depth``
+    levels are stat-ed. ``None`` when ``root`` is missing or nothing counts.
     """
     base = Path(root)
 
@@ -82,9 +105,7 @@ def tree_probe(
         newest: float | None = None
         seen = 0
         stack: list[tuple[str, int]] = [(str(base), 0)]
-        try:
-            newest = os.stat(base).st_mtime
-        except OSError:
+        if not base.is_dir():
             return None
         while stack and seen < max_entries:
             path, depth = stack.pop()
@@ -97,14 +118,17 @@ def tree_probe(
                     seen += 1
                     if seen > max_entries:
                         break
+                    if is_host_junk(entry.name):
+                        continue
                     try:
                         mtime = entry.stat(follow_symlinks=False).st_mtime
                         is_dir = entry.is_dir(follow_symlinks=False)
                     except OSError:
                         continue
-                    if newest is None or mtime > newest:
+                    pruned = is_dir and prune(entry.name)
+                    if (not is_dir or pruned) and (newest is None or mtime > newest):
                         newest = mtime
-                    if is_dir and depth + 1 < max_depth and not prune(entry.name):
+                    if is_dir and not pruned and depth + 1 < max_depth:
                         stack.append((entry.path, depth + 1))
         return newest
 
