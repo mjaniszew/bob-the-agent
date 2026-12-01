@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import time
 from pathlib import Path
 
 from bob_harness.adapters.base import RunSpec, StreamEvent
 from bob_harness.persist import read_jsonl
 from bob_harness.pipelines.runner import PipelineRunner, load_pipeline_state, results_dir_for
+from tests.adapters_conftest import FakeProc, fixture_lines, opencode_ndjson
 
 
 class PhaseAdapter:
@@ -135,6 +137,97 @@ async def test_reasoning_leak_is_sanitised_before_artifacts_and_no_issues(cfg, t
     clean = "Tests and lint confirmed passing.\nAll good.\n\nNO_ISSUES"
     assert (tmp_path / "w" / "docs" / "CODE_REVIEW.md").read_text() == clean
     assert (tmp_path / "s" / "pipeline" / "run1-review_code.md").read_text() == clean
+    assert (tmp_path / "w" / "docs" / "PLAN.md").read_text() == PLAN.strip()
+    phases = load_pipeline_state(tmp_path / "s")["runs"][-1]["phases"]
+    assert phases[-1] == {**phases[-1], "name": "fix", "status": "skipped"}
+
+
+class NdjsonOpencode:
+    """Real OpencodeAdapter replaying per-role opencode NDJSON (F5): the
+    child spawn is replaced by a FakeProc fed from ``streams[spec.agent]``."""
+
+    def __init__(self, tmp_path, streams, on_run=None):
+        from bob_harness.adapters.opencode import OpencodeAdapter
+        from bob_harness.config import OpencodeAgentsConfig
+
+        self.specs: list[RunSpec] = []
+        outer = self
+
+        class _Adapter(OpencodeAdapter):
+            async def _spawn(self, argv, workdir, env):
+                spec = outer.specs[-1]
+                if on_run:
+                    on_run(spec)
+                return FakeProc(list(streams[spec.agent]))
+
+        sub = OpencodeAgentsConfig(
+            bin="opencode",
+            default_model=None,
+            default_agent="build",
+            timeout_s=60,
+            workdir_root=str(tmp_path),
+            auto_approve=True,
+        )
+        self._adapter = _Adapter(sub, persist_dir=tmp_path / "ledger")
+
+    async def run(self, spec):
+        self.specs.append(spec)
+        async for event in self._adapter.run(spec):
+            yield event
+
+
+async def test_opencode_multistep_final_answer_drives_artifacts_and_no_issues(cfg, tmp_path):
+    """F5: opencode glues every step's narration into final_text; the runner
+    uses the adapter's isolated final answer, so the review artifact is just
+    the verdict, NO_ISSUES is detected (fix skipped) and PLAN.md holds only
+    the plan from the last message."""
+    streams = {
+        "plan": opencode_ndjson(
+            [
+                [("text", "Let me inspect the repo first."), ("tool", "ls")],
+                [("text", "Checking the package manifest:"), ("tool", "cat package.json")],
+                [("text", PLAN)],
+            ]
+        ),
+        "code-reviewer": fixture_lines("opencode-multistep-review.jsonl"),
+        "build": opencode_ndjson(
+            [[("text", "Implementing."), ("tool", "touch x")], [("text", "done")]]
+        ),
+    }
+    ad = NdjsonOpencode(tmp_path, streams, on_run=_touch)
+    (tmp_path / "s").mkdir()
+    events = [e async for e in _runner(cfg, tmp_path, "coding", ad, {}).run(RunSpec(prompt="REQ"))]
+    assert [s.agent for s in ad.specs] == ["plan", "code-reviewer", "build", "code-reviewer"]
+    assert (tmp_path / "w" / "docs" / "CODE_REVIEW.md").read_text() == "NO_ISSUES"
+    assert (tmp_path / "s" / "pipeline" / "run1-review_code.md").read_text() == "NO_ISSUES"
+    assert (tmp_path / "w" / "docs" / "PLAN.md").read_text() == PLAN.strip()
+    assert (tmp_path / "s" / "pipeline" / "run1-implement.md").read_text() == "done"
+    phases = load_pipeline_state(tmp_path / "s")["runs"][-1]["phases"]
+    assert phases[-1] == {**phases[-1], "name": "fix", "status": "skipped"}
+    summary = events[-1].final_text
+    assert events[-1].kind == "final"
+    assert summary.endswith("Last phase output:\nNO_ISSUES")
+    assert "Let me verify" not in summary
+
+
+async def test_final_answer_is_cleaned_and_falls_back_to_final_text(cfg, tmp_path):
+    """F5 fallback: an empty/absent final_answer falls back to the cleaned
+    final_text; a present one is passed through clean_agent_text too."""
+
+    class Answering(PhaseAdapter):
+        async def run(self, spec):
+            async for event in super().run(spec):
+                if event.kind == "final" and spec.agent == "code-reviewer":
+                    event = dataclasses.replace(event, final_answer="scratch</think>NO_ISSUES")
+                yield event
+
+    ad = Answering(
+        {"plan": PLAN, "code-reviewer": "narration\n\nNO_ISSUES?", "build": "done"},
+        on_run=_touch,
+    )
+    (tmp_path / "s").mkdir()
+    _ = [e async for e in _runner(cfg, tmp_path, "coding", ad, {}).run(RunSpec(prompt="REQ"))]
+    assert (tmp_path / "w" / "docs" / "CODE_REVIEW.md").read_text() == "NO_ISSUES"
     assert (tmp_path / "w" / "docs" / "PLAN.md").read_text() == PLAN.strip()
     phases = load_pipeline_state(tmp_path / "s")["runs"][-1]["phases"]
     assert phases[-1] == {**phases[-1], "name": "fix", "status": "skipped"}

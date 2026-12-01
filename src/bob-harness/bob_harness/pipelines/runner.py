@@ -374,7 +374,12 @@ class PipelineRunner:
                     elif item.kind == "final":
                         # F4: strip leaked inline reasoning before validation,
                         # artifacts, NO_ISSUES detection and later phases.
-                        text = clean_agent_text(item.final_text)
+                        # F5: prefer the adapter's isolated final answer
+                        # (opencode: text after the last tool call) over the
+                        # whole narrated transcript; fall back when absent.
+                        text = clean_agent_text(item.final_answer) or clean_agent_text(
+                            item.final_text
+                        )
                     elif item.kind == "failed":
                         error = item.error or "unknown error"
             except Exception as exc:  # noqa: BLE001 — an adapter bug is a failed attempt
