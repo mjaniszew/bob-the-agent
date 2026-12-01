@@ -52,7 +52,15 @@ class UiSessionStore:
         ):
             return {}  # credentials changed (or foreign file): every session dropped
         sessions = data.get("sessions")
-        return sessions if isinstance(sessions, dict) else {}
+        if not isinstance(sessions, dict):
+            return {}
+        # A hand-edited/tampered file must never crash validate/_prune: keep
+        # only dict entries with a numeric (non-bool) ``exp``.
+        return {
+            k: v for k, v in sessions.items()
+            if isinstance(k, str) and isinstance(v, dict)
+            and isinstance(v.get("exp"), (int, float)) and not isinstance(v.get("exp"), bool)
+        }
 
     def _save(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)

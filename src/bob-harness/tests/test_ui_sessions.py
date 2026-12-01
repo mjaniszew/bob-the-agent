@@ -71,3 +71,22 @@ def test_corrupt_file_starts_empty(tmp_path):
     path.parent.mkdir(parents=True)
     path.write_text("{not json")
     assert _store(tmp_path).validate("anything") is False  # no crash
+
+
+def test_malformed_entries_are_ignored(tmp_path):
+    good = _store(tmp_path).issue("admin")
+    path = tmp_path / "state" / "ui_sessions.json"
+    data = json.loads(path.read_text())
+    data["sessions"].update({
+        "a": "not-a-dict",
+        "b": {"user": "x"},
+        "c": {"user": "x", "exp": "soon"},
+        "d": None,
+        "e": {"user": "x", "exp": True},
+        "f": [1, 2],
+    })
+    path.write_text(json.dumps(data))
+    store = _store(tmp_path)
+    assert store.validate(good) is True
+    store.issue("admin")  # _prune must not crash on what the file held
+    assert set(store._sessions) & {"a", "b", "c", "d", "e", "f"} == set()
