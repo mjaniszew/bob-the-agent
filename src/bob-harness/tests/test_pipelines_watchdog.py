@@ -214,3 +214,46 @@ def test_tree_probe_ignores_host_os_junk_and_plain_dir_mtimes(tmp_path):
     (tmp_path / "node_modules" / "left-pad").mkdir()  # silent npm install
     after_pkg = probe()
     assert after_pkg is not None and after_pkg > base
+
+
+async def test_probe_runs_off_the_event_loop_thread():
+    """Probes stat the filesystem (tree walk): initial + per-tick calls must
+    run in a worker thread, never block the loop."""
+    import threading
+
+    loop_thread = threading.get_ident()
+    threads: list[int] = []
+
+    def probe():
+        threads.append(threading.get_ident())
+
+    out = [
+        x
+        async for x in supervise_stream(
+            _gen([], hang=True), stall_timeout_s=0.3, tick_s=0.05, probe=probe
+        )
+    ]
+    assert out[-1].kind == "failed"
+    assert len(threads) >= 2  # initial + at least one tick
+    assert loop_thread not in threads
+
+
+async def test_probe_skipped_until_idle_reaches_tick():
+    """No probe while the stream is not idle for a full tick (fake clock that
+    never advances: idle stays 0), only the initial baseline probe."""
+    calls: list[int] = []
+
+    def probe():
+        calls.append(1)
+
+    stream = supervise_stream(
+        _gen([], hang=True), stall_timeout_s=60, tick_s=0.02, probe=probe, clock=lambda: 0.0
+    )
+    ticks = 0
+    async for item in stream:
+        assert isinstance(item, Tick)
+        ticks += 1
+        if ticks == 5:
+            break
+    await stream.aclose()
+    assert calls == [1]

@@ -12,6 +12,8 @@ interrupted, and only afterwards yields the terminal ``failed`` event.
 Liveness = any event from the stream, or (optional ``probe``) a change of the
 newest mtime it reports. Hermes prints nothing until a run ends, so hermes
 phases pass a probe over the profile's logs / sessions / state.db files.
+Probes run in a worker thread (``asyncio.to_thread``) and only once the stream
+has been idle for at least ``tick_s``.
 """
 
 from __future__ import annotations
@@ -158,7 +160,8 @@ async def supervise_stream(
     activity (the stream is cancelled once with ``msg="stall"`` and reaped)."""
     it = stream.__aiter__()
     last = clock()
-    last_probe = probe() if probe is not None else None
+    # Probes stat the filesystem (tree walks): always off the loop thread.
+    last_probe = await asyncio.to_thread(probe) if probe is not None else None
     pending: asyncio.Future | None = None
     cancel_sent = False
     cancel_msg: str | None = None
@@ -176,8 +179,10 @@ async def supervise_stream(
                 last = clock()
                 yield event
                 continue
-            if probe is not None:
-                seen = probe()
+            # Probe only once the stream has been quiet for a full tick
+            # (skipped while events keep arriving).
+            if probe is not None and clock() - last >= tick_s:
+                seen = await asyncio.to_thread(probe)
                 if seen is not None and seen != last_probe:
                     last_probe, last = seen, clock()
             idle = clock() - last
