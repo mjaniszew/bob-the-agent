@@ -66,7 +66,7 @@ import re
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 from pydantic.fields import FieldInfo
 from pydantic_settings import (
     BaseSettings,
@@ -265,6 +265,9 @@ _FLAT_ENV_BINDINGS: tuple[tuple[str, str], ...] = (
     ("BOB_HARNESS_PIPELINES_STALL_TIMEOUT_S", "pipelines.stall_timeout_s"),
     ("BOB_HARNESS_PIPELINES_PHASE_RETRIES", "pipelines.phase_retries"),
     ("BOB_HARNESS_PIPELINES_RESULTS_ROOT", "pipelines.results_root"),
+    # task 25: web UI login credentials.
+    ("BOB_HARNESS_UI_USERNAME", "ui.username"),
+    ("BOB_HARNESS_UI_PASSWORD", "ui.password"),
 )
 
 # Flat env bindings carrying booleans: their raw string values are cast in
@@ -752,6 +755,16 @@ class PipelinesConfig(BaseModel):
     results_root: str = "/app/results"
 
 
+class UiAuthConfig(BaseModel):
+    """Web UI login (task 25). ``password`` None = UI login disabled (the
+    gateway serves a 'not configured' login page). Never echoed anywhere."""
+
+    model_config = ConfigDict(extra="forbid", validate_assignment=False)
+
+    username: str = "admin"
+    password: SecretStr | None = None
+
+
 class HarnessConfig(BaseSettings):
     """Top-level harness configuration (ARCHITECTURE.md section 4).
 
@@ -796,6 +809,8 @@ class HarnessConfig(BaseSettings):
     # test-long-running-tasks D2. Defaulted: the volume config.yaml is
     # template-copy-once (bootstrap.sh) so existing volumes have no key.
     pipelines: PipelinesConfig = Field(default_factory=PipelinesConfig)
+    # task 25: web UI login; defaulted (the volume config.yaml is copy-once).
+    ui: UiAuthConfig = Field(default_factory=UiAuthConfig)
 
     @model_validator(mode="after")
     def _require_api_key(self) -> HarnessConfig:

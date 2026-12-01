@@ -431,3 +431,27 @@ def test_pipelines_phase_retries_zero_is_allowed(
 ) -> None:
     monkeypatch.setenv("BOB_HARNESS_PIPELINES_PHASE_RETRIES", "0")
     assert load_config().pipelines.phase_retries == 0
+
+
+def test_ui_auth_defaults(tmp_volume: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("BOB_HARNESS_UI_USERNAME", raising=False)
+    monkeypatch.delenv("BOB_HARNESS_UI_PASSWORD", raising=False)
+    cfg = load_config()
+    assert cfg.ui.username == "admin"
+    assert cfg.ui.password is None
+
+
+def test_ui_auth_from_env(tmp_volume: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BOB_HARNESS_UI_USERNAME", "bob")
+    monkeypatch.setenv("BOB_HARNESS_UI_PASSWORD", "s3cret-Pw")
+    cfg = load_config()
+    assert cfg.ui.username == "bob"
+    assert cfg.ui.password.get_secret_value() == "s3cret-Pw"
+    assert "s3cret-Pw" not in repr(cfg) and "s3cret-Pw" not in str(cfg.model_dump())
+
+
+def test_ui_password_empty_means_unset(
+    tmp_volume: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BOB_HARNESS_UI_PASSWORD", "")
+    assert load_config().ui.password is None
