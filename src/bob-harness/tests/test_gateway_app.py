@@ -196,10 +196,13 @@ def test_auth_matrix(tmp_volume: Path, cfg: HarnessConfig) -> None:
         okay = client.get("/api/sessions", headers=HEADERS)
         assert okay.status_code == 200
         assert okay.json() == []
-        # The page shell renders for ANY caller (the inline JS drives login).
-        page = client.get("/", headers={"X-API-Key": "wrong-key"})
-        assert page.status_code == 200
-        assert page.headers["content-type"].startswith("text/html")
+        # Task 25: the chat page is auth-only; a wrong key is sent to /login.
+        page = client.get("/", headers={"X-API-Key": "wrong-key"}, follow_redirects=False)
+        assert page.status_code == 303
+        assert page.headers["location"] == "/login"
+        okay_page = client.get("/", headers=HEADERS, follow_redirects=False)
+        assert okay_page.status_code == 200
+        assert okay_page.headers["content-type"].startswith("text/html")
 
 
 def test_login_cookie_flow(tmp_volume: Path, cfg: HarnessConfig) -> None:

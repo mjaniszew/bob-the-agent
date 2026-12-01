@@ -635,9 +635,11 @@ def test_screenshot_ready_e2e(tmp_volume: Path, cfg: HarnessConfig) -> None:
     capture commands are documented in docs/taking-ux-captures.md."""
     from bob_harness.gateway.ui import PAGE
 
-    # login: key-for-cookie exchange (D6) — prompt-driven, cookie only.
-    assert "/api/login" in PAGE
-    assert "sessionStorage" in PAGE
+    # login lives on GET /login (task 25): the chat page never prompts for
+    # the key, sends any 401 to /login and carries the log-out button.
+    assert "/api/logout" in PAGE
+    assert 'window.location.assign("/login")' in PAGE
+    assert "window.prompt" not in PAGE
     # chat: form + log.
     assert 'id="chat-form"' in PAGE
     assert 'id="chatlog"' in PAGE

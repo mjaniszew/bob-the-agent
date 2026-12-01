@@ -4,13 +4,19 @@
 :func:`create_app(cfg, bus, manager, *, router_brain=None, adapters=None,
 test_limiter=None, taskloop_=None, scheduler_=None, commands_=None)` wires:
 
-- **Auth (D6/5.2)** — ``X-API-Key`` (``hmac.compare_digest`` against
-  ``cfg.api_key``; ``401`` + ``WWW-Authenticate: APIKey``) AND a signed
-  ``bob_harness_session`` HttpOnly cookie exchanged once via ``POST /api/login``
-  (value = ``HMAC-SHA256(api_key, "harness-session-v1")`` hex, derived once per
-  process and cached; never carries the raw key; no client nonce storage — a
-  documented PoC simplification). ``GET /`` always renders the static page; the
-  page's inline JS asks for the key and performs the exchange.
+- **Auth (D6/5.2, task 25)** — ``X-API-Key`` (``hmac.compare_digest``
+  against ``cfg.api_key``; ``401`` + ``WWW-Authenticate: APIKey``) OR a
+  ``bob_harness_session`` HttpOnly cookie issued by ``POST /api/login``. The
+  browser logs in on ``GET /login`` with the username/password from
+  ``BOB_HARNESS_UI_USERNAME`` / ``BOB_HARNESS_UI_PASSWORD`` (automation may
+  still send ``{"api_key": ...}``). The cookie is an opaque random token
+  (``secrets.token_urlsafe(32)``) with no relation to any secret; the server
+  keeps only ``sha256(token)`` in ``<data_dir>/state/ui_sessions.json``
+  (:class:`~bob_harness.gateway.ui_sessions.UiSessionStore`), scoped by a
+  server-side credential fingerprint so a credential change drops every
+  session. ``POST /api/logout`` revokes the token. The password is only
+  ever compared (constant time) and never echoed, logged or sent anywhere.
+  ``GET /`` redirects unauthenticated callers to ``/login`` (303).
 - **404-not-403 (5.3)** — every id-bearing route validates the id against the
   generic ``^[a-zA-Z0-9-_]{1,64}$`` guard (a superset of the 8-char base32
   alphabet) BEFORE any lookup; guard misses and unknown sessions both return
@@ -68,7 +74,7 @@ from pathlib import Path
 
 import yaml
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, Security
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, ValidationError
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -96,7 +102,9 @@ from bob_harness.gateway.pipeline_dispatch import (
     route_line as format_route_line,
 )
 from bob_harness.gateway.reply_format import with_split
+from bob_harness.gateway.login_page import render_login_page
 from bob_harness.gateway.ui import render_page
+from bob_harness.gateway.ui_sessions import UiSessionStore
 from bob_harness.memory import MemoryEngine
 from bob_harness.persist import read_jsonl
 from bob_harness.pipelines import load_pipeline_state
@@ -124,7 +132,6 @@ _ID_GUARD = re.compile(r"^[a-zA-Z0-9-_]{1,64}$")
 _JOB_ID_GUARD = re.compile(r"^[A-Z2-7]{8}$")
 
 _COOKIE_NAME = "bob_harness_session"
-_COOKIE_MESSAGE = b"harness-session-v1"
 _COOKIE_MAX_AGE_S = 30 * 24 * 60 * 60  # 30 days (D6)
 _LOGIN_FAILURE = "invalid or missing API key"
 _TITLE_MAX = 80
@@ -148,19 +155,6 @@ _TASK_STATE_BADGES: dict[str, str] = {
 }
 
 _HTMX_STATIC = Path(__file__).resolve().parent / "static" / "htmx.min.js"
-
-_session_cookie_cache: dict[str, str] = {}
-
-
-def _session_cookie_value(api_key: str) -> str:
-    """The signed cookie value: ``HMAC-SHA256(api_key, "harness-session-v1")``,
-    derived once per process and cached; NEVER the raw key."""
-    value = _session_cookie_cache.get(api_key)
-    if value is None:
-        value = hmac.new(api_key.encode("utf-8"), _COOKIE_MESSAGE, "sha256").hexdigest()
-        _session_cookie_cache[api_key] = value
-    return value
-
 
 def _unauthorized() -> HTTPException:
     return HTTPException(
@@ -302,7 +296,18 @@ def create_app(
     limiter = test_limiter if test_limiter is not None else Limiter(key_func=get_remote_address)
     brain = router_brain if router_brain is not None else RouterBrain(cfg, bus=bus)
     api_key = cfg.api_key
-    cookie_value = _session_cookie_value(api_key)
+    ui_user = cfg.ui.username
+    ui_password = cfg.ui.password.get_secret_value() if cfg.ui.password else None
+    fingerprint = hmac.new(
+        api_key.encode("utf-8"),
+        b"ui-cred-v1|" + ui_user.encode("utf-8") + b"|" + (ui_password or "").encode("utf-8"),
+        "sha256",
+    ).hexdigest()  # server-side only: scopes the session store, never sent anywhere
+    ui_sessions = UiSessionStore(
+        Path(cfg.storage.data_dir) / "state" / "ui_sessions.json",
+        fingerprint=fingerprint,
+        ttl_s=_COOKIE_MAX_AGE_S,
+    )
     task_store = TaskStore(cfg)
     commands = commands_ if commands_ is not None else default_registry()
 
@@ -323,16 +328,19 @@ def create_app(
         if key is None or not hmac.compare_digest(key, api_key):
             raise _unauthorized()
 
+    def _is_authenticated(request: Request) -> bool:
+        """Valid ``X-API-Key`` header OR a live server-side UI session cookie."""
+        key = request.headers.get("X-API-Key")
+        if key is not None and hmac.compare_digest(key.encode("utf-8"), api_key.encode("utf-8")):
+            return True
+        return ui_sessions.validate(request.cookies.get(_COOKIE_NAME))
+
     async def require_auth(
         request: Request, key: str | None = Security(api_key_header)
     ) -> None:
-        """Route auth: valid ``X-API-Key`` header OR valid signed cookie."""
-        if key is not None and hmac.compare_digest(key, api_key):
-            return
-        cookie = request.cookies.get(_COOKIE_NAME)
-        if cookie is not None and hmac.compare_digest(cookie, cookie_value):
-            return
-        raise _unauthorized()
+        """Route auth: valid ``X-API-Key`` header OR valid session cookie."""
+        if not _is_authenticated(request):
+            raise _unauthorized()
 
     def _resolve_adapter(agent: str) -> AgentRun:
         """Adapter for ``agent`` (mapping / factory / registry), cached per app."""
@@ -495,11 +503,21 @@ def create_app(
         return {"ok": True}
 
     @app.get("/")
-    async def index() -> Response:
-        """The UI page. Served to ANY caller (cookie/key/none — the fall-through
-        case carries the ``?auth=1`` prompt in-page): the page's inline JS does
-        the key-for-cookie exchange via ``POST /api/login`` (D6)."""
+    async def index(request: Request) -> Response:
+        """The chat page, served ONLY to authenticated callers (session cookie
+        or ``X-API-Key``); everyone else is redirected (303) to ``/login``."""
+        if not _is_authenticated(request):
+            return RedirectResponse("/login", status_code=303)
         return render_page()
+
+    @app.get("/login")
+    async def login_page(request: Request) -> Response:
+        """The username/password login page (task 25); an authenticated caller
+        goes straight to ``/``. With no ``BOB_HARNESS_UI_PASSWORD`` the page
+        says login is not configured."""
+        if _is_authenticated(request):
+            return RedirectResponse("/", status_code=303)
+        return render_login_page(configured=ui_password is not None)
 
     @app.get("/static/htmx.min.js")
     async def htmx_static() -> FileResponse:
@@ -509,11 +527,15 @@ def create_app(
     @app.post("/api/login")
     @limiter.limit(lambda: f"{cfg.rate_limit.per_minute}/minute")
     async def login(request: Request) -> Response:
-        """Exchange the API key (JSON ``{"api_key": ...}`` or a form field) for
-        the signed HttpOnly cookie (30-day max-age, samesite=lax); constant-time
-        compare; mismatch -> 401 + ``WWW-Authenticate: APIKey``. Rate-limited as
-        a write."""
-        key: object | None = None
+        """Issue the HttpOnly session cookie (an opaque random token, 30-day
+        max-age, samesite=lax) for either ``{username, password}`` (the web UI
+        login page; ``503`` when no UI password is configured, ``401`` without
+        ``WWW-Authenticate`` on mismatch) or ``{"api_key": ...}`` (automation;
+        ``401`` + ``WWW-Authenticate: APIKey`` on mismatch). JSON or form body,
+        parsed manually (no pydantic body model, so no 422 input echo);
+        constant-time compares; submitted values are never logged or echoed.
+        Rate-limited as a write."""
+        data: Mapping[str, object] = {}
         content_type = request.headers.get("content-type", "").lower()
         if content_type.startswith("application/json"):
             body = await request.body()
@@ -521,23 +543,54 @@ def create_app(
                 parsed = json.loads(body) if body else {}
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail="invalid JSON body") from exc
-            key = parsed.get("api_key") if isinstance(parsed, dict) else None
+            data = parsed if isinstance(parsed, dict) else {}
         elif content_type.startswith("application/x-www-form-urlencoded"):
-            form = await request.form()
-            key = form.get("api_key")
+            data = await request.form()
         else:
             raise HTTPException(status_code=415, detail="use JSON or form-encoded login")
-        if not isinstance(key, str) or not hmac.compare_digest(key, api_key):
-            raise _unauthorized()
+        if "username" in data or "password" in data:
+            if ui_password is None:
+                raise HTTPException(status_code=503, detail="web UI login is not configured")
+            # Both compares always run (no short-circuit timing hint).
+            user_ok = hmac.compare_digest(
+                str(data.get("username", "")).encode("utf-8"), ui_user.encode("utf-8")
+            )
+            pass_ok = hmac.compare_digest(
+                str(data.get("password", "")).encode("utf-8"), ui_password.encode("utf-8")
+            )
+            if not (user_ok and pass_ok):
+                raise HTTPException(status_code=401, detail="invalid username or password")
+        else:
+            key = data.get("api_key")
+            if not isinstance(key, str) or not hmac.compare_digest(
+                key.encode("utf-8"), api_key.encode("utf-8")
+            ):
+                raise _unauthorized()
+        try:
+            token = ui_sessions.issue(ui_user)
+        except OSError as exc:
+            raise _storage_failure() from exc
         response = JSONResponse({"ok": True})
         response.set_cookie(
             _COOKIE_NAME,
-            cookie_value,
+            token,
             max_age=_COOKIE_MAX_AGE_S,
             httponly=True,
             samesite="lax",
             path="/",
         )
+        return response
+
+    @app.post("/api/logout")
+    async def logout(request: Request) -> Response:
+        """Revoke the caller's server-side UI session (if any) and clear the
+        cookie. No auth, idempotent."""
+        try:
+            ui_sessions.revoke(request.cookies.get(_COOKIE_NAME))
+        except OSError as exc:
+            raise _storage_failure() from exc
+        response = JSONResponse({"ok": True})
+        response.delete_cookie(_COOKIE_NAME, path="/", httponly=True, samesite="lax")
         return response
 
     # ------------------------------------------------------------------

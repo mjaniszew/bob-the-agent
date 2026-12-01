@@ -41,6 +41,15 @@ def test_page_zero_external_urls() -> None:
         assert needle not in PAGE, f"external reference found: {needle}"
 
 
+def test_login_page_zero_external_urls() -> None:
+    from bob_harness.gateway.login_page import LOGIN_PAGE
+
+    for needle in ("src=\"http", "href=\"http", "unpkg", "jsdelivr", "cdn", "http://", "https://"):
+        assert needle not in LOGIN_PAGE, f"external reference found: {needle}"
+    for banned in ("localStorage", "sessionStorage", "innerHTML", "window.prompt"):
+        assert banned not in LOGIN_PAGE, f"login page must not use {banned}"
+
+
 def test_banner_semantics() -> None:
     # banner div + the JS branch that raises it (>= 2 occurrences, row 13)
     assert PAGE.count("fallback") >= 2

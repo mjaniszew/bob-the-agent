@@ -1,0 +1,168 @@
+"""Task 25: web UI login page (username/password from env) replaces the
+window.prompt API-key popup; the password never leaves the server."""
+from __future__ import annotations
+
+import base64
+import json
+import logging
+
+from fastapi.testclient import TestClient
+
+from bob_harness.config import load_config
+from tests.conftest import UI_PASSWORD, UI_USER
+from tests.test_gateway_app import API_KEY, make_app
+
+COOKIE = "bob_harness_session"
+
+
+def _client(cfg):
+    app, *_ = make_app(cfg)
+    return TestClient(app, follow_redirects=False)
+
+
+def _login(client):
+    return client.post("/api/login", json={"username": UI_USER, "password": UI_PASSWORD})
+
+
+def test_root_redirects_to_login_when_unauthenticated(tmp_volume, cfg):
+    with _client(cfg) as client:
+        r = client.get("/")
+        assert r.status_code == 303 and r.headers["location"] == "/login"
+
+
+def test_login_page_has_user_and_password_fields(tmp_volume, cfg):
+    with _client(cfg) as client:
+        r = client.get("/login")
+        assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
+        assert 'name="username"' in r.text and 'type="password"' in r.text
+        assert "window.prompt" not in r.text
+        assert "www-authenticate" not in r.headers  # never a browser auth popup
+
+
+def test_credential_login_opens_chat(tmp_volume, cfg):
+    with _client(cfg) as client:
+        r = _login(client)
+        assert r.status_code == 200 and r.json() == {"ok": True}
+        sc = r.headers["set-cookie"].lower()
+        assert "httponly" in sc and "samesite=lax" in sc and "path=/" in sc
+        page = client.get("/")
+        assert page.status_code == 200 and 'id="chat-form"' in page.text
+        assert client.get("/api/sessions").status_code == 200
+        assert client.get("/login").headers.get("location") == "/"
+
+
+def test_credential_login_form_encoded(tmp_volume, cfg):
+    with _client(cfg) as client:
+        r = client.post("/api/login", data={"username": UI_USER, "password": UI_PASSWORD})
+        assert r.status_code == 200
+
+
+def test_wrong_credentials_rejected(tmp_volume, cfg):
+    with _client(cfg) as client:
+        for body in ({"username": UI_USER, "password": "nope"},
+                     {"username": "eve", "password": UI_PASSWORD},
+                     {"username": UI_USER}, {"password": UI_PASSWORD}, {}):
+            assert client.post("/api/login", json=body).status_code == 401, body
+        assert client.cookies.get(COOKIE) is None
+        assert client.get("/").status_code == 303
+
+
+def test_api_key_login_still_works_for_automation(tmp_volume, cfg):
+    with _client(cfg) as client:
+        assert client.post("/api/login", json={"api_key": API_KEY}).status_code == 200
+        assert client.get("/").status_code == 200
+
+
+def test_x_api_key_header_still_opens_page(tmp_volume, cfg):
+    with _client(cfg) as client:
+        assert client.get("/", headers={"X-API-Key": API_KEY}).status_code == 200
+
+
+def test_unconfigured_password_disables_ui_login(tmp_volume, monkeypatch):
+    monkeypatch.delenv("BOB_HARNESS_UI_PASSWORD")
+    with _client(load_config()) as client:
+        page = client.get("/login")
+        assert page.status_code == 200 and "BOB_HARNESS_UI_PASSWORD" in page.text
+        assert client.post("/api/login", json={"username": "admin", "password": ""}).status_code == 503
+
+
+def test_password_change_invalidates_sessions(tmp_volume, monkeypatch, cfg):
+    with _client(cfg) as client:
+        _login(client)
+        old = client.cookies.get(COOKIE)
+    monkeypatch.setenv("BOB_HARNESS_UI_PASSWORD", "rotated-pass")
+    with _client(load_config()) as client:
+        client.cookies.set(COOKIE, old)
+        assert client.get("/").status_code == 303
+
+
+def test_session_survives_gateway_restart(tmp_volume, cfg):
+    with _client(cfg) as client:
+        _login(client)
+        token = client.cookies.get(COOKIE)
+    with _client(load_config()) as client:
+        client.cookies.set(COOKIE, token)
+        assert client.get("/").status_code == 200
+
+
+def test_logout_revokes_server_side(tmp_volume, cfg):
+    with _client(cfg) as client:
+        _login(client)
+        token = client.cookies.get(COOKIE)
+        r = client.post("/api/logout")
+        assert r.status_code == 200
+        sc = r.headers["set-cookie"].lower()
+        assert "max-age=0" in sc or 'bob_harness_session=""' in sc
+        client.cookies.set(COOKIE, token)  # replaying the old cookie must fail
+        assert client.get("/").status_code == 303
+
+
+def test_cookie_is_opaque_random(tmp_volume, cfg):
+    with _client(cfg) as a, _client(cfg) as b:
+        _login(a)
+        _login(b)
+        ta, tb = a.cookies.get(COOKIE), b.cookies.get(COOKIE)
+    assert ta != tb and len(ta) >= 43
+    assert "." not in ta  # not a JWT (header.payload.signature)
+    for secret in (UI_PASSWORD, API_KEY):
+        assert secret not in ta
+        decoded = base64.urlsafe_b64decode(ta + "=" * (-len(ta) % 4))
+        assert secret.encode() not in decoded
+
+
+def test_password_never_in_any_response(tmp_volume, cfg):
+    """Sweep every route (bodies + headers incl. Set-Cookie) across a full
+    flow, including failures and harness commands."""
+    seen: list[str] = []
+
+    def grab(r):
+        seen.append(r.text)
+        seen.append(json.dumps(dict(r.headers)))
+        return r
+
+    with _client(cfg) as client:
+        grab(client.get("/"))
+        grab(client.get("/login"))
+        grab(client.post("/api/login", json={"username": UI_USER, "password": "wrong"}))
+        grab(client.post("/api/login", content=b"{bad json", headers={"content-type": "application/json"}))
+        grab(client.post("/api/login", content=b"x", headers={"content-type": "text/plain"}))
+        grab(_login(client))
+        grab(client.get("/"))
+        grab(client.get("/login"))
+        for cmd in ("/status", "/help", "/sessions"):
+            grab(client.post("/api/chat", json={"text": cmd}))
+        for path in ("/api/sessions", "/api/tasks", "/materials", "/healthz"):
+            grab(client.get(path))
+        grab(client.post("/api/logout"))
+    blob = "\n".join(seen)
+    assert UI_PASSWORD not in blob
+    assert API_KEY not in blob
+
+
+def test_password_never_logged(tmp_volume, cfg, caplog):
+    caplog.set_level(logging.DEBUG)
+    with _client(cfg) as client:
+        client.post("/api/login", json={"username": UI_USER, "password": "wrong-" + UI_PASSWORD})
+        _login(client)
+        client.post("/api/logout")
+    assert UI_PASSWORD not in caplog.text

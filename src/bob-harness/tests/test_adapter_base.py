@@ -94,6 +94,19 @@ def test_build_child_env_keep_prefixes_and_passthrough_guard() -> None:
         build_child_env({"PATH": "/bin"}, {"BOB_HARNESS_BAD": "1"})
 
 
+def test_ui_password_never_reaches_child_env() -> None:
+    """Task 25 D7 regression guard: the web UI credentials never reach an
+    agent child process (hermes/opencode could print their env)."""
+    base_env = {"PATH": "/bin", "BOB_HARNESS_UI_PASSWORD": "pw", "BOB_HARNESS_UI_USERNAME": "u"}
+    for env in (
+        build_child_env(base_env),
+        build_child_env(base_env, keep=("PATH", "BOB_HARNESS_UI_PASSWORD")),
+        build_child_env(base_env, keep_prefixes=("BOB_HARNESS_UI",)),
+    ):
+        assert not any(k.startswith("BOB_HARNESS_UI") for k in env)
+        assert "pw" not in env.values()
+
+
 async def test_start_process_captured_kwargs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
