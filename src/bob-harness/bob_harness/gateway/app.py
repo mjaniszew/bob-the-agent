@@ -36,7 +36,7 @@ test_limiter=None, taskloop_=None, scheduler_=None, commands_=None)` wires:
   ``pipeline.json`` kind is ``coding``) runs a ``PipelineRunner`` via
   :mod:`bob_harness.gateway.pipeline_dispatch` (shared with Discord). Its
   ``[status]`` lines go out as ``source="status"`` chunks and land on the
-  transcript as ``system`` notes; ``GET /api/session/{id}`` exposes
+  transcript as ``system`` notes (milestones only, not periodic ticks); ``GET /api/session/{id}`` exposes
   ``pipeline`` (pipeline.json or null). ``agents_refs`` keys are
   ``opencode`` / ``hermes:<profile>`` and refs are recorded from any event.
 - **M-5b** — the reverse-proxy/``--proxy-headers`` fold lives in
@@ -87,6 +87,7 @@ from bob_harness.errors import SessionFSMError
 from bob_harness.gateway.pipeline_dispatch import (
     dispatch,
     ref_key,
+    relay_status,
     remember_ref,
     status_text,
 )
@@ -98,7 +99,13 @@ from bob_harness.gateway.ui import render_page
 from bob_harness.memory import MemoryEngine
 from bob_harness.persist import read_jsonl
 from bob_harness.pipelines import load_pipeline_state
-from bob_harness.router import Route, RouterBrain, resolve_run_profile, validate_handoff_block
+from bob_harness.router import (
+    Route,
+    RouterBrain,
+    lookup_agent_ref,
+    resolve_run_profile,
+    validate_handoff_block,
+)
 from bob_harness.session import ACCEPTS_USER_MESSAGE, Session
 from bob_harness.session_manager import SessionManager
 from bob_harness.skills import SkillsEngine
@@ -415,17 +422,9 @@ def create_app(
         that fails after ``started`` still records its ref); ``None`` for
         pipeline runs, which record their per-phase refs themselves. Pipeline
         ``[status]`` lines (``system`` events with text) are relayed as
-        ``source="status"`` chunks and persisted as ``system`` notes."""
+        ``source="status"`` chunks; milestones are persisted as ``system`` notes."""
         started = time.perf_counter()
         seq = 0
-
-        async def _status(text: str) -> None:
-            await bus.publish(
-                "reply.chunk",
-                {"session_id": session.id, "seq": None, "text": text, "source": "status"},
-            )
-            await session.append_event("system", {"note": text, "source": "status"})
-            _LOG.info("session %s %s", session.id, text)
 
         async def _chunk(text: str) -> None:
             nonlocal seq
@@ -457,7 +456,7 @@ def create_app(
                     await remember_ref(session, key, event.session_ref)
                 status = status_text(event)
                 if status is not None:
-                    await _status(status)
+                    await relay_status(bus, session, status)
                     continue
                 if event.kind == "chunk":
                     await _chunk(event.text or "")
@@ -1133,7 +1132,7 @@ def create_app(
             prompt=_assemble_prompt(child, route, prompt),
             profile=resolve_run_profile(cfg, route.agent, route.profile),
             workdir=_opencode_workdir(child, route),
-            resume_ref=child.agents_refs.get(ref_key(cfg, route)),
+            resume_ref=lookup_agent_ref(cfg, child.agents_refs, route.agent, route.profile),
             timeout_s=getattr(cfg.agents, route.agent).timeout_s,
         )
         _spawn(child, adapter, spec, route, ref_key(cfg, route))

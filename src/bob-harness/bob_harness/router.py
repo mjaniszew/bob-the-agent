@@ -74,9 +74,12 @@ __all__ = [
     "Analysis",
     "Route",
     "RouterBrain",
+    "agent_ref_key",
     "detect_pipeline",
     "is_change_request",
+    "is_inquiry",
     "long_session_guard",
+    "lookup_agent_ref",
     "resolve_run_profile",
     "validate_handoff_block",
     "with_pipeline",
@@ -219,6 +222,27 @@ def _fallback_profile(text: str) -> str:
     return "simple"
 
 
+def agent_ref_key(cfg: Any, agent: str, profile: str | None) -> str:
+    """``agents_refs`` key of a run: ``"opencode"`` or ``"hermes:<profile>"``
+    (hermes sessions are per profile)."""
+    if agent == "hermes":
+        return f"hermes:{resolve_run_profile(cfg, agent, profile)}"
+    return agent
+
+
+def lookup_agent_ref(
+    cfg: Any, refs: dict[str, str], agent: str, profile: str | None
+) -> str | None:
+    """Resume ref for a run. A legacy bare ``"hermes"`` ref (recorded before
+    per-profile keys) stands in only for the default profile, until the run
+    records its ref under the new key."""
+    key = agent_ref_key(cfg, agent, profile)
+    ref = refs.get(key)
+    if ref is None and agent == "hermes" and key == f"hermes:{cfg.agents.hermes.default_profile}":
+        ref = refs.get("hermes")
+    return ref
+
+
 def resolve_run_profile(cfg: Any, agent: str, profile: str | None) -> str | None:
     """Profile for a hermes RunSpec; ``None`` for non-hermes agents (task 22).
 
@@ -358,13 +382,56 @@ _PIPELINE_AGENT: dict[str, Literal["hermes", "opencode"]] = {
     "research": "hermes",
 }
 
-# is_change_request(): verbs/nouns that mark a turn as a change to an existing
-# project (word-boundary matched; "dark mode" etc. as phrases).
-_CHANGE_REQUEST = re.compile(
-    r"\b(add|make|create|change|update|implement|fix|refactor|remove|rename|build|"
-    r"improve|redesign|restyle|feature|button|dark mode|light mode|theme|toggle|"
-    r"bug|code|page|component|endpoint)s?\b"
+# is_change_request() / is_inquiry(): clause-level change-request detection
+# for follow-ups in a coding-pipeline session (word-boundary matched).
+_CLAUSE_SPLIT = re.compile(r"[.:;!?\n]")
+_CHANGE_START = re.compile(
+    r"^\s*(?:(?:please|pls|now|also|and|then|can you|could you|would you|let's|lets)\s+)*"
+    r"(?:add|make|create|change|update|implement|fix|refactor|remove|rename|build|"
+    r"improve|redesign|restyle|do)\b"
 )
+_CHANGE_NOUN = re.compile(
+    r"\b(?:feature|button|buttom|dark mode|light mode|theme|toggle|switch|bug|page|"
+    r"component|endpoint|interface|ui|header|footer|navbar|menu|layout|style|css|form|"
+    r"screen|api|function|test)s?\b"
+)
+_INQUIRY_VETO = re.compile(
+    r"\b(?:summary|summari[sz]e|report|status|progress|explain|describe|recap|overview|"
+    r"list|show me|tell me)\b"
+)
+_WH_WORDS = frozenset({"what", "why", "how", "when", "where", "which", "who", "whom", "whose"})
+
+
+def _clauses(text: str) -> list[str]:
+    return [c for c in _CLAUSE_SPLIT.split((text or "").lower()) if c.strip()]
+
+
+def _is_question(text: str) -> bool:
+    stripped = (text or "").strip().lower()
+    first = stripped.split(None, 1)[0] if stripped else ""
+    return stripped.endswith("?") or first.strip(",'\"") in _WH_WORDS
+
+
+def is_change_request(text: str) -> bool:
+    """Whether ``text`` asks to change an existing project: some clause
+    starts (after politeness words) with a change verb AND names a code
+    artifact, without an inquiry word (summary/status/report/...) in that
+    clause. Questions (wh-word first or trailing "?") never qualify."""
+    if _is_question(text):
+        return False
+    return any(
+        _CHANGE_START.match(clause)
+        and _CHANGE_NOUN.search(clause)
+        and not _INQUIRY_VETO.search(clause)
+        for clause in _clauses(text)
+    )
+
+
+def is_inquiry(text: str) -> bool:
+    """A question or a report/status-style ask (never starts a pipeline)."""
+    if is_change_request(text):
+        return False
+    return _is_question(text) or any(_INQUIRY_VETO.search(c) for c in _clauses(text))
 
 
 def detect_pipeline(text: str) -> str | None:
@@ -388,14 +455,6 @@ def detect_pipeline(text: str) -> str | None:
     return None
 
 
-def is_change_request(text: str) -> bool:
-    """Whether ``text`` reads like a change request for an existing project
-    ("add ...", "make dark mode ...", "fix ..."). The gateway uses it to keep
-    follow-ups in a coding-pipeline session on the coding pipeline even when
-    the router picked hermes."""
-    return _CHANGE_REQUEST.search((text or "").lower()) is not None
-
-
 def with_pipeline(route: Route, pipeline: str) -> Route:
     """``route`` forced onto ``pipeline``'s agent (hermes keeps/gets a profile)."""
     agent = _PIPELINE_AGENT[pipeline]
@@ -403,11 +462,19 @@ def with_pipeline(route: Route, pipeline: str) -> Route:
     return route.model_copy(update={"pipeline": pipeline, "agent": agent, "profile": profile})
 
 
+# An LLM-only pipeline verdict is trusted only for substantial requests
+# (accepted risk: a short multi-phase ask the detector misses runs single-shot).
+_LLM_PIPELINE_MIN_CHARS = 200
+
+
 def _finalize_route(route: Route, text: str) -> Route:
-    """Apply the LLM pipeline field or the deterministic detector."""
-    pipeline = route.pipeline or detect_pipeline(text)
+    """The deterministic detector wins; else the LLM pipeline field when the
+    text is substantial; else no pipeline."""
+    pipeline = detect_pipeline(text)
+    if pipeline is None and route.pipeline and len(text.strip()) >= _LLM_PIPELINE_MIN_CHARS:
+        pipeline = route.pipeline
     if pipeline is None:
-        return route
+        return route.model_copy(update={"pipeline": None}) if route.pipeline else route
     return with_pipeline(route, pipeline)
 
 

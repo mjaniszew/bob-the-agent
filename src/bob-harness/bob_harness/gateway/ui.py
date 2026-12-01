@@ -234,11 +234,18 @@ PAGE: str = """<!DOCTYPE html>
   function replayEvent(ev) {
     var d = ev.data || {};
     if (ev.kind === "user") { renderMsg("user", "[you]", d.text, ev.ts); }
-    else if (ev.kind === "router") { renderRoute(d.agent, d.task_title, ev.ts); }
+    else if (ev.kind === "router") {
+      renderRoute(d.agent, (d.task_title || "") + pipelineTag(d.pipeline), ev.ts);
+    }
     else if (ev.kind === "agent_final") { renderFinal({ text: d.text, meta: d.meta }, ev.ts); }
     else if (ev.kind === "system" && d.source === "status") {
       renderMsg("harness", "[status]", statusBody(d.note), ev.ts);
     }
+  }
+
+  // The route line's " [pipeline X]" suffix (same as the live htmx line).
+  function pipelineTag(pipeline) {
+    return pipeline ? " [pipeline " + pipeline + "]" : "";
   }
 
   // A pipeline status text without its "[status] " prefix (the tag shows it).
@@ -460,7 +467,8 @@ PAGE: str = """<!DOCTYPE html>
         var data = JSON.parse(body);
         sid = data.session_id;
         var route = data.route || {};
-        routeBlock = renderRoute(route.agent, route.task_title, null, pendingUser);
+        routeBlock = renderRoute(route.agent, (route.task_title || "") + pipelineTag(route.pipeline),
+          null, pendingUser);
         fellBack = data.fallback === true;
       } catch (err) { /* non-JSON body: nothing to pin */ }
     }

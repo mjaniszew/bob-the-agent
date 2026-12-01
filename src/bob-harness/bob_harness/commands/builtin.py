@@ -21,15 +21,15 @@ from bob_harness.commands.registry import (
 from bob_harness.commands.status import build_status
 from bob_harness.gateway.reply_format import split_reply
 from bob_harness.persist import read_jsonl
+from bob_harness.pipelines import is_status_tick
 
 __all__ = ["default_registry"]
 
 _SESSION_ID_RE = re.compile(r"[A-Z2-7]{8}")
 _SESSIONS_SHOWN = 20
 _HISTORY_KINDS = frozenset({"user", "router", "agent_final"})
-# Pipeline progress ticks ("[status] <phase>: running 5m00s, ...") stay out of
-# the history (they would crowd the window); milestone status lines replay.
-_STATUS_TICK_RE = re.compile(r"^\[status\] \S+: running ")
+# Pipeline progress ticks are not persisted any more; any older ones stay out
+# of the history (they would crowd the window). Milestone status lines replay.
 _UNTITLED = "(untitled)"
 # straight and typographic quotes (phones and Discord autocorrect "" to “”)
 _QUOTES = "\"'\u201c\u201d\u2018\u2019"
@@ -111,7 +111,7 @@ def _history_event(event: dict) -> bool:
     data = event.get("data")
     if kind != "system" or not isinstance(data, dict) or data.get("source") != "status":
         return False
-    return _STATUS_TICK_RE.match(str(data.get("note", ""))) is None
+    return not is_status_tick(str(data.get("note", "")))
 
 
 def _render_event(event: dict) -> str:

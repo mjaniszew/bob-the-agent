@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import pytest
+
 from bob_harness.config import HarnessConfig
 from bob_harness.router import (
     RouterBrain,
     _keyword_fallback,
+    agent_ref_key,
     detect_pipeline,
     is_change_request,
+    is_inquiry,
+    lookup_agent_ref,
 )
 from tests.mocks.router_model import make_fake_model
 
@@ -69,7 +74,15 @@ async def test_provider_down_still_detects_pipelines(cfg: HarnessConfig) -> None
     assert (route.pipeline, route.agent) == ("research", "hermes")
 
 
-def test_llm_pipeline_field_accepted(cfg: HarnessConfig) -> None:
+_LONG = (
+    "Please look into the main global and regional equity markets this week, gather "
+    "several independent sources on interest rates, inflation prints and currency moves, "
+    "then write up what this could mean for a small investor over the next month."
+)
+
+
+def test_llm_pipeline_field_accepted_for_substantial_text(cfg: HarnessConfig) -> None:
+    assert len(_LONG) >= 200 and detect_pipeline(_LONG) is None
     brain = RouterBrain(
         cfg,
         model=make_fake_model(
@@ -83,7 +96,7 @@ def test_llm_pipeline_field_accepted(cfg: HarnessConfig) -> None:
             ]
         ),
     )
-    route = brain.route("analyse markets and save a report")
+    route = brain.route(_LONG)
     assert (route.pipeline, route.agent, route.profile) == ("research", "hermes", "researcher")
 
 
@@ -92,8 +105,30 @@ def test_llm_pipeline_forces_matching_agent(cfg: HarnessConfig) -> None:
         cfg,
         model=make_fake_model([{"agent": "hermes", "task_title": "t", "pipeline": "coding"}]),
     )
-    route = brain.route("build me an app")
+    route = brain.route(_LONG)
     assert (route.pipeline, route.agent, route.profile) == ("coding", "opencode", None)
+
+
+def test_llm_only_pipeline_ignored_for_short_text(cfg: HarnessConfig) -> None:
+    """Accepted risk: a short turn never starts a multi-phase pipeline on the
+    LLM's word alone (the deterministic detector still applies)."""
+    brain = RouterBrain(
+        cfg,
+        model=make_fake_model(
+            [{"agent": "hermes", "task_title": "t", "profile": "simple", "pipeline": "research"}]
+        ),
+    )
+    route = brain.route("analyse markets and save a report")
+    assert (route.pipeline, route.agent, route.profile) == (None, "hermes", "simple")
+
+
+async def test_detector_wins_over_llm_pipeline(cfg: HarnessConfig) -> None:
+    brain = RouterBrain(
+        cfg,
+        model=make_fake_model([{"agent": "hermes", "task_title": "t", "pipeline": "research"}]),
+    )
+    route = await brain.route_async(SCENARIO1)
+    assert (route.pipeline, route.agent) == ("coding", "opencode")
 
 
 def test_plain_turn_has_no_pipeline(cfg: HarnessConfig) -> None:
@@ -112,11 +147,73 @@ async def test_scenario3_provider_down_routes_to_opencode(cfg: HarnessConfig) ->
     assert (route.agent, route.pipeline) == ("opencode", None)
 
 
-def test_is_change_request() -> None:
-    assert is_change_request(SCENARIO3)
-    assert is_change_request(SCENARIO3_FULL)
-    assert is_change_request("add a logout button to the header")
-    assert is_change_request("fix the login bug")
-    assert not is_change_request("what is the status?")
-    assert not is_change_request("thanks, looks good")
-    assert not is_change_request("where are the files stored")
+OPERATOR_SCENARIO3 = (
+    "Invoke again same session as in scenarion no.1. through web ui, and ask to do "
+    "additional feature for the project: make dark mode for entire interface with buttom "
+    "on top of the header page to stich between light and dark."
+)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        SCENARIO3,
+        SCENARIO3_FULL,
+        OPERATOR_SCENARIO3,
+        "add a logout button to the header",
+        "fix the login bug",
+        "please also add a footer",
+        "can you refactor the news endpoint",
+    ],
+)
+def test_is_change_request_accepts(text: str) -> None:
+    assert is_change_request(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "make a summary of what was done",
+        "what is the status?",
+        "show me the code",
+        "which page did you change?",
+        "can you update me on progress",
+        "thanks, looks good",
+        "where are the files stored",
+        "add a button?",
+        "make it nicer",
+        "fix the report page",
+    ],
+)
+def test_is_change_request_rejects(text: str) -> None:
+    assert not is_change_request(text)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("make a summary of what was done", True),
+        ("what is the status?", True),
+        ("show me the code", True),
+        ("why did the build fail", True),
+        ("run the tests and fix failures", False),
+        (SCENARIO3, False),
+    ],
+)
+def test_is_inquiry(text: str, expected: bool) -> None:
+    assert is_inquiry(text) is expected
+
+
+def test_agent_ref_key_and_legacy_lookup(cfg: HarnessConfig) -> None:
+    default = cfg.agents.hermes.default_profile
+    assert agent_ref_key(cfg, "opencode", None) == "opencode"
+    assert agent_ref_key(cfg, "hermes", "researcher") == "hermes:researcher"
+    assert agent_ref_key(cfg, "hermes", None) == f"hermes:{default}"
+    refs = {"hermes": "legacy", "opencode": "oc"}
+    assert lookup_agent_ref(cfg, refs, "opencode", None) == "oc"
+    # legacy bare "hermes" ref only stands in for the default profile
+    assert lookup_agent_ref(cfg, refs, "hermes", default) == "legacy"
+    other = "researcher" if default != "researcher" else "simple"
+    assert lookup_agent_ref(cfg, refs, "hermes", other) is None
+    refs[f"hermes:{default}"] = "new"
+    assert lookup_agent_ref(cfg, refs, "hermes", None) == "new"

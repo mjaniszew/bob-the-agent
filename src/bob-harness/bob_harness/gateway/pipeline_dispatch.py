@@ -7,17 +7,20 @@ Both surfaces route a turn, then either spawn ONE adapter run or a
 sync:
 
 - :func:`ref_key` — the ``agents_refs`` key of a run: ``"opencode"`` or
-  ``"hermes:<profile>"`` (hermes sessions are per profile; legacy bare
-  ``"hermes"`` keys are deliberately ignored because their profile is unknown).
+  ``"hermes:<profile>"`` (hermes sessions are per profile; a legacy bare
+  ``"hermes"`` ref resumes the default profile only — see
+  :func:`bob_harness.router.lookup_agent_ref`).
 - :func:`pipeline_for` — which pipeline (if any) a routed turn runs: the
   route's own ``pipeline`` field, or a coding follow-up in a session that
-  already ran a coding pipeline (router said opencode, or the text reads like
-  a change request even though the router said hermes).
+  already ran a coding pipeline (a change request whatever the router said,
+  or an opencode turn that is not a question / report-style ask).
 - :func:`dispatch` — builds the ``(route, adapter, spec, pipeline)`` for the
   turn; pipeline runs get the raw request as prompt, the session workdir and
   (coding) the session's ``opencode`` ref.
 - :func:`status_text` — a pipeline ``[status]`` line carried by a ``system``
   event (adapter system events carry only ``.raw``), else ``None``.
+- :func:`relay_status` — bus chunk + log for every status line; transcript
+  note for milestones only.
 - :func:`remember_ref` — best-effort ``set_agent_ref`` (never fails a run).
 """
 
@@ -28,14 +31,24 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from bob_harness.adapters.base import AgentRun, RunSpec, StreamEvent
+from bob_harness.bus import Bus
 from bob_harness.config import HarnessConfig
 from bob_harness.pipelines import (
     STATUS_PREFIX,
     PipelineRunner,
+    is_status_tick,
     load_pipeline_state,
     results_dir_for,
 )
-from bob_harness.router import Route, is_change_request, resolve_run_profile, with_pipeline
+from bob_harness.router import (
+    Route,
+    agent_ref_key,
+    is_change_request,
+    is_inquiry,
+    lookup_agent_ref,
+    resolve_run_profile,
+    with_pipeline,
+)
 from bob_harness.session import Session
 
 __all__ = [
@@ -44,6 +57,7 @@ __all__ = [
     "opencode_workdir",
     "pipeline_for",
     "ref_key",
+    "relay_status",
     "remember_ref",
     "route_line",
     "status_text",
@@ -64,10 +78,16 @@ class Dispatch:
 
 
 def ref_key(cfg: HarnessConfig, route: Route) -> str:
-    """``agents_refs`` key for ``route``'s single run."""
-    if route.agent == "hermes":
-        return f"hermes:{resolve_run_profile(cfg, route.agent, route.profile)}"
-    return route.agent
+    """``agents_refs`` key for ``route``'s single run (:func:`agent_ref_key`)."""
+    return agent_ref_key(cfg, route.agent, route.profile)
+
+
+def _runs_of(state: dict, kind: str) -> list[dict]:
+    """Runs of ``kind`` (legacy runs without ``kind`` inherit the session kind)."""
+    runs = state.get("runs")
+    if not isinstance(runs, list):
+        return []
+    return [r for r in runs if isinstance(r, dict) and r.get("kind", state.get("kind")) == kind]
 
 
 def opencode_workdir(cfg: HarnessConfig, session_id: str) -> str:
@@ -81,10 +101,12 @@ def pipeline_for(cfg: HarnessConfig, session: Session, route: Route, text: str) 
         return None
     if route.pipeline:
         return route.pipeline
-    if load_pipeline_state(session.session_dir).get("kind") == "coding" and (
-        route.agent == "opencode" or is_change_request(text)
-    ):
-        return "coding"  # follow-up in a coding-pipeline session
+    if not _runs_of(load_pipeline_state(session.session_dir), "coding"):
+        return None
+    # Follow-up in a coding-pipeline session: a change request (whatever the
+    # router said), or an opencode turn that is not a question/report ask.
+    if is_change_request(text) or (route.agent == "opencode" and not is_inquiry(text)):
+        return "coding"
     return None
 
 
@@ -113,17 +135,13 @@ def dispatch(
             prompt=single_prompt(route),
             profile=resolve_run_profile(cfg, route.agent, route.profile),
             workdir=opencode_workdir(cfg, session.id) if route.agent == "opencode" else None,
-            resume_ref=session.agents_refs.get(ref_key(cfg, route)),
+            resume_ref=lookup_agent_ref(cfg, session.agents_refs, route.agent, route.profile),
             timeout_s=getattr(cfg.agents, route.agent).timeout_s,
         )
         return Dispatch(route=route, adapter=adapter, spec=spec, pipeline=None)
     route = with_pipeline(route, pipeline)
     resolve_adapter(route.agent)  # fail honestly before the route line
     state = load_pipeline_state(session.session_dir)
-
-    async def _record(key: str, ref: str) -> None:
-        await session.set_agent_ref(key, ref)
-
     runner = PipelineRunner(
         cfg,
         kind=pipeline,
@@ -132,8 +150,8 @@ def dispatch(
         workdir=opencode_workdir(cfg, session.id),
         results_dir=results_dir_for(cfg, session.id),
         resolve_adapter=resolve_adapter,
-        record_ref=_record,
-        follow_up=bool(state.get("runs")),
+        record_ref=session.set_agent_ref,
+        follow_up=bool(_runs_of(state, pipeline)),
     )
     spec = RunSpec(
         prompt=text,
@@ -147,6 +165,19 @@ def status_text(event: StreamEvent) -> str | None:
     if event.kind == "system" and event.text and event.text.startswith(STATUS_PREFIX):
         return event.text
     return None
+
+
+async def relay_status(bus: Bus, session: Session, text: str) -> None:
+    """Publish a ``[status]`` line as a ``source="status"`` chunk and log it;
+    milestones are also persisted as ``system`` transcript notes, periodic
+    ticks are not (they would flood the transcript on long runs)."""
+    await bus.publish(
+        "reply.chunk",
+        {"session_id": session.id, "seq": None, "text": text, "source": "status"},
+    )
+    if not is_status_tick(text):
+        await session.append_event("system", {"note": text, "source": "status"})
+    _LOG.info("session %s %s", session.id, text)
 
 
 async def remember_ref(session: Session, key: str, ref: str) -> None:

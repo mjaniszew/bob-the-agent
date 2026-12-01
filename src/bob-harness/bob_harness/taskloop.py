@@ -94,7 +94,12 @@ from bob_harness.config import HarnessConfig
 from bob_harness.errors import SessionFSMError
 from bob_harness.memory import MemoryEngine
 from bob_harness.persist import AtomicCounter, JsonlWriter, read_jsonl
-from bob_harness.router import RouterBrain, resolve_run_profile
+from bob_harness.router import (
+    RouterBrain,
+    agent_ref_key,
+    lookup_agent_ref,
+    resolve_run_profile,
+)
 from bob_harness.session import Session
 from bob_harness.session_manager import SessionManager
 from bob_harness.skills import SkillsEngine
@@ -1479,7 +1484,9 @@ class TaskLoop:
                     self._cfg, agent, getattr(analysis, "profile", None)
                 ),
                 workdir=getattr(analysis, "workdir", None),
-                resume_ref=session.agents_refs.get(agent),
+                resume_ref=lookup_agent_ref(
+                    self._cfg, session.agents_refs, agent, getattr(analysis, "profile", None)
+                ),
                 timeout_s=self._timeout_for(agent),
                 oneway=not gate_allowed,
             )
@@ -1674,7 +1681,9 @@ class TaskLoop:
                         "agent_final", {"text": final_text, "meta": {"agent": agent}}
                     )
                     if event.session_ref:
-                        await session.set_agent_ref(agent, event.session_ref)
+                        await session.set_agent_ref(
+                            agent_ref_key(self._cfg, agent, spec.profile), event.session_ref
+                        )
                     await self._publish(
                         "agent.done", {"session_id": session.id, "final_text": final_text}
                     )

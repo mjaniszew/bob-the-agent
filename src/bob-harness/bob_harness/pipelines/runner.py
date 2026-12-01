@@ -28,6 +28,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, date, datetime
@@ -52,6 +53,7 @@ __all__ = [
     "STATE_FILE",
     "STATUS_PREFIX",
     "PipelineRunner",
+    "is_status_tick",
     "load_pipeline_state",
     "results_dir_for",
 ]
@@ -60,6 +62,10 @@ _LOG = logging.getLogger("bob_harness.pipelines")
 STATE_FILE = "pipeline.json"
 PIPELINES_LEDGER = Path("state") / "pipelines.jsonl"
 STATUS_PREFIX = "[status] "
+# Periodic progress ticks ("[status] <phase>: running 5m00s, last activity: ...")
+# — bus/log only; milestones (phase started/finished/skipped, stepping in,
+# pipeline started) are persisted.
+_STATUS_TICK_RE = re.compile(r"^\[status\] \S+: running ")
 _SUMMARY_TAIL_CHARS = 4000
 # An attempt resuming an INHERITED opencode session that fails this fast with
 # no output most likely hit a stale/invalid session: retry without --session.
@@ -68,14 +74,31 @@ _STALE_REF_WINDOW_S = 30.0
 _MTIME_SLACK_S = 2.0
 
 
+def is_status_tick(text: str) -> bool:
+    """Whether a status line is a periodic progress tick (not a milestone)."""
+    return _STATUS_TICK_RE.match(text or "") is not None
+
+
 def load_pipeline_state(session_dir: Path | str) -> dict:
-    """``<session_dir>/pipeline.json`` as a dict (``{}`` when missing/unreadable)."""
+    """``<session_dir>/pipeline.json`` as a dict (``{}`` when missing/unreadable;
+    a corrupt or non-object file is logged)."""
     path = Path(session_dir) / STATE_FILE
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return {}
-    return data if isinstance(data, dict) else {}
+    except OSError as exc:
+        _LOG.warning("%s unreadable: %s", path, exc)
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        _LOG.warning("%s is corrupt (ignored): %s", path, exc)
+        return {}
+    if not isinstance(data, dict):
+        _LOG.warning("%s is not a JSON object (ignored)", path)
+        return {}
+    return data
 
 
 def results_dir_for(cfg: HarnessConfig, session_id: str, today: date | None = None) -> str:
@@ -159,9 +182,12 @@ class PipelineRunner:
         state = load_pipeline_state(self._session_dir)
         if not isinstance(state.get("runs"), list):
             state = {"runs": []}
+        # The session's kind is its FIRST run's kind (a research turn in a
+        # coding session must not hide the coding follow-up); runs[].kind
+        # records each run's own kind.
+        state.setdefault("kind", self._kind)
         state.update(
             {
-                "kind": self._kind,
                 "session_id": self._session_id,
                 "workdir": self._workdir,
                 "results_dir": self._results_dir,
@@ -175,6 +201,7 @@ class PipelineRunner:
         suffix = _suffix(run_no)
         run: dict[str, Any] = {
             "run": run_no,
+            "kind": self._kind,
             "request": request[:2000],
             "follow_up": self._follow_up,
             "status": "running",

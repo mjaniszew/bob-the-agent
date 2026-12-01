@@ -141,3 +141,11 @@ def test_status_chunks_render_as_status_lines() -> None:
     assert PAGE.index('payload.source === "status"') < PAGE.index('payload.source === "system"')
     # history replay renders transcript status notes too
     assert 'd.source === "status"' in PAGE
+
+
+def test_route_line_shows_pipeline_tag_on_replay_and_json_answer() -> None:
+    """The replayed / JSON-answer route line carries the same ``[pipeline X]``
+    suffix as the live htmx route line."""
+    assert PAGE.count("pipelineTag(") >= 3  # definition + replay + JSON answer
+    assert "pipelineTag(d.pipeline)" in PAGE
+    assert "pipelineTag(route.pipeline)" in PAGE

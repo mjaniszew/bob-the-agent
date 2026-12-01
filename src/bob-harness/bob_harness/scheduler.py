@@ -71,7 +71,7 @@ from bob_harness.adapters import get as registry_get
 from bob_harness.adapters.base import RunSpec, build_child_env, kill_process_group, start_process
 from bob_harness.bus import Bus
 from bob_harness.errors import SessionFSMError
-from bob_harness.router import resolve_run_profile
+from bob_harness.router import lookup_agent_ref, resolve_run_profile
 from bob_harness.persist import JsonlWriter
 from bob_harness.tasks import DEFAULT_MAX_DESC_CHARS, TaskStore
 
@@ -767,7 +767,9 @@ class SchedulerEngine:
                 if route.agent == "opencode"
                 else None
             ),
-            resume_ref=session.agents_refs.get(route.agent),
+            resume_ref=lookup_agent_ref(
+                self._cfg, session.agents_refs, route.agent, getattr(route, "profile", None)
+            ),
             timeout_s=None if cfg_agent is None else cfg_agent.timeout_s,
         )
         task = asyncio.create_task(self._relay_run(session, adapter, spec, route))

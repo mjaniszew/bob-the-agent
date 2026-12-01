@@ -29,6 +29,8 @@ DISCORD_LIMIT = 1900  # per-message ceiling (Discord's hard limit is 2000)
 
 _FAILED_PREFIX = "[run failed]"
 _ROUTE_RE = re.compile(r"^\[routed to [^\]]*\]\s*(.*)$")
+_PIPELINE_SUFFIX_RE = re.compile(r"\s*\[pipeline [^\]]*\]\s*$")
+_STATUS_MAX = 150
 _FENCE = "```"
 _CLOSE_RESERVE = len("\n" + _FENCE)
 _LANG_MAX = 20
@@ -38,16 +40,21 @@ _MIN_LIMIT = 64
 _ELLIPSIS = "…"
 
 
-def placeholder(title: str | None) -> str:
-    """The streaming preview: ``-# ⏳ working on: <title>`` (Discord subtext)."""
+def placeholder(title: str | None, status: str | None = None) -> str:
+    """The streaming preview: ``-# ⏳ working on: <title>`` (Discord subtext),
+    plus a ``-# <status>`` line with the latest pipeline milestone if any."""
     title = " ".join((title or "").split())[:_TITLE_MAX]
-    return f"-# ⏳ working on: {title}" if title else "-# ⏳ working…"
+    head = f"-# ⏳ working on: {title}" if title else "-# ⏳ working…"
+    status = " ".join((status or "").split())[:_STATUS_MAX]
+    return f"{head}\n-# {status}" if status else head
 
 
 def route_title(text: str) -> str | None:
     """The task title of a router chunk ``[routed to X] <title>``, else None."""
     match = _ROUTE_RE.match((text or "").strip().split("\n", 1)[0])
-    return match.group(1).strip() if match else None
+    if not match:
+        return None
+    return _PIPELINE_SUFFIX_RE.sub("", match.group(1)).strip()
 
 
 def render_final(text: str, meta: Mapping | None = None) -> str:

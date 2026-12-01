@@ -285,3 +285,154 @@ async def test_discord_turn_dispatches_pipeline(
         assert any("docs/PLAN.md" in m for m in shown), shown
     finally:
         await bot.stop()
+
+
+# ----------------------------------------------------------------------
+# Chunk-3 review fixes
+# ----------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("second", "text"),
+    [
+        (
+            {"agent": "hermes", "task_title": "s", "profile": "simple"},
+            "make a summary of what was done",
+        ),
+        ({"agent": "opencode", "task_title": "s"}, "what is the status?"),
+        ({"agent": "opencode", "task_title": "s"}, "make a summary of what was done"),
+    ],
+)
+def test_inquiry_in_coding_session_is_single_run(
+    cfg: HarnessConfig, tmp_path: Path, second: dict, text: str
+) -> None:
+    app, ad, _m = _pipeline_app(cfg, tmp_path, [{"agent": "opencode", "task_title": "x"}, second])
+    ad.replies["simple"] = ["summary"]
+    ad.replies[None] = ["single opencode reply"]
+    with TestClient(app) as client:
+        sid = _run_scenario1(client)
+        ad.specs.clear()
+        body = client.post(
+            "/api/chat", json={"text": text, "session_id": sid}, headers=HEADERS
+        ).json()
+        assert wait_idle(client, sid, timeout_s=15) == "idle"
+        assert body["route"]["pipeline"] is None
+        assert len(ad.specs) == 1 and ad.specs[0].agent is None
+        runs = client.get(f"/api/session/{sid}", headers=HEADERS).json()["pipeline"]["runs"]
+        assert len(runs) == 1
+
+
+def _mixed_adapter(tmp_path: Path) -> PhaseAdapter:
+    def on_run(spec):
+        _touch(spec)
+        if spec.profile in ("simple", "researcher"):
+            name = (
+                "report.md"
+                if spec.profile == "researcher"
+                else (
+                    "materials-news.md"
+                    if "materials-news.md" in spec.prompt
+                    else "materials-markets.md"
+                )
+            )
+            target = Path(re.search(r"(\S+)/" + re.escape(name), spec.prompt).group(1))
+            target.mkdir(parents=True, exist_ok=True)
+            (target / name).write_text("# x\n" + "y" * 2000)
+
+    return PhaseAdapter(
+        {
+            "plan": PLAN,
+            "code-reviewer": "NO_ISSUES",
+            "build": "done",
+            "simple": "saved",
+            "researcher": "saved report",
+        },
+        on_run=on_run,
+    )
+
+
+def test_research_turn_in_coding_session_keeps_coding_follow_up(
+    cfg: HarnessConfig, tmp_path: Path
+) -> None:
+    cfg.agents.opencode.workdir_root = str(tmp_path / "projects")
+    cfg.pipelines.results_root = str(tmp_path / "results")
+    ad = _mixed_adapter(tmp_path)
+    app, *_ = make_app(
+        cfg,
+        outputs=[{"agent": "opencode", "task_title": "x"}, {"agent": "hermes", "task_title": "y"}],
+        adapters={"opencode": ad, "hermes": ad},
+    )
+    with TestClient(app) as client:
+        sid = _run_scenario1(client)
+        client.post("/api/chat", json={"text": SCENARIO2, "session_id": sid}, headers=HEADERS)
+        assert wait_idle(client, sid, timeout_s=15) == "idle"
+        ad.specs.clear()
+        body = client.post(
+            "/api/chat", json={"text": SCENARIO3, "session_id": sid}, headers=HEADERS
+        ).json()
+        assert wait_idle(client, sid, timeout_s=15) == "idle"
+        state = client.get(f"/api/session/{sid}", headers=HEADERS).json()["pipeline"]
+    assert body["route"]["agent"] == "opencode"
+    assert ad.specs[0].agent == "plan" and ad.specs[0].resume_ref == "ses_1"
+    assert state["kind"] == "coding"
+    assert [(r["kind"], r["follow_up"]) for r in state["runs"]] == [
+        ("coding", False),
+        ("research", False),
+        ("coding", True),
+    ]
+
+
+def test_legacy_hermes_ref_resumes_default_profile(cfg: HarnessConfig) -> None:
+    app, _ad, _bus, _manager = make_app(
+        cfg,
+        outputs=[{"agent": "hermes", "task_title": "t"}],
+        events=[StreamEvent(kind="final", final_text="ok", session_ref="h_new")],
+    )
+    with TestClient(app) as client:
+        sid = client.post("/api/chat", json={"text": "hello"}, headers=HEADERS).json()["session_id"]
+        wait_idle(client, sid)
+        meta_path = Path(cfg.storage.data_dir, "sessions", sid, "meta.json")
+        meta = json.loads(meta_path.read_text())
+        meta["agents_refs"] = {"hermes": "h_legacy"}
+        meta_path.write_text(json.dumps(meta))
+    app2, ad2, *_ = make_app(
+        cfg,
+        outputs=[{"agent": "hermes", "task_title": "t"}],
+        events=[StreamEvent(kind="final", final_text="ok", session_ref="h_new")],
+    )
+    with TestClient(app2) as client:
+        client.post("/api/chat", json={"text": "again", "session_id": sid}, headers=HEADERS)
+        wait_idle(client, sid)
+        client.post("/api/chat", json={"text": "more", "session_id": sid}, headers=HEADERS)
+        wait_idle(client, sid)
+    assert [s.resume_ref for s in ad2.specs] == ["h_legacy", "h_new"]
+    refs = json.loads(Path(cfg.storage.data_dir, "sessions", sid, "meta.json").read_text())[
+        "agents_refs"
+    ]
+    assert refs[f"hermes:{cfg.agents.hermes.default_profile}"] == "h_new"
+
+
+def test_status_ticks_go_to_bus_but_not_transcript(cfg: HarnessConfig) -> None:
+    tick = "[status] plan: running 1m00s, last activity: bash (3s ago)"
+    milestone = "[status] phase plan finished in 5s"
+    app, _ad, bus, _m = make_app(
+        cfg,
+        events=[
+            StreamEvent(kind="system", text=tick),
+            StreamEvent(kind="system", text=milestone),
+            StreamEvent(kind="final", final_text="done"),
+        ],
+        delay_s=0.01,
+    )
+    queue = bus.subscribe("test-status")
+    with TestClient(app) as client:
+        sid = client.post("/api/chat", json={"text": "code it"}, headers=HEADERS).json()[
+            "session_id"
+        ]
+        assert wait_idle(client, sid) == "idle"
+        data = client.get(f"/api/session/{sid}?tail=500", headers=HEADERS).json()
+    published = []
+    while not queue.empty():
+        topic, payload = queue.get_nowait()
+        if topic == "reply.chunk" and payload.get("source") == "status":
+            published.append(payload["text"])
+    assert published == [tick, milestone]
+    assert _status_notes(data) == [milestone]

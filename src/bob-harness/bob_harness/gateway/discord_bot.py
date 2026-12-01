@@ -73,6 +73,7 @@ from bob_harness.gateway.discord_format import (
 from bob_harness.gateway.pipeline_dispatch import (
     dispatch,
     ref_key,
+    relay_status,
     remember_ref,
     status_text,
 )
@@ -82,6 +83,7 @@ from bob_harness.gateway.pipeline_dispatch import (
 from bob_harness.gateway.reply_format import with_split
 from bob_harness.memory import MemoryEngine
 from bob_harness.persist import read_jsonl
+from bob_harness.pipelines import STATUS_PREFIX, is_status_tick
 from bob_harness.router import Route, RouterBrain
 from bob_harness.session import ACCEPTS_USER_MESSAGE, Session
 from bob_harness.session_manager import SessionManager
@@ -138,11 +140,13 @@ class _StreamState:
         "send_failed",
         "sending",
         "shown",
+        "status",
         "title",
     )
 
     def __init__(self) -> None:
         self.title: str | None = None
+        self.status: str | None = None  # latest pipeline milestone (no ticks)
         self.shown: str | None = None
         self.message: object | None = None
         self.next_edit_at: float = 0.0
@@ -499,12 +503,7 @@ class DiscordBot:
                     await remember_ref(session, key, event.session_ref)
                 status = status_text(event)
                 if status is not None:
-                    await self._bus.publish(
-                        "reply.chunk",
-                        {"session_id": session.id, "seq": None, "text": status, "source": "status"},
-                    )
-                    await session.append_event("system", {"note": status, "source": "status"})
-                    self._log.info("session %s %s", session.id, status)
+                    await relay_status(self._bus, session, status)
                     continue
                 if event.kind == "chunk":
                     await _chunk(event.text or "")
@@ -868,10 +867,13 @@ class DiscordBot:
         self, session_id: str, text: str, *, source: object = None
     ) -> None:
         """One stream chunk: Discord shows a ``-# ⏳ working on: <title>``
-        placeholder (title from the router chunk) instead of the raw chunks,
+        placeholder (title from the router chunk, plus the latest pipeline
+        ``[status]`` milestone; ticks are ignored) instead of the raw chunks,
         sent / edited in place through the coalesced edit round."""
         if source == "system":
             return  # "routed by fallback rules" etc.: not shown in Discord
+        if source == "status" and is_status_tick(text):
+            return  # periodic pipeline ticks never change the placeholder
         channel = self._channel_for(session_id)
         if channel is None:
             return  # a web-only session
@@ -880,9 +882,11 @@ class DiscordBot:
             title = route_title(text)
             if title is not None:
                 state.title = title
+        elif source == "status":
+            state.status = text.removeprefix(STATUS_PREFIX)
         if state.send_failed:
             return  # one placeholder attempt per run; the final sends fresh
-        if state.shown == placeholder(state.title):
+        if state.shown == placeholder(state.title, state.status):
             return  # nothing new to show
         if state.edit_task is None:
             self._schedule_edit(session_id, channel, state)
@@ -910,7 +914,7 @@ class DiscordBot:
         if (
             not self._stopping
             and self._stream.get(session_id) is state
-            and placeholder(state.title) != state.shown
+            and placeholder(state.title, state.status) != state.shown
         ):
             self._schedule_edit(session_id, channel_id, state)  # title changed mid-send
 
@@ -923,7 +927,7 @@ class DiscordBot:
             self._log.warning("discord stream channel %s vanished for %s", channel_id, session_id)
             self._stream.pop(session_id, None)
             return False
-        preview = placeholder(state.title)
+        preview = placeholder(state.title, state.status)
         if state.message is None:
             try:
                 state.message = await self._client.send_message(channel, preview)

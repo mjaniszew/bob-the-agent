@@ -622,3 +622,56 @@ async def test_unwritable_state_does_not_break_the_run(cfg, tmp_path):
     r._session_dir = tmp_path / "blocker" / "s"  # every pipeline.json write raises OSError
     events = [e async for e in r.run(RunSpec(prompt="REQ"))]
     assert events[-1].kind == "final"
+
+
+async def test_research_run_keeps_session_kind_and_records_run_kind(cfg, tmp_path):
+    """Chunk-3 review: a research run in a coding session never flips the
+    session's top-level kind; each run records its own kind."""
+    (tmp_path / "s").mkdir()
+    ad = PhaseAdapter({"plan": PLAN, "code-reviewer": "NO_ISSUES", "build": "done"}, on_run=_touch)
+    _ = [e async for e in _runner(cfg, tmp_path, "coding", ad, {}).run(RunSpec(prompt="REQ"))]
+
+    def write(spec):
+        r = tmp_path / "r"
+        r.mkdir(exist_ok=True)
+        name = (
+            "report.md"
+            if spec.profile == "researcher"
+            else (
+                "materials-news.md"
+                if "materials-news.md" in spec.prompt
+                else "materials-markets.md"
+            )
+        )
+        (r / name).write_text("# x\n" + "y" * 2000)
+
+    rad = PhaseAdapter({"simple": "saved", "researcher": "saved report"}, on_run=write)
+    _ = [e async for e in _runner(cfg, tmp_path, "research", rad, {}).run(RunSpec(prompt="R"))]
+    state = load_pipeline_state(tmp_path / "s")
+    assert state["kind"] == "coding"
+    assert [r["kind"] for r in state["runs"]] == ["coding", "research"]
+
+
+def test_load_pipeline_state_warns_on_corrupt_json(tmp_path, caplog):
+    (tmp_path / "pipeline.json").write_text("{not json")
+    with caplog.at_level("WARNING"):
+        assert load_pipeline_state(tmp_path) == {}
+    assert "pipeline.json" in caplog.text
+    caplog.clear()
+    (tmp_path / "pipeline.json").write_text("[1, 2]")
+    with caplog.at_level("WARNING"):
+        assert load_pipeline_state(tmp_path) == {}
+    assert "pipeline.json" in caplog.text
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        assert load_pipeline_state(tmp_path / "missing") == {}
+    assert caplog.text == ""
+
+
+def test_is_status_tick():
+    from bob_harness.pipelines import is_status_tick
+
+    assert is_status_tick("[status] plan: running 1m00s, last activity: bash (3s ago)")
+    assert not is_status_tick("[status] phase plan started (agent=opencode, role=plan, attempt 1)")
+    assert not is_status_tick("[status] phase plan finished in 2m10s")
+    assert not is_status_tick("plan: running 1m")

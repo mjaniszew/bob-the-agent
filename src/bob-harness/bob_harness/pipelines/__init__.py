@@ -18,6 +18,7 @@ from bob_harness.pipelines.phases import (
 from bob_harness.pipelines.runner import (
     STATUS_PREFIX,
     PipelineRunner,
+    is_status_tick,
     load_pipeline_state,
     results_dir_for,
 )
@@ -31,6 +32,7 @@ __all__ = [
     "PhaseSpec",
     "PipelineRunner",
     "Tick",
+    "is_status_tick",
     "load_pipeline_state",
     "mtime_probe",
     "no_issues",

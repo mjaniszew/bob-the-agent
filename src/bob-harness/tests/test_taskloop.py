@@ -193,7 +193,10 @@ async def test_e2e_happy(cfg) -> None:
         assert "All checks green." in (store.root / _T1 / "result.md").read_text(encoding="utf-8")
         meta = _session_meta(cfg, data["agent_session"])
         assert meta["title"].startswith(f"T<{_T1}>:")
-        assert meta["agents_refs"]["hermes"] == "sess-1"
+        # per-profile ref key (chunk-3 review: one key scheme for every surface)
+        assert meta["agents_refs"] == {
+            f"hermes:{cfg.agents.hermes.default_profile}": "sess-1"
+        }
         assert store.list_inbox() == []
         assert any(topic == "task.appeared" for topic, _ in bus.events)
         assert _states_of(bus, _T1) == ["ANALYZING", "ANALYZED", "READY", "RUNNING", "DONE"]

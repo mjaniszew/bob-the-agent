@@ -1551,3 +1551,25 @@ async def test_session_command_switches_to_agent_failed_target(
     )
     assert client.sent_to[chan.id][-1].startswith(f"```text\nresumed session {target.id}")
     assert manager.find_by_channel("discord:5100").id == target.id
+
+
+async def test_status_milestones_update_placeholder_ticks_do_not(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Chunk-3 review: the placeholder shows the latest pipeline milestone
+    (coalesced by chunk_ms); periodic ticks never change it."""
+    bot, _bus, _manager, _adapter, client = await _make_bot(cfg, monkeypatch, chunk_ms=1.0)
+    chan = client.channels[5100]
+    sid = "DDDD4444"
+    bot._session_channels[sid] = chan.id
+    await bot.handle_chunk(sid, "[routed to opencode] news app [pipeline coding]", source="router")
+    await asyncio.sleep(0.02)
+    await bot.handle_chunk(sid, "[status] phase plan started (agent=opencode)", source="status")
+    await asyncio.sleep(0.02)
+    await bot.handle_chunk(sid, "[status] plan: running 1m00s, last activity: x", source="status")
+    await asyncio.sleep(0.02)
+    shown = client.sent_to[chan.id] + [edit[1] for edit in client.edits]
+    assert shown == [
+        "-# ⏳ working on: news app",
+        "-# ⏳ working on: news app\n-# phase plan started (agent=opencode)",
+    ]

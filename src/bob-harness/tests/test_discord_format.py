@@ -7,6 +7,7 @@ from bob_harness.gateway.discord_format import (
     code_block,
     placeholder,
     render_final,
+    route_title,
     split_for_discord,
 )
 
@@ -205,3 +206,17 @@ def test_split_tiny_limit_is_clamped_to_a_sane_minimum() -> None:
         parts = _split_guarded(text, limit)
         assert parts and all(len(part) <= 64 for part in parts), (limit, max(map(len, parts)))
         assert not any(_is_opener_only(part) for part in parts)
+
+
+def test_route_title_strips_pipeline_suffix() -> None:
+    assert route_title("[routed to opencode] news app [pipeline coding]") == "news app"
+    assert route_title("[routed to hermes] markets [pipeline research]") == "markets"
+    assert route_title("[routed to hermes] plain") == "plain"
+
+
+def test_placeholder_with_status_milestone() -> None:
+    assert (
+        placeholder("news app", "phase plan finished in 5s")
+        == "-# ⏳ working on: news app\n-# phase plan finished in 5s"
+    )
+    assert placeholder("news app", None) == "-# ⏳ working on: news app"
