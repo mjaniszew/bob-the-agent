@@ -28,7 +28,7 @@ def _turn(page, text: str = "hi bob", n: int = 1) -> None:
 
 
 def _reload(page) -> None:
-    # cookie + sessionStorage persist: no login prompt, no "signed in" block.
+    # the session cookie persists: no redirect to /login after a reload.
     page.reload()
     page.wait_for_selector("#chat-form")
 

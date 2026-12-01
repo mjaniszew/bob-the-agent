@@ -30,7 +30,7 @@ def _first_turn(page) -> str:
 
 
 def _reload(page) -> None:
-    # cookie + sessionStorage persist: no login prompt, no "signed in" line.
+    # the session cookie persists: no redirect to /login after a reload.
     page.reload()
     page.wait_for_selector("#chat-form")
 
@@ -113,9 +113,8 @@ def test_new_unpins(page, ui_server) -> None:
 def test_path_text_still_routed(page, ui_server) -> None:
     _send(page, "/etc/hosts — what is this?")
     page.wait_for_selector("#chatlog .msg-router")
-    # no command result block (only the sign-in notice is a harness block)
-    blocks = page.locator("#chatlog .msg-harness, #chatlog .msg-error").all_inner_texts()
-    assert [text for text in blocks if "signed in: cookie issued" not in text] == []
+    # no command result block
+    assert page.locator("#chatlog .msg-harness, #chatlog .msg-error").all_inner_texts() == []
     page.wait_for_selector("#chatlog >> text=Messages:")
     assert len(ui_server["adapter"].specs) == 1
 

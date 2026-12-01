@@ -25,6 +25,7 @@ except ImportError:  # pragma: no cover - dev dependency missing
 import uvicorn
 
 from bob_harness.adapters.base import StreamEvent
+from tests.conftest import UI_PASSWORD, UI_USER
 from tests.test_gateway_app import API_KEY, make_app
 
 CHROMIUM = os.environ.get("BOB_UI_CHROMIUM", "/usr/bin/chromium")
@@ -115,16 +116,38 @@ def ui_server(cfg, ui_events, ui_delay, ui_outputs) -> Iterator[dict]:
         assert not thread.is_alive(), "uvicorn did not stop"
 
 
+def login_through_form(pg, base_url: str) -> None:
+    """Sign in via the real login form (no dialogs, no API key)."""
+    pg.goto(base_url + "/")
+    pg.wait_for_url("**/login")
+    pg.fill("input[name=username]", UI_USER)
+    pg.fill("input[type=password]", UI_PASSWORD)
+    pg.click("#login-submit")
+    pg.wait_for_selector("#chat-form")
+
+
 @pytest.fixture
-def page(ui_server):
-    """Logged-in page: the login window.prompt is answered with the test key."""
+def raw_page(ui_server):
+    """Fresh, NOT logged-in page; ``raw_page.dialogs`` records any dialog (must stay empty)."""
     with sync_api.sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=CHROMIUM, args=["--no-sandbox"])
         context = browser.new_context(viewport={"width": 1280, "height": 900})
         pg = context.new_page()
-        pg.on("dialog", lambda dialog: dialog.accept(API_KEY))
-        pg.goto(ui_server["base_url"] + "/")
-        pg.wait_for_selector("text=signed in: cookie issued")
+        pg.dialogs = []
+        pg.on("dialog", lambda dialog: (pg.dialogs.append(dialog.message), dialog.dismiss()))
+        yield pg
+        context.close()
+        browser.close()
+
+
+@pytest.fixture
+def page(ui_server):
+    """Logged-in page: signs in through the login form with the test credentials."""
+    with sync_api.sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=CHROMIUM, args=["--no-sandbox"])
+        context = browser.new_context(viewport={"width": 1280, "height": 900})
+        pg = context.new_page()
+        login_through_form(pg, ui_server["base_url"])
         yield pg
         context.close()
         browser.close()
