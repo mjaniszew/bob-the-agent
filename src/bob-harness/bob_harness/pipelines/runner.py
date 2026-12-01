@@ -211,6 +211,8 @@ class PipelineRunner:
     # phases
     # ------------------------------------------------------------------
     def _skip_reason(self, phase: PhaseSpec, outputs: dict[str, str]) -> str | None:
+        if self._follow_up and phase.skip_on_follow_up:
+            return "follow-up"  # user decision 2026-12-01: follow-ups skip review_plan
         if phase.skip_if(outputs):
             return "code review reported NO_ISSUES"
         return None
@@ -242,66 +244,102 @@ class PipelineRunner:
     ) -> AsyncIterator[StreamEvent]:
         pcfg = self._cfg.pipelines
         adapter = self._resolve_adapter(phase.agent)
-        attempt = 1
-        reason: str | None = None
-        phase_started = self._clock()
-        phase_ref: str | None = None
-        ctx = PhaseContext(
-            request=request,
-            workdir=self._workdir,
-            results_dir=self._results_dir,
-            date=datetime.now(UTC).date().isoformat(),
-            outputs=outputs,
-            retry_reason=reason,
-            follow_up=self._follow_up,
-            suffix=suffix,
-            started_at=time.time(),
-        )
-        resume_ref = self._resume_ref if phase.agent == "opencode" else None
-        pspec = self._phase_spec(phase, spec, phase.render(ctx), resume_ref)
-        yield _status(
-            f"phase {phase.name} started (agent={phase.agent}, role={phase.role}, "
-            f"attempt {attempt})"
-        )
-        text = ""
-        error: str | None = None
+        max_attempts = 1 + pcfg.phase_retries
         tick_s = min(5.0, pcfg.status_interval_s, pcfg.stall_timeout_s / 4)
-        stream = supervise_stream(
-            adapter.run(pspec),
-            stall_timeout_s=pcfg.stall_timeout_s,
-            tick_s=tick_s,
-            probe=self._probe(phase),
-            clock=self._clock,
-        )
-        try:
-            async for item in stream:
-                if isinstance(item, Tick):
-                    continue
-                if item.session_ref:
-                    phase_ref = item.session_ref
-                    await self._remember_ref(phase, item.session_ref)
-                if item.kind in ("chunk", "tool"):
-                    yield item
-                elif item.kind == "final":
-                    text = item.final_text or ""
-                elif item.kind == "failed":
-                    error = item.error or "unknown error"
-        finally:
-            await stream.aclose()
-        duration = self._clock() - phase_started
-        ok, why = (False, error) if error else phase.validate(ctx, text)
-        if ok:
-            artifact = self._write_artifacts(phase, run["run"], suffix, text)
-            outputs[phase.name] = text
-            self._record(state, run, phase, "done", attempt, duration, phase_ref, artifact, None)
-            yield _status(f"phase {phase.name} finished in {_fmt_s(duration)}")
-            return
-        self._record(state, run, phase, "failed", attempt, duration, phase_ref, None, why)
-        run["status"], run["finished"] = "failed", _now()
-        run["error"] = (
-            f"pipeline {self._kind} failed at phase {phase.name} after {attempt} attempt(s): {why}"
-        )
-        self._save(state)
+        phase_started = self._clock()
+        phase_ref: str | None = None  # the ref THIS phase's attempts reported
+        reason: str | None = None
+        for attempt in range(1, max_attempts + 1):
+            ctx = PhaseContext(
+                request=request,
+                workdir=self._workdir,
+                results_dir=self._results_dir,
+                date=datetime.now(UTC).date().isoformat(),
+                outputs=outputs,
+                retry_reason=reason,
+                follow_up=self._follow_up,
+                suffix=suffix,
+                started_at=time.time(),
+            )
+            if phase.agent == "opencode":
+                resume_ref = self._resume_ref  # one shared opencode session per pipeline
+            else:
+                # hermes: fresh session per phase; a retry resumes only the
+                # session its own earlier attempt reported (if any).
+                resume_ref = phase_ref if attempt > 1 else None
+            pspec = self._phase_spec(phase, spec, phase.render(ctx), resume_ref)
+            yield _status(
+                f"phase {phase.name} started (agent={phase.agent}, role={phase.role}, "
+                f"attempt {attempt})"
+            )
+            attempt_started = last_status = self._clock()
+            last_tool: str | None = None
+            text = ""
+            error: str | None = None
+            stream = supervise_stream(
+                adapter.run(pspec),
+                stall_timeout_s=pcfg.stall_timeout_s,
+                tick_s=tick_s,
+                probe=self._probe(phase),
+                clock=self._clock,
+            )
+            try:
+                async for item in stream:
+                    if isinstance(item, Tick):
+                        now = self._clock()
+                        if now - last_status >= pcfg.status_interval_s:
+                            last_status = now
+                            yield _status(
+                                f"{phase.name}: running {_fmt_s(now - attempt_started)}, "
+                                f"last activity: {last_tool or 'model thinking'} "
+                                f"({int(item.idle_s)}s ago)"
+                            )
+                        continue
+                    if item.session_ref:
+                        # Also on ``started``: a stalled attempt's ref is known
+                        # before the watchdog kills it, so the retry resumes it.
+                        phase_ref = item.session_ref
+                        await self._remember_ref(phase, item.session_ref)
+                    if item.kind == "chunk":
+                        yield item
+                    elif item.kind == "tool":
+                        last_tool = item.tool_brief or item.tool_name or last_tool
+                        yield item
+                    elif item.kind == "final":
+                        text = item.final_text or ""
+                    elif item.kind == "failed":
+                        error = item.error or "unknown error"
+            finally:
+                await stream.aclose()
+            duration = self._clock() - phase_started
+            ok, why = (False, error) if error else phase.validate(ctx, text)
+            if ok:
+                artifact = self._write_artifacts(phase, run["run"], suffix, text)
+                outputs[phase.name] = text
+                self._record(
+                    state, run, phase, "done", attempt, duration, phase_ref, artifact, None
+                )
+                yield _status(f"phase {phase.name} finished in {_fmt_s(duration)}")
+                return
+            reason = why or "unknown problem"
+            if attempt < max_attempts:
+                self._record(
+                    state, run, phase, "retrying", attempt, duration, phase_ref, None, reason
+                )
+                retry_ref = self._resume_ref if phase.agent == "opencode" else phase_ref
+                via = f" with --session {retry_ref}" if retry_ref else ""
+                yield _status(
+                    f"stepping in: phase {phase.name} attempt {attempt} failed ({reason}); "
+                    f"retrying{via}"
+                )
+                continue
+            self._record(state, run, phase, "failed", attempt, duration, phase_ref, None, reason)
+            run["status"], run["finished"] = "failed", _now()
+            run["error"] = (
+                f"pipeline {self._kind} failed at phase {phase.name} after {attempt} "
+                f"attempt(s): {reason}"
+            )
+            self._save(state)
 
     def _probe(self, phase: PhaseSpec) -> Callable[[], float | None] | None:
         """Hermes prints nothing until a run ends: its profile files are the

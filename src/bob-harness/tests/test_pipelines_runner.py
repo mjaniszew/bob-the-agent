@@ -228,3 +228,118 @@ def test_results_dir_for(cfg):
     assert results_dir_for(cfg, "SESSAAAA", date(2026, 12, 1)) == (
         f"{cfg.pipelines.results_root}/2026-12-01/SESSAAAA"
     )
+
+
+# --------------------------------------------------------------------------
+# Task 8: step-in (retries, stall resume), periodic status, follow-up runs
+# --------------------------------------------------------------------------
+
+
+async def test_stall_steps_in_and_resumes_same_opencode_session(cfg, tmp_path):
+    cfg.pipelines.stall_timeout_s = 0.4
+    ad = PhaseAdapter(
+        {"plan": PLAN, "code-reviewer": "NO_ISSUES", "build": "done"},
+        on_run=_touch,
+        hang_first=True,
+    )
+    (tmp_path / "s").mkdir()
+    events = [e async for e in _runner(cfg, tmp_path, "coding", ad, {}).run(RunSpec(prompt="REQ"))]
+    texts = [e.text for e in events if e.kind == "system"]
+    assert any(
+        t.startswith("[status] stepping in: phase plan attempt 1 failed (stalled") for t in texts
+    )
+    assert any("retrying with --session ses_1" in t for t in texts)
+    assert ad.specs[1].agent == "plan" and ad.specs[1].resume_ref == "ses_1"
+    assert "Previous attempt problem: stalled" in ad.specs[1].prompt
+    assert events[-1].kind == "final"
+    plan = load_pipeline_state(tmp_path / "s")["runs"][-1]["phases"][0]
+    assert plan["status"] == "done" and plan["attempts"] == 2
+    rows = read_jsonl(Path(cfg.storage.data_dir) / "state" / "pipelines.jsonl")
+    assert [(r["phase"], r["status"]) for r in rows[:2]] == [("plan", "retrying"), ("plan", "done")]
+
+
+async def test_validator_failure_retries_with_reason_then_fails_pipeline(cfg, tmp_path):
+    ad = PhaseAdapter(
+        {"plan": PLAN, "code-reviewer": "NO_ISSUES", "build": "done"}
+    )  # build writes nothing
+    (tmp_path / "s").mkdir()
+    (tmp_path / "w").mkdir()
+    events = [e async for e in _runner(cfg, tmp_path, "coding", ad, {}).run(RunSpec(prompt="REQ"))]
+    impl = [s for s in ad.specs if s.agent == "build"]
+    assert len(impl) == 2 and "Previous attempt problem:" in impl[1].prompt
+    assert events[-1].kind == "failed"
+    assert "failed at phase implement after 2 attempt(s)" in events[-1].error
+    assert load_pipeline_state(tmp_path / "s")["runs"][-1]["status"] == "failed"
+
+
+async def test_periodic_status_while_phase_runs(cfg, tmp_path):
+    cfg.pipelines.status_interval_s = 0.1
+    ad = PhaseAdapter(
+        {"plan": PLAN, "code-reviewer": "NO_ISSUES", "build": "done"}, on_run=_touch, delay=0.45
+    )
+    (tmp_path / "s").mkdir()
+    events = [e async for e in _runner(cfg, tmp_path, "coding", ad, {}).run(RunSpec(prompt="REQ"))]
+    running = [e.text for e in events if "[status] plan: running" in (e.text or "")]
+    assert len(running) >= 2
+    assert all(e.kind == "system" for e in events if "running" in (e.text or ""))
+    assert "last activity: model thinking" in running[0]
+
+
+async def test_follow_up_run_uses_suffix_and_prior_ref(cfg, tmp_path):
+    ad = PhaseAdapter({"plan": PLAN, "code-reviewer": "NO_ISSUES", "build": "done"}, on_run=_touch)
+    (tmp_path / "s").mkdir()
+    _ = [e async for e in _runner(cfg, tmp_path, "coding", ad, {}).run(RunSpec(prompt="REQ"))]
+    ad.specs.clear()
+    events = [
+        e
+        async for e in _runner(cfg, tmp_path, "coding", ad, {}, follow_up=True).run(
+            RunSpec(prompt="dark mode", resume_ref="ses_1")
+        )
+    ]
+    assert ad.specs[0].resume_ref == "ses_1" and "FOLLOW-UP" in ad.specs[0].prompt
+    # review_plan skipped (follow-up); fix skipped (NO_ISSUES)
+    assert [s.agent for s in ad.specs] == ["plan", "build", "code-reviewer"]
+    run2 = load_pipeline_state(tmp_path / "s")["runs"][1]
+    phases = {p["name"]: p for p in run2["phases"]}
+    assert phases["review_plan"]["status"] == "skipped"
+    assert phases["review_plan"]["reason"] == "follow-up"
+    assert any("[status] phase review_plan skipped (follow-up)" in (e.text or "") for e in events)
+    assert (tmp_path / "w" / "docs" / "PLAN-2.md").exists()
+    assert not (tmp_path / "w" / "docs" / "PLAN_REVIEW-2.md").exists()
+    assert "docs/PLAN_REVIEW-2.md" in ad.specs[1].prompt  # implement tolerates it missing
+    assert len(load_pipeline_state(tmp_path / "s")["runs"]) == 2
+    assert events[-1].kind == "final"
+
+
+async def test_hermes_retry_resumes_only_its_own_phase_session(cfg, tmp_path):
+    """A hermes retry resumes the session its own failed attempt reported,
+    never the session of an earlier phase on the same profile."""
+    calls: list[RunSpec] = []
+
+    class Hermes:
+        async def run(self, spec):
+            calls.append(spec)
+            r = tmp_path / "r"
+            r.mkdir(exist_ok=True)
+            n = len(calls)
+            if n == 1:  # gather_news ok
+                (r / "materials-news.md").write_text("y" * 600)
+                yield StreamEvent(kind="final", final_text="ok", session_ref="news_1")
+            elif n == 2:  # gather_markets: no file, but reports its session
+                yield StreamEvent(kind="final", final_text="oops", session_ref="mk_1")
+            elif n == 3:
+                (r / "materials-markets.md").write_text("y" * 600)
+                yield StreamEvent(kind="final", final_text="ok", session_ref="mk_1")
+            else:
+                (r / "report.md").write_text("y" * 2000)
+                yield StreamEvent(kind="final", final_text="ok", session_ref="an_1")
+
+    (tmp_path / "s").mkdir()
+    events = [
+        e async for e in _runner(cfg, tmp_path, "research", Hermes(), {}).run(RunSpec(prompt="REQ"))
+    ]
+    assert events[-1].kind == "final"
+    assert [c.resume_ref for c in calls] == [None, None, "mk_1", None]
+    assert (
+        "materials-markets.md" in calls[2].prompt and "Previous attempt problem" in calls[2].prompt
+    )
