@@ -12,10 +12,13 @@ Design notes (bounded polish per D8):
   needs ``hx-swap="sse:..."`` / ``sse-swap`` attributes and a per-event server
   shape, while the plain ``EventSource`` JavaScript below is about 40 lines
   and dependency-free beyond htmx itself.
-- Login (D6/``5.2``): the page's inline JS prompts once for the API key and
-  exchanges it for the HttpOnly ``bob_harness_session`` cookie via ``POST
-  /api/login``; the key is kept ONLY in ``sessionStorage`` — the raw key never
-  reaches the wire again after the exchange and the cookie never carries it.
+- Login (task 25): the page is served only to authenticated callers; the
+  username/password form lives on ``GET /login``
+  (:mod:`bob_harness.gateway.login_page`). The page never asks for the API key
+  and stores nothing client-side: any ``401`` (chat form, htmx polls, the
+  history ``fetch``) sends the browser to ``/login``. The header's "log out"
+  button calls ``POST /api/logout`` (server-side revoke) and then goes to
+  ``/login``.
 - Fallback banner (m4b web half, section 7.3): sourced from the ``POST
   /api/chat`` answer like the route line (the htmx fragment's
   ``data-fallback="true"`` / the JSON ``fallback``): the banner shows
@@ -119,6 +122,7 @@ PAGE: str = """<!DOCTYPE html>
   <div>
     <span class="muted" id="session-label">no session yet</span>
     <span class="muted" id="stream-status">stream: off</span>
+    <button id="logout" type="button">log out</button>
   </div>
 </header>
 
@@ -264,9 +268,11 @@ PAGE: str = """<!DOCTYPE html>
   function replaySession(sid, anchor) {
     setSendLocked(true);
     fetch("/api/session/" + encodeURIComponent(sid) + "?tail=500").then(function (resp) {
+      if (resp.status === 401) { window.location.assign("/login"); return null; }
       if (!resp.ok) { throw new Error(String(resp.status)); }
       return resp.json();
     }).then(function (data) {
+      if (data === null) { return; }
       replayCursor = anchor;
       try { (data.events || []).forEach(replayEvent); } finally { replayCursor = null; }
     }).catch(function (err) {
@@ -383,27 +389,16 @@ PAGE: str = """<!DOCTYPE html>
     el("session-label").textContent = "no session yet";
   }
 
-  function login(key) {
-    return fetch("/api/login", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ "api_key": key })
-    });
-  }
+  // Any 401 (htmx polls, chat form) means the session is gone: go to /login.
+  document.body.addEventListener("htmx:responseError", function (evt) {
+    if (evt.detail.xhr && evt.detail.xhr.status === 401) { window.location.assign("/login"); }
+  });
 
-  function askKey() {
-    var key = window.prompt("API key for the harness gateway:");
-    if (!key) { appendLine("error", "no API key given; requests will fail"); return; }
-    login(key).then(function (resp) {
-      if (resp && resp.ok) {
-        sessionStorage.setItem("bob_harness_key", "set");
-        appendLine("muted", "signed in: cookie issued");
-      } else {
-        appendLine("error", "login rejected (" + (resp ? resp.status : "network") + ")");
-        sessionStorage.removeItem("bob_harness_key");
-      }
+  el("logout").addEventListener("click", function () {
+    fetch("/api/logout", { method: "POST", credentials: "same-origin" }).finally(function () {
+      window.location.assign("/login");
     });
-  }
+  });
 
   el("chat-form").addEventListener("htmx:afterRequest", function (evt) {
     if (evt.detail.elt !== el("chat-form")) { return; }
@@ -411,10 +406,8 @@ PAGE: str = """<!DOCTYPE html>
     var xhr = detail.xhr;
     if (!xhr) { return; }
     if (xhr.status === 401) {
-      sessionStorage.removeItem("bob_harness_key");
-      appendLine("error", "unauthorized: asking again for the key");
       restoreUnsent();
-      askKey();
+      window.location.assign("/login");
       return;
     }
     if (detail.successful !== true) {
@@ -484,8 +477,6 @@ PAGE: str = """<!DOCTYPE html>
       openStream(sid);
     }
   });
-
-  if (!sessionStorage.getItem("bob_harness_key")) { askKey(); }
 }());
 </script>
 </body>
@@ -494,6 +485,6 @@ PAGE: str = """<!DOCTYPE html>
 
 
 def render_page() -> Response:
-    """The ``GET /`` response: :data:`PAGE` as ``text/html`` (unauthenticated —
-    the page itself drives the key-for-cookie exchange via ``POST /api/login``)."""
+    """The ``GET /`` response: :data:`PAGE` as ``text/html``. Served ONLY to
+    authenticated callers; the gateway redirects everyone else to ``/login``."""
     return Response(PAGE, media_type="text/html")
