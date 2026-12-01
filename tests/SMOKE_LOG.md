@@ -62,3 +62,23 @@ Results log template for [`scripts/host-smoke.sh`](../scripts/host-smoke.sh). Ru
 | 4. startup marker | full logs contain `starting bob-harness (python -m bob_harness.supervisor)` | found (first run: tail-50 window miss — fixed) | PASS | 2026-11-26 |
 | 5. harness import | `-w /app/bob-harness` import prints `bob_harness` | `bob_harness` | PASS | 2026-11-26 |
 | 6. compose ps | ollama, searxng, valkey, agent all Up | all Up, agent healthy | PASS | 2026-11-26 |
+
+## Run 2026-12-01 (test-long-running-tasks Chunk 4 / Task 13: pipelines + watchdog image, custom-harness-poc @ 55a38eb)
+
+- tests: in-container pytest `885 passed, 4 failed, 3 deselected` (the 4 known pre-existing failures only: docs-smoke ×2, executor-default, `test_pins` Dockerfile path); host jest `tests/coder-agent.test.ts tests/bootstrap.test.ts` 35/35 passed.
+- redeploy: `docker build -t bob-the-agent:latest -f dockerfiles/Dockerfile.hermes .` + `docker compose up -d agent`; `/healthz` `{"ok":true}` ~30s after recreate.
+- invocation: `scripts/host-smoke.sh --skip-build` — every check PASS except `[6/9] taskloop runner=executor` SKIP (`BOB_HARNESS_API_KEY` not in the host shell; by design).
+- live sanity:
+  - harness file log live: `/opt/data/bob-harness/logs/bob-harness.log` has `harness ready - sessions=25` + scheduler/discord lines from this boot.
+  - `opencode run "reply OK" --agent plan` and `--agent code-reviewer` both reply `OK`; 0 `falling back` lines in `opencode.log`.
+  - web search (SEARXNG, Task 12 alias): `POST /api/chat` "search the web for today's top world news headline…" → hermes `-p simple` → `idle` with a real headline + URL; `SEARXNG_URL is not set` hits in `profiles/{simple,researcher}/logs/{agent,errors}.log`: 0 before and 0 after; the `web-searxng` provider is registered.
+
+| check | expected | actual | PASS/FAIL | date |
+|-------|----------|--------|-----------|------|
+| 1. build | image builds | built (separate `docker build`; script run with `--skip-build`) | PASS | 2026-12-01 |
+| 2. up | `docker compose up -d` | all services started | PASS | 2026-12-01 |
+| 3. gateway | HTTP 200 at `http://127.0.0.1:8181/` | 200 at 0s | PASS | 2026-12-01 |
+| 4. startup marker | full logs contain `starting bob-harness (python -m bob_harness.supervisor)` | found | PASS | 2026-12-01 |
+| 5. harness import | `-w /app/bob-harness` import prints `bob_harness` | `bob_harness` | PASS | 2026-12-01 |
+| 6. healthz / pins / capture doc / api-tasks 401 | as in the script | all PASS (taskloop runner SKIP: key not in host shell) | PASS | 2026-12-01 |
+| 8. compose ps | ollama, searxng, valkey, agent all Up | all Up | PASS | 2026-12-01 |
