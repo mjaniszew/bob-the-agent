@@ -489,3 +489,61 @@ def test_attach_file_log_idempotent_with_relative_data_dir(
                 extra.close()
         logging.getLogger().removeHandler(handler)
         handler.close()
+
+
+def _stub_serve(monkeypatch: pytest.MonkeyPatch, order: list[str]) -> None:
+    import bob_harness.supervisor as supervisor_mod
+
+    def _ui_warned() -> bool:
+        return any("BOB_HARNESS_UI_PASSWORD" in r.getMessage() for r in seen)
+
+    seen: list[logging.LogRecord] = []
+    handler = logging.Handler()
+    handler.emit = seen.append  # type: ignore[method-assign]
+    logging.getLogger("bob_harness.supervisor").addHandler(handler)
+    monkeypatch.setattr(handler, "level", logging.DEBUG)
+
+    async def fake_serve(cfg) -> int:
+        order.append("serve" + ("+warned" if _ui_warned() else ""))
+        logging.getLogger("bob_harness.supervisor").removeHandler(handler)
+        return 0
+
+    def fake_attach(cfg):
+        order.append("attach_file_log" + ("+warned" if _ui_warned() else ""))
+
+    monkeypatch.setattr(supervisor_mod, "_serve", fake_serve)
+    monkeypatch.setattr(supervisor_mod, "attach_file_log", fake_attach)
+
+
+def test_main_warns_when_ui_password_unset(
+    tmp_volume: pathlib.Path,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Task 25 D2: no BOB_HARNESS_UI_PASSWORD -> the harness still boots and
+    logs ONE warning, after the file log is attached (so it reaches it)."""
+    monkeypatch.delenv("BOB_HARNESS_UI_PASSWORD")
+    order: list[str] = []
+    _stub_serve(monkeypatch, order)
+    with caplog.at_level(logging.WARNING, logger="bob_harness.supervisor"):
+        assert main(["--config", str(_write_check_config(tmp_path))]) == 0
+    warnings = [r for r in caplog.records if "BOB_HARNESS_UI_PASSWORD" in r.getMessage()]
+    assert len(warnings) == 1 and warnings[0].levelno == logging.WARNING
+    # The warning lands AFTER attach_file_log (so it reaches the file log).
+    assert order == ["attach_file_log", "serve+warned"]
+
+
+def test_main_no_ui_warning_when_password_set(
+    tmp_volume: pathlib.Path,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _stub_serve(monkeypatch, [])
+    with caplog.at_level(logging.DEBUG):
+        assert main(["--config", str(_write_check_config(tmp_path))]) == 0
+    assert "BOB_HARNESS_UI_PASSWORD" not in caplog.text
+    from tests.conftest import UI_PASSWORD
+
+    assert UI_PASSWORD not in caplog.text
