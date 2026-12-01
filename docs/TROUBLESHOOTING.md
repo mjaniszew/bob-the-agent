@@ -333,6 +333,12 @@ ls -la volumes/agent/profiles/<name>/
    docker exec bob-the-agent-valkey valkey-cli ping
    ```
 
+#### Web UI login: "not configured" or always "Invalid username or password"
+
+**Symptoms**: `/login` says "Web UI login is not configured", or every sign-in is rejected.
+
+**Solution**: Set `BOB_HARNESS_UI_USERNAME` / `BOB_HARNESS_UI_PASSWORD` in `.env` (compose passes both through; an empty password disables the login), then recreate the container so `.env` is re-read: `docker compose up -d agent`. Check the values inside the container without printing the password: `docker exec bob-the-agent sh -c 'test -n "$BOB_HARNESS_UI_PASSWORD" && echo password-set; echo "$BOB_HARNESS_UI_USERNAME"'`. Scripts can still use the `X-API-Key` header.
+
 ### Discord Bot Issues
 
 #### Bot Offline

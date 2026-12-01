@@ -23,20 +23,20 @@ curl -fsS http://127.0.0.1:8181/healthz
 
 The gateway base URL below is `http://127.0.0.1:8181` (the compose loopback publish, compose.yaml:63).
 
-## 1. Login (key-for-cookie exchange, D6)
+## 1. Login (form login; API-key login for scripts)
 
-The UI never stores the API key: the browser exchanges it once for a
-session cookie (`POST /api/login`), then the key is forgotten
-(`sessionStorage` cleanup). Scripted login:
+Browser: open the base URL; unauthenticated visitors are redirected to
+`/login`. Fill the username and password (`BOB_HARNESS_UI_USERNAME` /
+`BOB_HARNESS_UI_PASSWORD`) and submit; the chat page opens with a session
+cookie (an opaque random token; no password or key is kept in the browser).
+Capture the login form, the error line and the logged-in chat view.
+
+Scripted (no password needed): exchange the API key for the cookie.
 
 ```bash
 curl -fsS -c /tmp/bob-cookies.txt -H 'Content-Type: application/json' \
   -d '{"api_key": "<BOB_API_KEY>"}' http://127.0.0.1:8181/api/login
 ```
-
-In the browser: open the base URL, paste the key into the login prompt,
-submit. Capture the logged-in chat view after the exchange (login banner
-absent, chat form focused).
 
 ## 2. Chat
 

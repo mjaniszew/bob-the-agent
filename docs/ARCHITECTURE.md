@@ -22,7 +22,7 @@ The system runs as a single container managed by Docker Compose. The orchestrato
 │  │                                                             │         │
 │  │  Python bob-harness (the orchestrator; task 22 replaces the old │         │
 │  │  gateway; replaces the old "main"-profile orchestration):  │         │
-│  │  ├─ gateway (:8181, FastAPI + htmx UI, X-API-Key auth)      │         │
+│  │  ├─ gateway (:8181, htmx UI, login page + X-API-Key auth)   │         │
 │  │  ├─ pydantic-AI router brain (hermes vs opencode + profile)  │        │
 │  │  ├─ Discord bot (single identity, bob-harness-owned)            │         │
 │  │  └─ taskloop + scheduler (inbox queue, cron jobs)           │         │
@@ -118,7 +118,7 @@ The hermes one-shot CLI appends a session footer (and may print progress lines) 
 - `agent` depends on `ollama` (LLM inference, healthy) and `searxng` (started)
 - `searxng` depends on `valkey` (caching)
 
-The compose `agent` healthcheck is a TCP check on port 8181 (`start_period: 120s`). The harness gateway answers `{"ok":true}` on `/healthz` and serves the UI at `/` (task 22: bootstrap execs `python -m bob_harness.supervisor` directly — no supervisord layer; the legacy per-profile Hermes gateway is held down by the `02-bob-harness-only` cont-init hook so the harness bot owns the Discord identity).
+The compose `agent` healthcheck is a TCP check on port 8181 (`start_period: 120s`). The harness gateway answers `{"ok":true}` on `/healthz` and serves the UI at `/` (unauthenticated browsers are redirected to `/login`; the API key header still works for scripts) (task 22: bootstrap execs `python -m bob_harness.supervisor` directly — no supervisord layer; the legacy per-profile Hermes gateway is held down by the `02-bob-harness-only` cont-init hook so the harness bot owns the Discord identity).
 
 ### Agent Profiles
 

@@ -80,8 +80,8 @@ docker exec bob-the-agent-ollama ollama pull kimi-k2.7-code:cloud
 # Check all containers are running
 docker compose ps
 
-# Check bob-harness gateway health (API-key secured; loopback-bound by default)
-curl http://localhost:8181/
+# Check bob-harness gateway health (loopback-bound by default; the UI at / needs a login)
+curl http://localhost:8181/healthz
 
 # Check Ollama
 curl http://localhost:11434/api/tags
@@ -96,7 +96,7 @@ Run the smoke script on the **Docker host** (not inside a container):
 ./scripts/host-smoke.sh --skip-build    # re-run without rebuilding the image
 ```
 
-It performs six checks: image build, `docker compose up -d`, a poll of `http://127.0.0.1:8181/` for up to ~35 minutes (first boot may pull/bootstrap a model), the `starting bob-harness (python -m bob_harness.supervisor)` startup marker in the container logs, an in-container `import bob_harness`, and `docker compose ps` showing all four services Up. Record results in [tests/SMOKE_LOG.md](tests/SMOKE_LOG.md).
+It performs six checks: image build, `docker compose up -d`, a poll of `http://127.0.0.1:8181/login` (plus a check that `/` redirects to it) for up to ~35 minutes (first boot may pull/bootstrap a model), the `starting bob-harness (python -m bob_harness.supervisor)` startup marker in the container logs, an in-container `import bob_harness`, and `docker compose ps` showing all four services Up. Record results in [tests/SMOKE_LOG.md](tests/SMOKE_LOG.md).
 
 > The `poc` branch is a proof-of-concept. It is **not pushed to any remote** — all work lives on the local `poc` branch only.
 
@@ -118,7 +118,7 @@ See [Discord Setup](docs/DISCORD_SETUP.md) for detailed instructions.
 
 ## Gateway web UI
 
-Open `http://127.0.0.1:8181`, paste the API key once when prompted (it is exchanged for a cookie), then type a message. The input field clears on every send and your message is echoed in the chat log as `[you] ...`. If a send fails, the text is put back so nothing is lost.
+Open `http://127.0.0.1:8181` — you are sent to the login page; sign in with `BOB_HARNESS_UI_USERNAME` / `BOB_HARNESS_UI_PASSWORD`. A 30-day session cookie keeps you signed in; **log out** in the header ends the session. Then type a message. The input field clears on every send and your message is echoed in the chat log as `[you] ...`. If a send fails, the text is put back so nothing is lost.
 
 Every chat entry is a block with an `HH:MM:SS` timestamp, a type tag and a color:
 
@@ -216,6 +216,8 @@ The bob-harness gateway listens on `8181` (bound to `127.0.0.1` by default). It 
 | `DISCORD_BOT_TOKEN` | Discord bot token | - |
 | `SEARXNG_BASE_URL` | SearXNG base url | `http://searxng:8888` |
 | `BOB_HARNESS_API_KEY` | Required; API key securing the bob-harness gateway (fail-fast). Generate one with: `openssl rand -hex 32` | (unset = startup FATAL) |
+| `BOB_HARNESS_UI_USERNAME` | Web UI login username | `admin` |
+| `BOB_HARNESS_UI_PASSWORD` | Web UI login password (plain value in `.env`, compared server-side only). Empty = browser login disabled (API key, Discord and CLI keep working) | (unset = login disabled) |
 | `BOB_HARNESS_ROUTER_BASE_URL` | OpenAI-compatible router endpoint | `http://ollama:11434/v1` |
 | `BOB_HARNESS_ROUTER_MODEL` | Router model | `glm-5.3-flash:cloud` |
 | `BOB_HARNESS_DATA_DIR` | bob-harness state dir (in-container) | `/opt/data/bob-harness` |
@@ -231,6 +233,8 @@ The bob-harness gateway listens on `8181` (bound to `127.0.0.1` by default). It 
 | `USER_AWS_S3_SECRET_ACCESS_KEY` | AWS Secret Key | - |
 
 > **bob-harness API key:** an empty `BOB_HARNESS_API_KEY` fails bob-harness at startup (`config.py` fail-fast; task 22: bob-harness is exec-ed directly by bootstrap — there is no supervisord layer). Generate one with `openssl rand -hex 32` and put it in `.env`. ⚠️ Task 23 renamed the env vars: if your existing `.env` uses the old `HARNESS_*` names, rename them (e.g. `HARNESS_API_KEY` → `BOB_HARNESS_API_KEY`) before the first boot on this image.
+>
+> **Web UI login:** set `BOB_HARNESS_UI_PASSWORD` (and optionally `BOB_HARNESS_UI_USERNAME`) in `.env`, then `docker compose up -d agent`. An empty password only disables the browser login (a startup WARNING is logged); the `X-API-Key` header keeps working for scripts. The password is never sent to the browser, never put in the cookie and never passed to agent processes. Generate one with `openssl rand -base64 24`. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md#web-ui-login).
 
 > **Discord:** the bot requires BOTH privileged intents enabled in the Discord developer portal (Bot → Privileged Gateway Intents): **MESSAGE CONTENT INTENT** and **SERVER MEMBERS INTENT**. `discord_bot.py` requests both; without the portal-side toggles the connect fails with an actionable error in the bob-harness logs. `DISCORD_ALLOWED_USERS`/`DISCORD_ALLOWED_ROLES` are the optional allowlists (unset = allow-all).
 

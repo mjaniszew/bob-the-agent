@@ -165,12 +165,27 @@ These come from compose (`compose.yaml`) — `BOB_HARNESS_*` binds/overrides onl
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `BOB_HARNESS_API_KEY` | string | - | Required; API key securing the harness gateway (`X-API-Key`); empty = fail-fast at boot (generate: `openssl rand -hex 32`) |
+| `BOB_HARNESS_UI_USERNAME` | string | `admin` | Web UI login username (see [Web UI login](#web-ui-login)) |
+| `BOB_HARNESS_UI_PASSWORD` | string | - | Web UI login password, plain value (compared server-side only). Empty/unset = browser login disabled, harness still boots |
 | `BOB_HARNESS_CONFIG` | path | `/opt/data/bob-harness/config.yaml` | In-container path of the harness YAML config (compose-fixed). Without it `load_config()` looks for `./config.yaml` in the CWD (`/app`), finds none, and **silently falls back to built-in defaults** — every YAML-only setting (`logfire`, `rate_limit`, scheduler jobs) is discarded |
 | `BOB_HARNESS_ROUTER_BASE_URL` | string | `http://ollama:11434/v1` | OpenAI-compatible endpoint for the router brain (`base_url` bound from env; the `BOB_HARNESS_ROUTER_API_KEY` is deliberately NOT bound) |
 | `BOB_HARNESS_ROUTER_MODEL` | string | `glm-5.3-flash:cloud` | Router-brain model |
 | `BOB_HARNESS_DATA_DIR` | path | `/opt/data/bob-harness` | Harness state root (in-container; fixed by compose) |
 | `BOB_HARNESS_WORKDIR` | path | `/app/projects` | Harness workdir root (in-container; fixed by compose) |
 | `LOGFIRE_TOKEN` | string | - | Optional Logfire ingest token for bob-harness observability (see [Observability (Logfire)](#observability-logfire)); without a token telemetry is not exported to Logfire |
+
+#### Web UI login
+
+The gateway page (`http://127.0.0.1:8181`) is protected by a login page with a username and password.
+
+- **Enable:** put `BOB_HARNESS_UI_USERNAME` (default `admin`) and `BOB_HARNESS_UI_PASSWORD` (plain value; use a long random one, e.g. `openssl rand -base64 24`) in `.env`, then run `docker compose up -d agent` (re-reads `.env`). Example placeholders: `BOB_HARNESS_UI_PASSWORD=<your-strong-password>`.
+- **Unset or empty password = login disabled.** The harness still boots (Discord, CLI and the API key keep working); `/login` shows "Web UI login is not configured", credential login answers `503` and one startup WARNING is logged. There is no fallback to the API key.
+- **Session cookie:** after a successful login the browser gets `bob_harness_session` (HttpOnly, SameSite=Lax, 30 days). It is an opaque random token, not a JWT and not derived from the password, username or API key. The server stores only its SHA-256 in `<data_dir>/state/ui_sessions.json` (mode 0600). It is revoked on logout (the **log out** button, `POST /api/logout`), replaced on re-login, and every stored session is invalidated when the username, password or API key changes.
+- **CSRF:** logout accepts JSON content type only, so a cross-site form post cannot log you out.
+- **What never leaks:** the password is only compared on the server. It is never echoed in any response (including errors), never logged, never in the cookie/token, never in `config` reprs (`SecretStr`), and never passed to agent child processes (`BOB_HARNESS_*` is stripped from their environment).
+- **Automation:** the `X-API-Key` header (and `{"api_key": ...}` as the login body) still works for scripts.
+- **Plain http:** the cookie has no `Secure` flag because the gateway is plain http on loopback/LAN. Beyond localhost/LAN put a TLS-terminating reverse proxy in front.
+- **Residual risk (pre-existing):** agents with shell tools run in the same container; if they run as the harness uid they could read `/proc/<pid>/environ`, which exposes every container secret (API key, Discord token, the UI password).
 
 ### Model Providers
 
@@ -209,7 +224,7 @@ Note: the skills that consume these variables are standalone — each carries it
 
 ### Service Architecture
 
-The compose file defines 4 services. The two Hermes profiles (`researcher`, `simple`) live in the single `agent` service (image `bob-the-agent:latest`); bootstrap provisions those two profiles, seeds the harness state root, and execs the harness long-runner directly (task 22: `python -m bob_harness.supervisor` with `PYTHONPATH=/app/bob-harness` — the FastAPI harness gateway, API-key secured, listening on 0.0.0.0:8181; s6 stays PID 1, docker's `restart: unless-stopped` covers crashes; there is no supervisord layer and no legacy hermes gateway — a `02-bob-harness-only` cont-init hook clears the persisted `gateway_state.json` each boot so the base image never auto-starts it):
+The compose file defines 4 services. The two Hermes profiles (`researcher`, `simple`) live in the single `agent` service (image `bob-the-agent:latest`); bootstrap provisions those two profiles, seeds the harness state root, and execs the harness long-runner directly (task 22: `python -m bob_harness.supervisor` with `PYTHONPATH=/app/bob-harness` — the FastAPI harness gateway, login-page + API-key secured, listening on 0.0.0.0:8181; s6 stays PID 1, docker's `restart: unless-stopped` covers crashes; there is no supervisord layer and no legacy hermes gateway — a `02-bob-harness-only` cont-init hook clears the persisted `gateway_state.json` each boot so the base image never auto-starts it):
 
 ```yaml
 services:
@@ -257,7 +272,7 @@ agent:
 | `11434` | `11434` | Ollama API |
 | `8888` | `8888` | SearXNG |
 
-The agent healthcheck probes TCP 8181 via the shared `x-agent-healthcheck` anchor (compose.yaml lines 10-19; `start_period: 120s`), and the bob-harness gateway exposes an unauthenticated `GET /healthz` returning exactly `{"ok": true}` (all other routes are API-key secured).
+The agent healthcheck probes TCP 8181 via the shared `x-agent-healthcheck` anchor (compose.yaml lines 10-19; `start_period: 120s`), and the bob-harness gateway exposes an unauthenticated `GET /healthz` returning exactly `{"ok": true}` (all other routes need a login session or the API key).
 
 <!-- append-anchor: P9 harness capability configuration -->
 
@@ -459,7 +474,7 @@ Instrumentation lives only in the supervisor: `RouterBrain` no longer configures
 
 ### Network Security
 
-- The bob-harness gateway is published on loopback only (127.0.0.1:8181). Its API-key auth secures every route except the minimal unauthenticated `GET /healthz`; widen the publish only in front of a reverse proxy, and keep it off untrusted networks
+- The bob-harness gateway is published on loopback only (127.0.0.1:8181). Its auth (login page session or `X-API-Key`) secures every route except the minimal unauthenticated `GET /healthz`; widen the publish only in front of a reverse proxy, and keep it off untrusted networks
 - Use Docker network isolation (services communicate on the internal `bob-the-agent-network`)
 
 ### API Keys

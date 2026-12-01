@@ -6,6 +6,7 @@ logfire:
   enabled: true
   environment: 'local'
 api_key: "${BOB_HARNESS_API_KEY}"                  # resolved from env, never stored plaintext; load fails fast when unset
+# ui: {username: admin}  # web UI login; password ONLY via BOB_HARNESS_UI_PASSWORD env
 rate_limit: {per_minute: 30, stream_per_minute: 600}
 router: {provider: openai-compatible, base_url: "http://ollama:11434/v1", model: "glm-5.3-flash:cloud", api_key: null}   # Q3: ollama; env binds base_url/model only (BOB_HARNESS_ROUTER_API_KEY is NOT bound, see config.py)
 agents:
