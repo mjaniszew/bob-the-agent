@@ -86,6 +86,7 @@ from bob_harness.config import HarnessConfig
 from bob_harness.errors import SessionFSMError
 from bob_harness.gateway.pipeline_dispatch import (
     dispatch,
+    opencode_workdir,
     ref_key,
     relay_status,
     remember_ref,
@@ -351,15 +352,6 @@ def create_app(
             adapter = entry(agent) if callable(entry) and not hasattr(entry, "run") else entry
         adapter_cache[agent] = adapter
         return adapter
-
-    def _opencode_workdir(session: Session, route: Route) -> str | None:
-        """Task 22: interactive opencode runs get a per-session workdir under
-        the configured root (the adapter validates + mkdir -p's it);
-        profile-less hermes runs are the adapter default the task fixed —
-        hermes always runs via :func:`resolve_run_profile`."""
-        if route.agent != "opencode":
-            return None
-        return f"{cfg.agents.opencode.workdir_root}/bob-harness-sessions/{session.id}"
 
     def _assemble_prompt(session: Session, route: Route, text: str) -> str:
         """Chat prompt: memory digests when ``route.need_context`` and skill
@@ -1134,7 +1126,7 @@ def create_app(
         spec = RunSpec(
             prompt=_assemble_prompt(child, route, prompt),
             profile=resolve_run_profile(cfg, route.agent, route.profile),
-            workdir=_opencode_workdir(child, route),
+            workdir=opencode_workdir(cfg, child.id) if route.agent == "opencode" else None,
             resume_ref=lookup_agent_ref(cfg, child.agents_refs, route.agent, route.profile),
             timeout_s=getattr(cfg.agents, route.agent).timeout_s,
         )
