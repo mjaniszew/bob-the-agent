@@ -944,8 +944,8 @@ class TaskStore:
         if not self._root.is_dir():
             return states
         for directory in sorted(self._root.iterdir()):
-            if not directory.is_dir():
-                continue
+            if not directory.is_dir() or directory == self._inbox:
+                continue  # F1: the inbox queue dir is not a picked-up task
             try:
                 data = self._read_state_file(directory / _STATE_FILENAME)
             except (OSError, TypeError, ValueError) as exc:

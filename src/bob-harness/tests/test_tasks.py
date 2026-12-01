@@ -576,6 +576,18 @@ async def test_list_tasks_across_mixed_dirs(cfg: HarnessConfig) -> None:
     assert store.list_inbox() == [_ROOT_ID]
 
 
+def test_list_tasks_skips_inbox_dir_without_warning(
+    cfg: HarnessConfig, caplog: pytest.LogCaptureFixture
+) -> None:
+    """F1: the inbox queue dir lives under tasks/ but is not a task — no
+    'inbox has no state.json' warning on every /api/tasks poll."""
+    store = TaskStore(cfg)
+    store.inbox.mkdir(parents=True)
+    with caplog.at_level("WARNING", logger="bob_harness.tasks"):
+        assert store.list_tasks() == {}
+    assert not [r for r in caplog.records if "inbox" in r.getMessage()]
+
+
 def test_lists_empty_store(cfg: HarnessConfig) -> None:
     store = TaskStore(cfg)
     assert store.list_tasks() == {}
