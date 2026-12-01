@@ -14,6 +14,7 @@ writing a Markdown file into the per-session results dir.
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
@@ -45,6 +46,7 @@ class PhaseContext:
     follow_up: bool
     suffix: str  # "" for run 1, "-2", "-3" ... for follow-ups
     started_at: float = 0.0  # wall-clock (time.time()) when the phase attempt began
+    prev_suffix: str = ""  # suffix of the previous run (follow-ups reference its plan)
 
 
 Validator = Callable[[PhaseContext, str], tuple[bool, str]]
@@ -64,8 +66,29 @@ def _min_chars(n: int) -> Validator:
 
 _non_empty = _min_chars(1)
 
-# Harness-written / dependency paths that never count as "the agent changed the project".
-_PRUNE_DIRS = frozenset({"node_modules", ".git"})
+# Dependency / build / cache dirs that never count as "the agent changed the
+# project" (also never descended into by the opencode liveness probe).
+PRUNE_DIRS = frozenset(
+    {
+        "node_modules",
+        ".git",
+        ".venv",
+        "venv",
+        "target",
+        ".next",
+        "dist",
+        "build",
+        "__pycache__",
+        ".cache",
+    }
+)
+
+
+def is_pruned_dir(name: str) -> bool:
+    """Dependency/build/cache dirs and every dot-dir (``.opencode``, ``.git`` ...)."""
+    return name in PRUNE_DIRS or name.startswith(".")
+
+
 _IGNORED_FILES = ("docs/PLAN*", "docs/*REVIEW*", "opencode.json")
 # Kernel file timestamps come from a coarse clock that can lag time.time() by a
 # few ms, so a file written right after started_at may look older than it.
@@ -77,7 +100,7 @@ def _workdir_changed(ctx: PhaseContext, final_text: str) -> tuple[bool, str]:
     if not root or not os.path.isdir(root):
         return False, f"project directory {root} does not exist"
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in _PRUNE_DIRS]
+        dirnames[:] = [d for d in dirnames if not is_pruned_dir(d)]
         for name in filenames:
             full = os.path.join(dirpath, name)
             rel = os.path.relpath(full, root).replace(os.sep, "/")
@@ -93,11 +116,16 @@ def _workdir_changed(ctx: PhaseContext, final_text: str) -> tuple[bool, str]:
 
 def _file_written(name: str, min_bytes: int = 500) -> Validator:
     def check(ctx: PhaseContext, final_text: str) -> tuple[bool, str]:
-        path = Path(ctx.results_dir or "", name)
+        if not ctx.results_dir:
+            return False, f"no results directory configured (cannot check {name})"
+        path = Path(ctx.results_dir, name)
         try:
-            size = path.stat().st_size
+            st = path.stat()
         except OSError:
             return False, f"{path} was not written"
+        size = st.st_size
+        if st.st_mtime < ctx.started_at - _MTIME_SLACK_S:
+            return False, f"{path} was not updated by this attempt (stale file)"
         if size < min_bytes:
             return False, f"{path} is too small ({size} bytes, need at least {min_bytes})"
         return True, ""
@@ -105,12 +133,17 @@ def _file_written(name: str, min_bytes: int = 500) -> Validator:
     return check
 
 
+_NO_ISSUES_RE = re.compile(r"no[ _]issues(?: found)?", re.IGNORECASE)
+_MARKUP_CHARS = "*`_#>-.,!:;\"' \t"
+
+
 def no_issues(text: str) -> bool:
-    """True when the last non-empty line (``*``/backticks stripped) is ``NO_ISSUES``."""
+    """True when the last non-empty line is ``NO_ISSUES`` or a "No issues
+    found" variant (case-insensitive; surrounding markdown/punctuation ignored)."""
     lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
     if not lines:
         return False
-    return lines[-1].strip("*` ") == NO_ISSUES
+    return _NO_ISSUES_RE.fullmatch(lines[-1].strip(_MARKUP_CHARS)) is not None
 
 
 def _never(outputs: dict[str, str]) -> bool:
@@ -133,7 +166,7 @@ class PhaseSpec:
     def render(self, ctx: PhaseContext) -> str:
         follow_up_note = (
             "This is a FOLLOW-UP to an existing project already in the directory "
-            "(previous plan: docs/PLAN.md). Plan ONLY the new change. "
+            f"(previous plan: docs/PLAN{ctx.prev_suffix}.md). Plan ONLY the new change. "
             if ctx.follow_up
             else ""
         )
@@ -209,7 +242,9 @@ CODING_PHASES: tuple[PhaseSpec, ...] = (
         name="fix",
         agent="opencode",
         role="build",
-        validator=_workdir_changed,
+        # Soft: the build agent may legitimately change nothing (false-positive
+        # review findings); a non-empty summary is enough.
+        validator=_non_empty,
         skip_if=lambda outputs: no_issues(outputs.get("review_code", "")),
         template=(
             "Fix every defect listed in {workdir}/docs/CODE_REVIEW{suffix}.md. Re-run the build "

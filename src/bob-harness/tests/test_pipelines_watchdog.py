@@ -160,3 +160,26 @@ async def test_consumer_close_mid_tick_reaps_stream():
     assert isinstance(first, Tick)
     await agen.aclose()
     assert closed == [True]
+
+
+def test_tree_probe_sees_pruned_dir_entries_without_descending(tmp_path):
+    from bob_harness.pipelines.watchdog import tree_probe
+
+    nm = tmp_path / "node_modules"
+    (nm / "deep" / "deeper").mkdir(parents=True)
+    probe = tree_probe(tmp_path, prune=lambda name: name == "node_modules")
+    base = probe()
+    import os
+
+    deep = nm / "deep" / "deeper" / "x.js"
+    deep.write_text("x")
+    os.utime(deep, (base + 50, base + 50))
+    assert probe() == base  # never descends into the pruned dir
+    os.utime(nm, (base + 10, base + 10))  # a new package dir appeared
+    assert probe() == base + 10
+    (tmp_path / "src").mkdir()
+    f = tmp_path / "src" / "a.js"
+    f.write_text("x")
+    os.utime(f, (base + 20, base + 20))
+    assert probe() == base + 20
+    assert tree_probe(tmp_path / "missing")() is None

@@ -295,6 +295,8 @@ def test_newest_session_id_from_store(tmp_path: Path) -> None:
     connection.commit()
     connection.close()
     assert newest_session_id_from_store(profile_dir) == "later"
+    assert newest_session_id_from_store(profile_dir, since=200.0) == "later"
+    assert newest_session_id_from_store(profile_dir, since=600.0) is None
 
     empty_dir = tmp_path / "profiles" / "empty"
     empty_dir.mkdir(parents=True)

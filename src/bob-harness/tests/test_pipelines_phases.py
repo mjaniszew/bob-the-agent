@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 
 from bob_harness.pipelines.phases import CODING_PHASES, RESEARCH_PHASES, PhaseContext, no_issues
 
@@ -154,3 +155,68 @@ def test_workdir_changed_ignores_harness_docs_and_deps(tmp_path):
     assert CODING_PHASES[4].validate(ctx, "fixed")[0] is True
     ok, reason = CODING_PHASES[2].validate(_ctx(tmp_path / "nope"), "done")
     assert not ok
+
+
+# --------------------------------------------------------------------------
+# Chunk 2 review fixes
+# --------------------------------------------------------------------------
+
+
+def test_no_issues_variants():
+    for ok in (
+        "NO_ISSUES.",
+        "**No issues found.**",
+        "Review done.\n\nno issues",
+        "> NO_ISSUES!",
+        "### No issues found",
+        "`no_issues`",
+    ):
+        assert no_issues(ok), ok
+    for bad in ("1. NO_ISSUES is not what I'd say: bug in auth.js", "Issues found: 2", "no"):
+        assert not no_issues(bad), bad
+
+
+def test_fix_validator_is_soft(tmp_path):
+    """The build agent may legitimately change nothing: a summary suffices."""
+    fix = CODING_PHASES[4]
+    ctx = _ctx(tmp_path / "nope", started_at=time.time() + 100)
+    assert fix.validate(ctx, "Nothing needed changing; all defects were false positives.")[0]
+    assert fix.validate(ctx, "   ")[0] is False
+
+
+def test_workdir_changed_prunes_build_and_dot_dirs(tmp_path):
+    for d in (
+        ".venv",
+        "venv",
+        "target",
+        ".next",
+        "dist",
+        "build",
+        "__pycache__",
+        ".cache",
+        ".opencode",
+    ):
+        (tmp_path / d).mkdir()
+        (tmp_path / d / "f.txt").write_text("x")
+    ok, _ = CODING_PHASES[2].validate(_ctx(tmp_path, started_at=0.0), "done")
+    assert not ok
+    (tmp_path / "main.py").write_text("x")
+    assert CODING_PHASES[2].validate(_ctx(tmp_path, started_at=0.0), "done")[0]
+
+
+def test_file_written_requires_fresh_file_and_results_dir(tmp_path):
+    (tmp_path / "r").mkdir()
+    news = tmp_path / "r" / "materials-news.md"
+    news.write_text("x" * 600)
+    os.utime(news, (1000, 1000))
+    ok, reason = RESEARCH_PHASES[0].validate(_ctx(tmp_path, started_at=5000.0), "saved")
+    assert not ok and "not updated" in reason and str(news) in reason
+    ok, reason = RESEARCH_PHASES[0].validate(_ctx(tmp_path, results_dir=None), "saved")
+    assert not ok and "results directory" in reason
+
+
+def test_follow_up_note_references_previous_plan(tmp_path):
+    out = CODING_PHASES[0].render(_ctx(tmp_path, follow_up=True, suffix="-3", prev_suffix="-2"))
+    assert "previous plan: docs/PLAN-2.md" in out
+    out = CODING_PHASES[0].render(_ctx(tmp_path, follow_up=True, suffix="-2"))
+    assert "previous plan: docs/PLAN.md" in out

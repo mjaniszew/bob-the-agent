@@ -135,7 +135,7 @@ def extract_session_id(stdout_text: str) -> str | None:
     return None
 
 
-def newest_session_id_from_store(profile_dir: Path) -> str | None:
+def newest_session_id_from_store(profile_dir: Path, since: float | None = None) -> str | None:
     """FALLBACK newest session id: read-only peek at `<profile_dir>/state.db`.
 
     Only used when stdout extraction fails (e.g. the run budget killed the CLI
@@ -146,7 +146,9 @@ def newest_session_id_from_store(profile_dir: Path) -> str | None:
     ``sessions`` table (schema facts documented in
     ``tests/fixtures/hermes-sqlite-store-NOTE.md``). A missing database, an
     empty ``sessions`` table, or any sqlite/OSError yields ``None`` — the
-    fallback is best-effort and never raises.
+    fallback is best-effort and never raises. ``since`` (epoch seconds)
+    restricts the lookup to sessions started at or after that time (the
+    pipeline watchdog recovers a killed attempt's session this way).
     """
     db_path = Path(profile_dir) / "state.db"
     if not db_path.is_file():
@@ -156,9 +158,15 @@ def newest_session_id_from_store(profile_dir: Path) -> str | None:
     except (OSError, sqlite3.Error):  # pragma: no cover - open is the only step here
         return None
     try:
-        row = connection.execute(
-            "SELECT id FROM sessions ORDER BY started_at DESC LIMIT 1"
-        ).fetchone()
+        if since is None:
+            row = connection.execute(
+                "SELECT id FROM sessions ORDER BY started_at DESC LIMIT 1"
+            ).fetchone()
+        else:
+            row = connection.execute(
+                "SELECT id FROM sessions WHERE started_at >= ? ORDER BY started_at DESC LIMIT 1",
+                (since,),
+            ).fetchone()
     except (OSError, sqlite3.Error):
         return None
     finally:

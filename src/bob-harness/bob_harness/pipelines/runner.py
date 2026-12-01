@@ -24,6 +24,7 @@ phase artifacts inside the project workdir (``docs/PLAN.md`` ...), and one
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -34,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from bob_harness.adapters.base import AgentRun, RunSpec, StreamEvent
+from bob_harness.adapters.hermes import newest_session_id_from_store
 from bob_harness.config import HarnessConfig
 from bob_harness.persist import AtomicCounter, JsonlWriter
 from bob_harness.pipelines.phases import (
@@ -41,8 +43,9 @@ from bob_harness.pipelines.phases import (
     RESEARCH_PHASES,
     PhaseContext,
     PhaseSpec,
+    is_pruned_dir,
 )
-from bob_harness.pipelines.watchdog import Tick, mtime_probe, supervise_stream
+from bob_harness.pipelines.watchdog import Tick, mtime_probe, supervise_stream, tree_probe
 
 __all__ = [
     "PIPELINES_LEDGER",
@@ -58,6 +61,11 @@ STATE_FILE = "pipeline.json"
 PIPELINES_LEDGER = Path("state") / "pipelines.jsonl"
 STATUS_PREFIX = "[status] "
 _SUMMARY_TAIL_CHARS = 4000
+# An attempt resuming an INHERITED opencode session that fails this fast with
+# no output most likely hit a stale/invalid session: retry without --session.
+_STALE_REF_WINDOW_S = 30.0
+# Coarse kernel clocks vs time.time() (see phases._MTIME_SLACK_S).
+_MTIME_SLACK_S = 2.0
 
 
 def load_pipeline_state(session_dir: Path | str) -> dict:
@@ -71,9 +79,14 @@ def load_pipeline_state(session_dir: Path | str) -> dict:
 
 
 def results_dir_for(cfg: HarnessConfig, session_id: str, today: date | None = None) -> str:
-    """Per-session research results dir: ``<results_root>/<YYYY-MM-DD>/<session_id>``."""
-    day = (today or datetime.now(UTC).date()).isoformat()
+    """Per-session research results dir: ``<results_root>/<YYYY-MM-DD>/<session_id>``
+    (container-local date, matching the ``Today is ...`` the prompts carry)."""
+    day = (today or _local_today()).isoformat()
     return f"{cfg.pipelines.results_root}/{day}/{session_id}"
+
+
+def _local_today() -> date:
+    return datetime.now().astimezone().date()
 
 
 def _now() -> str:
@@ -93,6 +106,10 @@ def _fmt_s(seconds: float) -> str:
         return f"{minutes}m{secs:02d}s"
     hours, minutes = divmod(minutes, 60)
     return f"{hours}h{minutes:02d}m"
+
+
+def _suffix(run_no: int) -> str:
+    return "" if run_no <= 1 else f"-{run_no}"
 
 
 class PipelineRunner:
@@ -129,6 +146,7 @@ class PipelineRunner:
         self._hermes_home = hermes_home or os.environ.get("HERMES_HOME", "/opt/data/hermes")
         self._ledger = JsonlWriter(Path(cfg.storage.data_dir) / PIPELINES_LEDGER)
         self._resume_ref: str | None = None  # coding: the shared opencode session
+        self._inherited_ref: str | None = None  # opencode ref handed in from a previous run
         self._recorded: dict[str, str] = {}
 
     # ------------------------------------------------------------------
@@ -137,6 +155,7 @@ class PipelineRunner:
     async def run(self, spec: RunSpec) -> AsyncIterator[StreamEvent]:
         request = spec.prompt
         self._resume_ref = spec.resume_ref if self._kind == "coding" else None
+        self._inherited_ref = self._resume_ref
         state = load_pipeline_state(self._session_dir)
         if not isinstance(state.get("runs"), list):
             state = {"runs": []}
@@ -148,8 +167,12 @@ class PipelineRunner:
                 "results_dir": self._results_dir,
             }
         )
+        for earlier in state["runs"]:
+            # A run still "running" here was cut off (harness restart / crash).
+            if isinstance(earlier, dict) and earlier.get("status") == "running":
+                earlier["status"] = "interrupted"
         run_no = len(state["runs"]) + 1
-        suffix = "" if run_no == 1 else f"-{run_no}"
+        suffix = _suffix(run_no)
         run: dict[str, Any] = {
             "run": run_no,
             "request": request[:2000],
@@ -181,10 +204,13 @@ class PipelineRunner:
                     )
                     yield _status(f"phase {phase.name} skipped ({skip_reason})")
                     continue
-                async for item in self._run_phase(
-                    phase, spec, request, outputs, suffix, state, run
-                ):
-                    yield item
+                # aclosing: run().aclose() mid-phase closes the phase stream
+                # (and so reaps the child) BEFORE aclose returns.
+                async with contextlib.aclosing(
+                    self._run_phase(phase, spec, request, outputs, suffix, state, run)
+                ) as phase_events:
+                    async for item in phase_events:
+                        yield item
                 if run["status"] == "failed":
                     yield StreamEvent(kind="failed", error=run["error"])
                     return
@@ -227,7 +253,8 @@ class PipelineRunner:
             profile=None if opencode else phase.role,
             workdir=self._workdir if opencode else None,
             resume_ref=resume_ref,
-            model=spec.model,
+            # hermes: never override the per-profile (simple/researcher) models.
+            model=spec.model if opencode else None,
             # None -> the adapter's own default (hermes: per-profile timeouts).
             timeout_s=None,
         )
@@ -242,6 +269,8 @@ class PipelineRunner:
         state: dict,
         run: dict,
     ) -> AsyncIterator[StreamEvent]:
+        """Run one phase with step-in retries. ``duration_s`` recorded for the
+        phase is CUMULATIVE across its attempts (measured from the first)."""
         pcfg = self._cfg.pipelines
         adapter = self._resolve_adapter(phase.agent)
         max_attempts = 1 + pcfg.phase_retries
@@ -254,18 +283,19 @@ class PipelineRunner:
                 request=request,
                 workdir=self._workdir,
                 results_dir=self._results_dir,
-                date=datetime.now(UTC).date().isoformat(),
+                date=_local_today().isoformat(),
                 outputs=outputs,
                 retry_reason=reason,
                 follow_up=self._follow_up,
                 suffix=suffix,
                 started_at=time.time(),
+                prev_suffix=_suffix(run["run"] - 1),
             )
             if phase.agent == "opencode":
                 resume_ref = self._resume_ref  # one shared opencode session per pipeline
             else:
                 # hermes: fresh session per phase; a retry resumes only the
-                # session its own earlier attempt reported (if any).
+                # session its own earlier attempt reported / left in the store.
                 resume_ref = phase_ref if attempt > 1 else None
             pspec = self._phase_spec(phase, spec, phase.render(ctx), resume_ref)
             yield _status(
@@ -273,6 +303,8 @@ class PipelineRunner:
                 f"attempt {attempt})"
             )
             attempt_started = last_status = self._clock()
+            attempt_ref: str | None = None
+            activity = False  # any chunk/tool event in this attempt
             last_tool: str | None = None
             text = ""
             error: str | None = None
@@ -285,34 +317,54 @@ class PipelineRunner:
             )
             try:
                 async for item in stream:
+                    now = self._clock()
+                    if now - last_status >= pcfg.status_interval_s:
+                        last_status = now
+                        idle = item.idle_s if isinstance(item, Tick) else 0.0
+                        yield _status(
+                            f"{phase.name}: running {_fmt_s(now - attempt_started)}, "
+                            f"last activity: {last_tool or 'model thinking'} "
+                            f"({int(idle)}s ago)"
+                        )
                     if isinstance(item, Tick):
-                        now = self._clock()
-                        if now - last_status >= pcfg.status_interval_s:
-                            last_status = now
-                            yield _status(
-                                f"{phase.name}: running {_fmt_s(now - attempt_started)}, "
-                                f"last activity: {last_tool or 'model thinking'} "
-                                f"({int(item.idle_s)}s ago)"
-                            )
                         continue
                     if item.session_ref:
-                        # Also on ``started``: a stalled attempt's ref is known
-                        # before the watchdog kills it, so the retry resumes it.
-                        phase_ref = item.session_ref
+                        # opencode reports its ref on the early ``started``
+                        # event, so a stalled opencode attempt's ref is known
+                        # before the watchdog kills it. hermes only reports
+                        # it at ``final``; a killed hermes attempt's ref is
+                        # recovered from the profile store below.
+                        attempt_ref = phase_ref = item.session_ref
                         await self._remember_ref(phase, item.session_ref)
                     if item.kind == "chunk":
+                        activity = True
                         yield item
                     elif item.kind == "tool":
+                        activity = True
                         last_tool = item.tool_brief or item.tool_name or last_tool
                         yield item
                     elif item.kind == "final":
                         text = item.final_text or ""
                     elif item.kind == "failed":
                         error = item.error or "unknown error"
+            except Exception as exc:  # noqa: BLE001 — an adapter bug is a failed attempt
+                error = str(exc) or type(exc).__name__
+                _LOG.warning(
+                    "pipeline %s session %s phase %s attempt %d raised: %r",
+                    self._kind,
+                    self._session_id,
+                    phase.name,
+                    attempt,
+                    exc,
+                )
             finally:
                 await stream.aclose()
+            attempt_s = self._clock() - attempt_started
             duration = self._clock() - phase_started
-            ok, why = (False, error) if error else phase.validate(ctx, text)
+            if error:
+                ok, why = False, error
+            else:
+                ok, why = await asyncio.to_thread(phase.validate, ctx, text)
             if ok:
                 artifact = self._write_artifacts(phase, run["run"], suffix, text)
                 outputs[phase.name] = text
@@ -322,15 +374,41 @@ class PipelineRunner:
                 yield _status(f"phase {phase.name} finished in {_fmt_s(duration)}")
                 return
             reason = why or "unknown problem"
+            if phase.agent == "hermes" and attempt_ref is None:
+                recovered = await self._recover_hermes_ref(phase, ctx.started_at)
+                if recovered:
+                    phase_ref = recovered
+                    await self._remember_ref(phase, recovered)
             if attempt < max_attempts:
                 self._record(
                     state, run, phase, "retrying", attempt, duration, phase_ref, None, reason
                 )
+                dropped = ""
+                if (
+                    phase.agent == "opencode"
+                    and resume_ref is not None
+                    and resume_ref == self._inherited_ref
+                    and self._resume_ref == resume_ref
+                    and not activity
+                    and attempt_s < _STALE_REF_WINDOW_S
+                ):
+                    # The session inherited from a previous run looks stale /
+                    # invalid (quick failure, no output): retry without it.
+                    _LOG.warning(
+                        "pipeline %s session %s phase %s: dropping inherited opencode "
+                        "session %s after a quick silent failure",
+                        self._kind,
+                        self._session_id,
+                        phase.name,
+                        resume_ref,
+                    )
+                    self._resume_ref = self._inherited_ref = None
+                    dropped = f" (inherited session {resume_ref} looks stale)"
                 retry_ref = self._resume_ref if phase.agent == "opencode" else phase_ref
-                via = f" with --session {retry_ref}" if retry_ref else ""
+                via = f" with --session {retry_ref}" if retry_ref else " without --session"
                 yield _status(
                     f"stepping in: phase {phase.name} attempt {attempt} failed ({reason}); "
-                    f"retrying{via}"
+                    f"retrying{via}{dropped}"
                 )
                 continue
             self._record(state, run, phase, "failed", attempt, duration, phase_ref, None, reason)
@@ -341,13 +419,35 @@ class PipelineRunner:
             )
             self._save(state)
 
-    def _probe(self, phase: PhaseSpec) -> Callable[[], float | None] | None:
-        """Hermes prints nothing until a run ends: its profile files are the
-        liveness signal. Opencode streams NDJSON events, so no probe."""
-        if phase.agent != "hermes":
+    async def _recover_hermes_ref(self, phase: PhaseSpec, since: float) -> str | None:
+        """Newest session of the phase's profile started during this attempt
+        (hermes prints its session id only at the very end of a run)."""
+        profile_dir = Path(self._hermes_home) / "profiles" / phase.role
+        try:
+            return await asyncio.to_thread(
+                newest_session_id_from_store, profile_dir, since - _MTIME_SLACK_S
+            )
+        except Exception as exc:  # noqa: BLE001 — best effort
+            _LOG.warning("hermes session recovery failed: %s", exc)
             return None
-        profile = Path(self._hermes_home) / "profiles" / phase.role
-        return mtime_probe([profile, profile / "logs", profile / "sessions"])
+
+    def _probe(self, phase: PhaseSpec) -> Callable[[], float | None] | None:
+        """Liveness probes for quiet phases.
+
+        hermes prints nothing until a run ends: its profile files (logs/,
+        sessions/, state.db[-wal]) are the signal. The profile is SHARED by
+        every hermes run on it, so another concurrent run on the same profile
+        can also keep this phase alive (accepted: the run timeout still bounds
+        it). opencode streams NDJSON events, but a long silent tool call (e.g.
+        ``npm install``) only shows up as workdir file activity: bounded walk,
+        pruned dirs stat-ed but never descended into.
+        """
+        if phase.agent == "hermes":
+            profile = Path(self._hermes_home) / "profiles" / phase.role
+            return mtime_probe([profile, profile / "logs", profile / "sessions"])
+        if self._workdir:
+            return tree_probe(self._workdir, prune=is_pruned_dir)
+        return None
 
     async def _remember_ref(self, phase: PhaseSpec, ref: str) -> None:
         if phase.agent == "opencode":
@@ -389,7 +489,10 @@ class PipelineRunner:
 
     def _save(self, state: dict) -> None:
         state["updated"] = _now()
-        AtomicCounter(self._session_dir / STATE_FILE).set(state)
+        try:
+            AtomicCounter(self._session_dir / STATE_FILE).set(state)
+        except OSError as exc:  # disk full / volume gone: keep the run going
+            _LOG.warning("pipeline state %s not saved: %s", self._session_dir / STATE_FILE, exc)
 
     def _record(
         self,

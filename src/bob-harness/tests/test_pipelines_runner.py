@@ -343,3 +343,282 @@ async def test_hermes_retry_resumes_only_its_own_phase_session(cfg, tmp_path):
     assert (
         "materials-markets.md" in calls[2].prompt and "Previous attempt problem" in calls[2].prompt
     )
+
+
+# --------------------------------------------------------------------------
+# Chunk 2 review fixes
+# --------------------------------------------------------------------------
+
+
+def _only(runner, *names):
+    runner._phases = tuple(p for p in runner._phases if p.name in names)
+    return runner
+
+
+async def test_aclose_mid_phase_reaps_child_before_returning(cfg, tmp_path):
+    cfg.pipelines.status_interval_s = 0.05
+    closed: list = []
+
+    class Hanging:
+        async def run(self, spec):
+            try:
+                yield StreamEvent(kind="started", session_ref="s")
+                await asyncio.sleep(3600)
+            finally:
+                await asyncio.sleep(0.1)  # simulated SIGTERM -> reap
+                closed.append(True)
+
+    (tmp_path / "s").mkdir()
+    gen = _runner(cfg, tmp_path, "coding", Hanging(), {}).run(RunSpec(prompt="REQ"))
+    async for e in gen:
+        if "plan: running" in (e.text or ""):
+            break
+    await gen.aclose()
+    assert closed == [True]
+    assert load_pipeline_state(tmp_path / "s")["runs"][-1]["status"] == "cancelled"
+
+
+async def test_validator_runs_off_the_event_loop_thread(cfg, tmp_path):
+    import threading
+
+    from bob_harness.pipelines.phases import PhaseSpec
+
+    seen: list = []
+
+    def rec(ctx, text):
+        seen.append(threading.get_ident())
+        return True, ""
+
+    ad = PhaseAdapter({"plan": PLAN})
+    (tmp_path / "s").mkdir()
+    r = _runner(cfg, tmp_path, "coding", ad, {})
+    r._phases = (
+        PhaseSpec(name="plan", agent="opencode", role="plan", template="x", validator=rec),
+    )
+    _ = [e async for e in r.run(RunSpec(prompt="REQ"))]
+    assert seen and seen[0] != threading.get_ident()
+
+
+def _hermes_store(home, rows):
+    import sqlite3
+
+    prof = home / "profiles" / "simple"
+    prof.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(prof / "state.db")
+    con.execute("CREATE TABLE IF NOT EXISTS sessions (id TEXT, started_at REAL)")
+    con.executemany("INSERT INTO sessions VALUES (?, ?)", rows)
+    con.commit()
+    con.close()
+
+
+async def _silent_hermes_stall(cfg, tmp_path, row_age_s):
+    cfg.pipelines.stall_timeout_s = 0.3
+    home = tmp_path / "hermes"
+    _hermes_store(home, [("old_1", time.time() - 5000)])
+    specs: list = []
+
+    class Hermes:
+        async def run(self, spec):
+            specs.append(spec)
+            if len(specs) == 1:
+                _hermes_store(home, [("rec_1", time.time() - row_age_s)])
+                await asyncio.sleep(3600)  # hermes prints nothing, then stalls
+            r = tmp_path / "r"
+            r.mkdir(exist_ok=True)
+            (r / "materials-news.md").write_text("y" * 600)
+            yield StreamEvent(kind="final", final_text="ok", session_ref="rec_1")
+
+    (tmp_path / "s").mkdir()
+    refs: dict = {}
+    r = _only(
+        _runner(cfg, tmp_path, "research", Hermes(), refs, hermes_home=str(home)), "gather_news"
+    )
+    events = [e async for e in r.run(RunSpec(prompt="REQ"))]
+    return specs, events, refs
+
+
+async def test_hermes_stall_retry_resumes_session_recovered_from_store(cfg, tmp_path):
+    specs, events, refs = await _silent_hermes_stall(cfg, tmp_path, row_age_s=0)
+    assert [s.resume_ref for s in specs] == [None, "rec_1"]
+    assert any("retrying with --session rec_1" in (e.text or "") for e in events)
+    assert refs == {"hermes:simple": "rec_1"}
+    assert events[-1].kind == "final"
+
+
+async def test_hermes_stall_retry_fresh_when_store_has_no_newer_session(cfg, tmp_path):
+    specs, events, _ = await _silent_hermes_stall(cfg, tmp_path, row_age_s=1000)
+    assert [s.resume_ref for s in specs] == [None, None]
+    assert events[-1].kind == "final"
+
+
+async def test_adapter_exception_is_a_failed_attempt(cfg, tmp_path):
+    calls: list = []
+
+    class Raising:
+        async def run(self, spec):
+            calls.append(spec)
+            raise ValueError("workdir '/x' is not under opencode workdir_root")
+            yield  # pragma: no cover
+
+    (tmp_path / "s").mkdir()
+    events = [
+        e async for e in _runner(cfg, tmp_path, "coding", Raising(), {}).run(RunSpec(prompt="REQ"))
+    ]
+    assert len(calls) == 2
+    assert [e.kind for e in events if e.kind in ("final", "failed")] == ["failed"]
+    assert "after 2 attempt(s)" in events[-1].error and "workdir_root" in events[-1].error
+    run = load_pipeline_state(tmp_path / "s")["runs"][-1]
+    assert run["status"] == "failed" and run["phases"][0]["status"] == "failed"
+
+
+async def test_periodic_status_with_chatty_adapter(cfg, tmp_path):
+    cfg.pipelines.status_interval_s = 0.1
+
+    class Chatty:
+        async def run(self, spec):
+            for _ in range(14):
+                await asyncio.sleep(0.04)
+                yield StreamEvent(kind="chunk", text=".")
+            yield StreamEvent(kind="final", final_text=PLAN)
+
+    (tmp_path / "s").mkdir()
+    r = _only(_runner(cfg, tmp_path, "coding", Chatty(), {}), "plan")
+    events = [e async for e in r.run(RunSpec(prompt="REQ"))]
+    assert sum("[status] plan: running" in (e.text or "") for e in events) >= 2
+
+
+async def test_follow_up_note_names_previous_runs_plan(cfg, tmp_path):
+    ad = PhaseAdapter({"plan": PLAN, "code-reviewer": "NO_ISSUES", "build": "done"}, on_run=_touch)
+    (tmp_path / "s").mkdir()
+    _ = [e async for e in _runner(cfg, tmp_path, "coding", ad, {}).run(RunSpec(prompt="REQ"))]
+    for _n in (2, 3):
+        ad.specs.clear()
+        _ = [
+            e
+            async for e in _runner(cfg, tmp_path, "coding", ad, {}, follow_up=True).run(
+                RunSpec(prompt="more", resume_ref="ses_1")
+            )
+        ]
+    assert "previous plan: docs/PLAN-2.md" in ad.specs[0].prompt
+    assert (tmp_path / "w" / "docs" / "PLAN-3.md").exists()
+
+
+async def test_new_run_marks_stale_running_runs_interrupted(cfg, tmp_path):
+    from bob_harness.persist import AtomicCounter
+
+    (tmp_path / "s").mkdir()
+    AtomicCounter(tmp_path / "s" / "pipeline.json").set(
+        {"kind": "coding", "runs": [{"run": 1, "status": "running", "phases": []}]}
+    )
+    ad = PhaseAdapter({"plan": PLAN, "code-reviewer": "NO_ISSUES", "build": "done"}, on_run=_touch)
+    _ = [e async for e in _runner(cfg, tmp_path, "coding", ad, {}).run(RunSpec(prompt="REQ"))]
+    runs = load_pipeline_state(tmp_path / "s")["runs"]
+    assert [r["status"] for r in runs] == ["interrupted", "done"]
+
+
+async def test_stale_inherited_opencode_ref_is_dropped_for_retry(cfg, tmp_path):
+    class StaleAware(PhaseAdapter):
+        async def run(self, spec):
+            if spec.resume_ref == "old":
+                self.specs.append(spec)
+                yield StreamEvent(kind="failed", error="opencode exited with code 1: no session")
+                return
+            async for e in super().run(spec):
+                yield e
+
+    ad = StaleAware(
+        {"plan": PLAN, "code-reviewer": "NO_ISSUES", "build": "done"}, on_run=_touch, ref="ses_new"
+    )
+    (tmp_path / "s").mkdir()
+    refs: dict = {}
+    events = [
+        e
+        async for e in _runner(cfg, tmp_path, "coding", ad, refs, follow_up=True).run(
+            RunSpec(prompt="more", resume_ref="old")
+        )
+    ]
+    assert [s.resume_ref for s in ad.specs[:3]] == ["old", None, "ses_new"]
+    assert any("without --session" in (e.text or "") for e in events)
+    assert refs == {"opencode": "ses_new"} and events[-1].kind == "final"
+
+
+async def test_failing_own_ref_is_kept_for_retry(cfg, tmp_path):
+    """Only an INHERITED ref is dropped; this run's own session is resumed."""
+    cfg.pipelines.phase_retries = 1
+
+    class FailOnce(PhaseAdapter):
+        async def run(self, spec):
+            if spec.agent == "code-reviewer" and not getattr(self, "failed_once", False):
+                self.failed_once = True
+                self.specs.append(spec)
+                yield StreamEvent(kind="failed", error="boom")
+                return
+            async for e in super().run(spec):
+                yield e
+
+    ad = FailOnce({"plan": PLAN, "code-reviewer": "NO_ISSUES", "build": "done"}, on_run=_touch)
+    (tmp_path / "s").mkdir()
+    _ = [e async for e in _runner(cfg, tmp_path, "coding", ad, {}).run(RunSpec(prompt="REQ"))]
+    assert [s.resume_ref for s in ad.specs[1:3]] == ["ses_1", "ses_1"]
+
+
+async def test_silent_opencode_phase_kept_alive_by_workdir_activity(cfg, tmp_path):
+    cfg.pipelines.stall_timeout_s = 0.3
+    wd = tmp_path / "w"
+    (wd / "node_modules").mkdir(parents=True)
+    specs: list = []
+
+    class NpmInstall:
+        async def run(self, spec):
+            specs.append(spec)
+            yield StreamEvent(kind="started", session_ref="ses_1")
+            for i in range(10):  # long silent npm install: new package dirs
+                await asyncio.sleep(0.1)
+                (wd / "node_modules" / f"pkg{i}").mkdir()
+            yield StreamEvent(kind="final", final_text=PLAN, session_ref="ses_1")
+
+    (tmp_path / "s").mkdir()
+    r = _only(_runner(cfg, tmp_path, "coding", NpmInstall(), {}), "plan")
+    events = [e async for e in r.run(RunSpec(prompt="REQ"))]
+    assert not any("stepping in" in (e.text or "") for e in events)
+    assert len(specs) == 1 and events[-1].kind == "final"
+
+
+async def test_model_override_only_reaches_opencode_phases(cfg, tmp_path):
+    def write(spec):
+        r = tmp_path / "r"
+        r.mkdir(exist_ok=True)
+        for name in ("materials-news.md", "materials-markets.md", "report.md"):
+            (r / name).write_text("y" * 2000)
+
+    ad = PhaseAdapter({"simple": "ok", "researcher": "ok"}, on_run=write)
+    (tmp_path / "s").mkdir()
+    _ = [
+        e
+        async for e in _runner(cfg, tmp_path, "research", ad, {}).run(
+            RunSpec(prompt="REQ", model="glm-x")
+        )
+    ]
+    assert [s.model for s in ad.specs] == [None, None, None]
+    ad2 = PhaseAdapter({"plan": PLAN}, on_run=_touch)
+    (tmp_path / "s2").mkdir()
+    r = _only(_runner(cfg, tmp_path, "coding", ad2, {}), "plan")
+    r._session_dir = tmp_path / "s2"
+    _ = [e async for e in r.run(RunSpec(prompt="REQ", model="glm-x"))]
+    assert ad2.specs[0].model == "glm-x"
+
+
+def test_results_dir_for_uses_local_date(cfg):
+    from datetime import datetime
+
+    today = datetime.now().astimezone().date().isoformat()
+    assert results_dir_for(cfg, "S").endswith(f"/{today}/S")
+
+
+async def test_unwritable_state_does_not_break_the_run(cfg, tmp_path):
+    ad = PhaseAdapter({"plan": PLAN}, on_run=_touch)
+    (tmp_path / "blocker").write_text("a file, not a dir")
+    r = _only(_runner(cfg, tmp_path, "coding", ad, {}), "plan")
+    r._session_dir = tmp_path / "blocker" / "s"  # every pipeline.json write raises OSError
+    events = [e async for e in r.run(RunSpec(prompt="REQ"))]
+    assert events[-1].kind == "final"

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import time
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
@@ -25,7 +26,7 @@ from pathlib import Path
 
 from bob_harness.adapters.base import StreamEvent
 
-__all__ = ["STALL_CANCEL_MSG", "Tick", "mtime_probe", "supervise_stream"]
+__all__ = ["STALL_CANCEL_MSG", "Tick", "mtime_probe", "supervise_stream", "tree_probe"]
 
 STALL_CANCEL_MSG = "stall"
 
@@ -56,6 +57,55 @@ def mtime_probe(paths: Iterable[Path | str]) -> Callable[[], float | None]:
                     continue
                 if newest is None or mtime > newest:
                     newest = mtime
+        return newest
+
+    return probe
+
+
+def tree_probe(
+    root: Path | str,
+    *,
+    prune: Callable[[str], bool] = lambda name: False,
+    max_depth: int = 3,
+    max_entries: int = 2000,
+) -> Callable[[], float | None]:
+    """Newest mtime in a bounded walk of ``root`` (opencode workdir liveness).
+
+    Pruned dirs (``node_modules``, dot-dirs ...) are stat-ed but never
+    descended into: a new package dir still bumps ``node_modules``' own mtime,
+    so a silent ``npm install`` counts as activity while the walk stays cheap.
+    At most ``max_entries`` entries down to ``max_depth`` levels are stat-ed.
+    """
+    base = Path(root)
+
+    def probe() -> float | None:
+        newest: float | None = None
+        seen = 0
+        stack: list[tuple[str, int]] = [(str(base), 0)]
+        try:
+            newest = os.stat(base).st_mtime
+        except OSError:
+            return None
+        while stack and seen < max_entries:
+            path, depth = stack.pop()
+            try:
+                entries = os.scandir(path)
+            except OSError:
+                continue
+            with entries:
+                for entry in entries:
+                    seen += 1
+                    if seen > max_entries:
+                        break
+                    try:
+                        mtime = entry.stat(follow_symlinks=False).st_mtime
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if newest is None or mtime > newest:
+                        newest = mtime
+                    if is_dir and depth + 1 < max_depth and not prune(entry.name):
+                        stack.append((entry.path, depth + 1))
         return newest
 
     return probe
@@ -126,6 +176,10 @@ async def supervise_stream(
         raise
     finally:
         if pending is not None and not pending.done():
+            # Reached with the stall cancel already sent when the CONSUMER
+            # cancels us while we wait for the stall reap: never cancel the
+            # adapter a second time (that would interrupt its SIGTERM ->
+            # SIGKILL escalation), just keep waiting for it to finish.
             if not cancel_sent:
                 pending.cancel(msg=cancel_msg)
             # Never a second cancel: the reap (kill escalation) runs to the end.
