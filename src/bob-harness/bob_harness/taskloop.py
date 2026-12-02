@@ -420,10 +420,27 @@ class TaskLoop:
         if session is None:
             # Restored gate: re-open the persisted session (transcript intact).
             session_id = live.get("session_id")
-            session = await self._manager.get_or_create(
-                session_id if isinstance(session_id, str) and session_id.strip() else None,
-                channel_handle=None,
-            )
+            try:
+                session = await self._manager.get_or_create(
+                    session_id if isinstance(session_id, str) and session_id.strip() else None,
+                    channel_handle=None,
+                )
+            except ValueError as exc:
+                # Task 26: the parked session was /clear-ed (agent_failed after
+                # the restart is clearable). Resume in a fresh task session —
+                # the restored resume prompt was already built at replay time.
+                _LOG.warning(
+                    "task %s: gate session %s gone (%s); resuming in a fresh session",
+                    task_id,
+                    session_id,
+                    exc,
+                )
+                session = await self._manager.get_or_create(
+                    None, title=f"T<{task_id}>: resumed after session cleared"
+                )
+                AtomicCounter(task.directory / _STATE_FILENAME).set(
+                    {"agent_session": session.id, "updated": _utc_now()}
+                )
         agent = live.get("agent")
         if not isinstance(agent, str) or not agent.strip():
             agent = self._transcript_agent(session) or "hermes"

@@ -618,6 +618,57 @@ async def test_gate_park_and_resume(cfg) -> None:
         await loop.stop()
 
 
+async def test_answer_restored_gate_whose_session_was_cleared(cfg) -> None:
+    """Task 26: a gate parked before a restart leaves its session
+    agent_failed (clearable). Answering after /clear must not crash on the
+    vanished session: the task resumes in a fresh task session."""
+    import json as _json
+
+    cfg = _tweak(cfg, poll_seconds=0.05)
+    bus = _Bus()
+    store = TaskStore(cfg, bus=bus)
+    store.create_inbox_task("cleared gate marker", origin="user", task_id=_T1)
+
+    runs: list[dict] = []
+
+    def planner(spec: RunSpec, index: int) -> list[tuple[float, StreamEvent]]:
+        if len(runs) == 1:  # shared across both loops' adapters (index resets)
+            raw = _json.dumps({"gate_question": "which env?"})
+            return [(0.0, StreamEvent(kind="system", raw=raw))]
+        return [(0.0, _final("final after cleared answer"))]
+
+    loop = TaskLoop(
+        cfg, SessionManager(cfg, bus=bus), bus=bus,
+        adapter_factory=_factory(runs, planner), router=_Router(_analysis("seed", mode="gate")),
+    )
+    loop.start()
+    try:
+        await _wait_state(store, _T1, "WAITING_INPUT")
+    finally:
+        await loop.stop()  # the "restart"
+    old_session = store.read_state(_T1)["agent_session"]
+    manager = SessionManager(cfg, bus=bus)
+    manager.replay()  # boot: the mid-run session becomes agent_failed
+    assert _session_meta(cfg, old_session)["state"] == "agent_failed"
+    loop2 = TaskLoop(
+        cfg, manager, bus=bus,
+        adapter_factory=_factory(runs, planner), router=_Router(_analysis("seed", mode="gate")),
+    )
+    assert loop2.replay()["gate_restored"] == 1
+    manager.delete(old_session)  # /clear agent_failed
+    loop2.start()
+    try:
+        await loop2.answer(_T1, "staging")
+        await _wait_state(store, _T1, "DONE")
+        new_session = store.read_state(_T1)["agent_session"]
+        assert new_session != old_session
+        assert _session_meta(cfg, new_session)["title"].startswith(f"T<{_T1}>:")
+        assert not (manager.sessions_root / old_session).exists()
+        assert "gate_answered" in _kinds_of(store, _T1)
+    finally:
+        await loop2.stop()
+
+
 async def test_oneway_ignores_gate_question(cfg) -> None:
     import json as _json
 
