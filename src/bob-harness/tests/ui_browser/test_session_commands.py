@@ -6,8 +6,12 @@ renders it as a ``[harness]`` (ok) / ``[error]`` block and applies its intents
 reach the router or the adapter.
 """
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 
+from bob_harness.session_manager import SessionManager
 from tests.ui_browser.conftest import HERMES_SESSION_REF, block_types, shot
 
 pytestmark = pytest.mark.browser
@@ -165,3 +169,78 @@ def test_new_mid_run_retires_streaming_block(page, ui_server) -> None:
         }"""
     )
     assert "Yo!" not in retired.inner_text()
+
+
+# ----------------------------------------------------------------------
+# Task 26: /clear (deletes; the current session's deletion unpins like /new)
+# ----------------------------------------------------------------------
+def _seed_idle_sessions(cfg, count: int) -> list[str]:
+    """Idle web sessions written straight to disk (a second manager, like
+    the terminal CLI would): the gateway's /clear scans meta.json."""
+
+    async def _build() -> list[str]:
+        manager = SessionManager(cfg)
+        ids = []
+        for index in range(count):
+            session = await manager.get_or_create(title=f"Seeded {index}")
+            await session.append_event("user", {"text": "hi", "source": "web"})
+            for state in ("routing", "agent_running", "relaying", "idle"):
+                await manager.move(session, state)
+            ids.append(session.id)
+        return ids
+
+    # sync Playwright owns this thread's event loop: build on a worker thread
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, _build()).result()
+
+
+def test_clear_current_unpins_and_deletes(page, ui_server) -> None:
+    first = _first_turn(page)
+    _send(page, "/clear")
+    block = page.wait_for_selector(f"#chatlog .msg-harness >> text=cleared session {first}")
+    assert "new conversation" in block.inner_text()
+    page.wait_for_function("document.getElementById('session-id-input').value === ''")
+    assert page.inner_text("#session-label") == "no session yet"
+    assert _session_dirs(ui_server) == []
+    shot(page, "26-clear-current")
+    _send(page, "hello again")
+    page.wait_for_function(
+        f"(function () {{ var v = document.getElementById('session-id-input').value;"
+        f" return v !== '' && v !== '{first}'; }})()"
+    )
+    second = page.input_value("#session-id-input")
+    assert second != first
+    page.wait_for_selector("#chatlog .msg-response")
+    assert _session_dirs(ui_server) == [second]
+    assert ui_server["adapter"].specs[-1].resume_ref is None
+
+
+def test_clear_status_lists_cleared_ids(page, ui_server, cfg) -> None:
+    seeded = _seed_idle_sessions(cfg, 2)
+    _send(page, "/clear idle")
+    block = page.wait_for_selector("#chatlog .msg-harness >> text=cleared 2 idle sessions")
+    text = block.inner_text()
+    assert all(sid in text for sid in seeded)
+    assert "new conversation" not in text  # nothing was pinned
+    assert _session_dirs(ui_server) == []
+    assert ui_server["adapter"].specs == []
+    shot(page, "26-clear-status")
+
+
+def test_clear_unknown_target_is_an_error(page, ui_server) -> None:
+    _send(page, "/clear foo")
+    block = page.wait_for_selector(
+        "#chatlog .msg-error >> text=unknown session id or status: foo"
+    )
+    assert "statuses: agent_failed, archived, created, failed, idle" in block.inner_text()
+    assert ui_server["adapter"].specs == []
+    assert page.input_value("#session-id-input") == ""
+    shot(page, "26-clear-error")
+
+
+def test_help_lists_clear(page, ui_server) -> None:
+    _send(page, "/help")
+    block = page.wait_for_selector("#chatlog .msg-harness >> text=commands:")
+    assert "/clear [id|status]" in block.inner_text()
+    assert ui_server["adapter"].specs == []
+    shot(page, "26-help-clear")
