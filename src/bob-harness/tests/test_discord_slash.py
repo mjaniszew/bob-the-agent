@@ -121,6 +121,24 @@ async def test_callback_defers_then_invokes_with_command_text() -> None:
     assert recorder.calls[-1] == (plain, "/sessions", 1)
 
 
+async def test_clear_has_optional_target_option() -> None:
+    """Task 26: /clear's ``target`` is an optional string; omitted -> ``/clear``
+    (the current session), given -> ``/clear <target>``."""
+    recorder = _Recorder()
+    tree = build_tree(_client(), default_registry(), recorder)
+    clear = tree.get_command("clear")
+    assert clear is not None
+    (option,) = clear.to_dict(tree)["options"]
+    assert option["type"] == 3 and option["name"] == "target"
+    assert option.get("required", False) is False
+    bare = FakeInteraction(FakeUser(5101), FakeChannel(5100))
+    await clear.callback(bare, target=None)
+    assert recorder.calls[-1] == (bare, "/clear", 1)
+    given = FakeInteraction(FakeUser(5101), FakeChannel(5100))
+    await clear.callback(given, target="ABCD2345")
+    assert recorder.calls[-1] == (given, "/clear ABCD2345", 1)
+
+
 async def test_callback_optional_param_omitted() -> None:
     registry = CommandRegistry()
 

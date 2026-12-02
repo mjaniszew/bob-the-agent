@@ -1573,3 +1573,174 @@ async def test_status_milestones_update_placeholder_ticks_do_not(
         "-# ⏳ working on: news app",
         "-# ⏳ working on: news app\n-# phase plan started (agent=opencode)",
     ]
+
+
+# ----------------------------------------------------------------------
+# Task 26: /clear applies like /new when the channel's session is deleted
+# ----------------------------------------------------------------------
+
+
+async def test_clear_current_deletes_and_opens_fresh_thread(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, adapter, client = await _make_bot(cfg, monkeypatch, chunk_ms=1.0)
+    chan = client.channels[5100]
+    session_s = await _guild_turn(bot, client, 5100, 5101, "first")
+    assert session_s.state == "idle"
+    specs_before = len(adapter.specs)
+    await bot.on_message(make_message(client, "/clear", channel=chan, user=FakeUser(5101)))
+    assert not (manager.sessions_root / session_s.id).exists()
+    assert len(chan.threads_created) == 1
+    thread = chan.threads_created[0]
+    assert thread.name.startswith("New chat ")
+    assert client.sent_to[thread.id] == ["🆕 conversation started"]
+    lead = client.sent_to[chan.id][-1]
+    assert lead.startswith(f"cleared session {session_s.id} — ")
+    assert "new conversation" not in lead  # the web-oriented line is dropped
+    fresh = manager.find_by_channel(f"discord:{thread.id}")
+    assert fresh is not None and fresh.id != session_s.id
+    notes = [r for r in transcript_records(cfg, fresh.id) if r.get("kind") == "note"]
+    assert notes and notes[-1]["data"] == {
+        "note": "new conversation started", "cleared": session_s.id
+    }
+    assert len(adapter.specs) == specs_before  # never routed
+    assert session_s.id not in bot._session_channels
+    assert bot._session_channels[fresh.id] == thread.id
+
+
+async def test_clear_current_without_threads_rebinds_channel(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, _adapter, client = await _make_bot(
+        cfg, monkeypatch, chunk_ms=1.0, allow_threads=False
+    )
+    chan = client.channels[5100]
+    session_s = await _guild_turn(bot, client, 5100, 5101, "first")
+    sent_before = len(client.sent_to[chan.id])
+    await bot.on_message(make_message(client, "/clear", channel=chan, user=FakeUser(5101)))
+    replies = client.sent_to[chan.id][sent_before:]
+    assert len(replies) == 2
+    assert replies[0].startswith(f"cleared session {session_s.id}")
+    assert replies[1] == "🆕 conversation started"
+    assert chan.threads_created == []
+    fresh = manager.find_by_channel(f"discord:{chan.id}")
+    assert fresh is not None and fresh.id != session_s.id
+    assert not (manager.sessions_root / session_s.id).exists()
+
+
+async def test_clear_other_session_keeps_channel_session(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, _adapter, client = await _make_bot(cfg, monkeypatch, chunk_ms=1.0)
+    chan = client.channels[5100]
+    client.text_channel(5300)
+    own = await _guild_turn(bot, client, 5100, 5101, "mine")
+    other = await _guild_turn(bot, client, 5300, 5101, "elsewhere")
+    await bot.on_message(
+        make_message(client, f"/clear {other.id}", channel=chan, user=FakeUser(5101))
+    )
+    assert client.sent_to[chan.id][-1].startswith(f"cleared session {other.id} — ")
+    assert "new conversation" not in client.sent_to[chan.id][-1]
+    assert not (manager.sessions_root / other.id).exists()
+    assert manager.find_by_channel("discord:5100").id == own.id
+    assert chan.threads_created == []
+    assert other.id not in bot._session_channels
+
+
+async def test_clear_status_including_current(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, _adapter, client = await _make_bot(cfg, monkeypatch, chunk_ms=1.0)
+    chan = client.channels[5100]
+    client.text_channel(5300)
+    own = await _guild_turn(bot, client, 5100, 5101, "mine")
+    other = await _guild_turn(bot, client, 5300, 5101, "elsewhere")
+    assert own.id in bot._session_channels and other.id in bot._session_channels
+    await bot.on_message(make_message(client, "/clear idle", channel=chan, user=FakeUser(5101)))
+    assert not (manager.sessions_root / own.id).exists()
+    assert not (manager.sessions_root / other.id).exists()
+    assert client.sent_to[chan.id][-1].startswith("cleared 2 idle sessions: ")
+    assert len(chan.threads_created) == 1
+    thread = chan.threads_created[0]
+    assert client.sent_to[thread.id] == ["🆕 conversation started"]
+    assert own.id not in bot._session_channels
+    assert other.id not in bot._session_channels
+    fresh = manager.find_by_channel(f"discord:{thread.id}")
+    assert fresh is not None and fresh.id not in {own.id, other.id}
+
+
+async def test_clear_busy_current_refused(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, _adapter, client = await _make_bot(cfg, monkeypatch, chunk_ms=1.0)
+    chan = client.channels[5100]
+    session_s = await _guild_turn(bot, client, 5100, 5101, "start")
+    await manager.move(session_s, "routing")
+    await manager.move(session_s, "agent_running")
+    await bot.on_message(make_message(client, "/clear", channel=chan, user=FakeUser(5101)))
+    assert "busy (agent_running)" in client.sent_to[chan.id][-1]
+    assert (manager.sessions_root / session_s.id).is_dir()
+    assert chan.threads_created == []
+    assert manager.find_by_channel("discord:5100").id == session_s.id
+
+
+async def test_clear_no_active_session_replies_plainly(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, adapter, client = await _make_bot(cfg, monkeypatch, delay_s=0.0)
+    chan = client.channels[5100]
+    await bot.on_message(make_message(client, "/clear", channel=chan, user=FakeUser(5101)))
+    assert client.sent_to[chan.id] == ["no active session — nothing to clear"]
+    assert chan.threads_created == [] and adapter.specs == []
+    assert session_dir_count(manager) == 0
+
+
+async def test_clear_slash_interaction_announces_thread(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, _adapter, client = await _make_bot(cfg, monkeypatch, chunk_ms=1.0)
+    chan = client.channels[5100]
+    session_s = await _guild_turn(bot, client, 5100, 5101, "first")
+    sent_before = list(client.sent_to[chan.id])
+    interaction = FakeInteraction(FakeUser(5101), chan)
+    await bot.handle_interaction_command(interaction, "/clear")
+    assert len(chan.threads_created) == 1
+    thread = chan.threads_created[0]
+    texts = interaction.followup.texts
+    assert len(texts) == 2
+    assert texts[0].startswith(f"cleared session {session_s.id} — ")
+    assert texts[1] == f"🆕 conversation started in <#{thread.id}>"
+    assert client.sent_to[thread.id] == ["🆕 conversation started"]
+    assert client.sent_to[chan.id] == sent_before
+    assert not (manager.sessions_root / session_s.id).exists()
+
+
+async def test_clear_vanished_current_still_starts_fresh(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``session X no longer exists`` (cleared elsewhere) carries new_session
+    with nothing cleared: the channel still gets a fresh session."""
+    bot, _bus, manager, _adapter, client = await _make_bot(
+        cfg, monkeypatch, chunk_ms=1.0, allow_threads=False
+    )
+    chan = client.channels[5100]
+    replies: list[str] = []
+
+    async def reply(part: str) -> None:
+        replies.append(part)
+
+    result = CommandResult(
+        text="session GONE2345 no longer exists — nothing to clear\nnew conversation — x",
+        command="clear",
+        new_session=True,
+        data={"cleared": [], "status": None},
+    )
+    assert await bot._apply_command(chan, result, reply, current_id="GONE2345") is True
+    assert replies == [
+        "session GONE2345 no longer exists — nothing to clear",
+        "🆕 conversation started",
+    ]
+    fresh = manager.find_by_channel(f"discord:{chan.id}")
+    assert fresh is not None
+    notes = [r for r in transcript_records(cfg, fresh.id) if r.get("kind") == "note"]
+    assert notes[-1]["data"] == {"note": "new conversation started", "cleared": "GONE2345"}

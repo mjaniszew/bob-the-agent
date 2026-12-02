@@ -641,6 +641,27 @@ class DiscordBot:
             await reply(f"command failed: {exc}")
             return False
         self._log.info("/new archived session %s for channel %s", existing.id, handle)
+        return await self._start_fresh(
+            channel, reply, prior=existing.id, announce_thread=announce_thread
+        )
+
+    async def _start_fresh(
+        self,
+        channel: object,
+        reply: Reply,
+        *,
+        prior: str | None,
+        note_key: str = "prior",
+        announce_thread: bool = False,
+        lead: str | None = None,
+    ) -> bool:
+        """Open a fresh session in a new thread (or the same channel when
+        threads are unavailable), note the link to ``prior`` under
+        ``note_key`` and acknowledge. ``lead`` (e.g. the /clear result line)
+        is sent through ``reply`` before the acknowledgement. No state check:
+        callers settle that (/new archives, /clear already deleted)."""
+        if lead:
+            await reply(lead)
         short = datetime.now(UTC).strftime("%H:%M")
         thread = None
         try:
@@ -651,7 +672,7 @@ class DiscordBot:
         target = thread if thread is not None else channel
         fresh = await self._manager.get_or_create(channel_handle=f"discord:{target.id}")
         await fresh.append_event(
-            "note", {"note": "new conversation started", "prior": existing.id}
+            "note", {"note": "new conversation started", note_key: prior}
         )
         self._session_channels[fresh.id] = target.id
         if thread is None:
@@ -717,7 +738,9 @@ class DiscordBot:
             self._log.warning("discord command not handled by the registry: %.40r", text)
             await reply("command failed: not handled")
             return False
-        applied = await self._apply_command(channel, result, reply, interaction=interaction)
+        applied = await self._apply_command(
+            channel, result, reply, interaction=interaction, current_id=ctx.current_session_id
+        )
         return bool(result.ok and applied)
 
     async def _apply_command(
@@ -727,7 +750,24 @@ class DiscordBot:
         reply: Reply,
         *,
         interaction: bool = False,
+        current_id: str | None = None,
     ) -> bool:
+        if result.command == "clear":
+            for cleared in result.data.get("cleared") or []:
+                self._session_channels.pop(cleared, None)
+            if result.new_session:
+                # The channel's session is gone (deleted or already missing):
+                # nothing to archive. ``current_id`` was captured before the
+                # dispatch deleted it. Drop the web-oriented second line.
+                lead = result.text.split("\n")[0]
+                return await self._start_fresh(
+                    channel,
+                    reply,
+                    prior=current_id,
+                    note_key="cleared",
+                    announce_thread=interaction,
+                    lead=lead,
+                )
         if result.new_session:
             # unchanged /new flow (archive + thread)
             return await self._handle_new(channel, reply, announce_thread=interaction)
