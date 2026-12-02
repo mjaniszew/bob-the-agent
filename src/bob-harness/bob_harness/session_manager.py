@@ -14,6 +14,12 @@ The :class:`SessionManager` wraps the per-session machinery of
   session is created — unless a ``channel_handle`` is given and another live
   (non-archived) session already owns that channel (channel mapping, section
   2.4), in which case THAT session is reused.
+- **Delete (/clear, task 26)** — :meth:`delete` removes ``sessions/<id>/``
+  after validating the id and refusing busy sessions
+  (:class:`~bob_harness.errors.SessionBusyError`), tombstones and evicts the
+  cached instance. A cached session whose ``meta.json`` vanished (deleted by
+  another process, e.g. the terminal CLI) is evicted lazily by
+  :meth:`get_or_create` / :meth:`find_by_channel`.
 - **Agent-to-agent handoff (section 3.2)** — :meth:`create_child` spawns a
   child session (``parent_session``, ``depth = parent.depth + 1``, title from
   the handoff prompt) after the ``cfg.handoff.max_depth`` cap check, rejects
@@ -53,14 +59,16 @@ import json
 import logging
 import os
 import re
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from bob_harness.config import HarnessConfig
+from bob_harness.errors import SessionBusyError
 from bob_harness.persist import AtomicCounter, JsonlWriter, append_text, read_jsonl
 from bob_harness.pipelines.runner import mark_running_runs_interrupted
-from bob_harness.session import META_KEYS, Session, new_session_id
+from bob_harness.session import BUSY_STATES, META_KEYS, Session, new_session_id
 
 __all__ = ["SessionManager"]
 
@@ -125,7 +133,11 @@ class SessionManager:
                 )
             cached = self._sessions.get(session_id)
             if cached is not None:
-                return cached
+                if self._is_live(cached):
+                    return cached
+                # Deleted by another process (terminal CLI /clear): evict and
+                # fall through to the disk path's honest "unknown session id".
+                self._sessions.pop(session_id, None)
             directory = self._root / session_id
             if not (directory / _META_FILENAME).is_file():
                 raise ValueError(f"unknown session id {session_id!r}: no meta.json under {directory}")
@@ -148,6 +160,9 @@ class SessionManager:
         """Registry-first, then a sorted meta.json disk scan: the first live
         (non-archived) session bound to ``channel_handle``, else ``None``.
         Unreadable metas are skipped silently (the scan is best-effort)."""
+        stale = [sid for sid, session in self._sessions.items() if not self._is_live(session)]
+        for sid in stale:  # deleted elsewhere (terminal CLI /clear): evict
+            self._sessions.pop(sid, None)
         for session in self._sessions.values():
             if not session.archived and session.channel == channel_handle:
                 return session
@@ -172,6 +187,40 @@ class SessionManager:
 
     # Kept for existing callers.
     _find_live_by_channel = find_by_channel
+
+    @staticmethod
+    def _is_live(session: Session) -> bool:
+        """A cached instance is live while it is not tombstoned and its
+        ``meta.json`` still exists on disk."""
+        return not session.deleted and (session.session_dir / _META_FILENAME).is_file()
+
+    def delete(self, session_id: str) -> None:
+        """Permanently remove ``sessions/<id>/`` (meta, transcript, pipeline
+        state) and evict the registry entry.
+
+        Malformed ids, unknown ids and symlinked dirs raise
+        :class:`ValueError`; a mid-run session (cached instance OR on-disk
+        meta in :data:`~bob_harness.session.BUSY_STATES`) raises
+        :class:`~bob_harness.errors.SessionBusyError` and nothing is touched.
+        A cached instance is tombstoned so surviving references never
+        re-create the directory. Synchronous on purpose: inside the gateway's
+        event loop the busy check and the removal cannot interleave with a
+        turn starting."""
+        if _SESSION_ID_PATTERN.fullmatch(session_id or "") is None:
+            raise ValueError(f"invalid session id {session_id!r}: expected 8 chars from A-Z2-7")
+        directory = self._root / session_id
+        if directory.is_symlink() or not (directory / _META_FILENAME).is_file():
+            raise ValueError(f"unknown session id {session_id!r}")
+        cached = self._sessions.get(session_id)
+        meta = self._read_meta(directory / _META_FILENAME) or {}
+        for state in (cached.state if cached is not None else None, meta.get("state")):
+            if state in BUSY_STATES:
+                raise SessionBusyError(session_id, str(state))
+        shutil.rmtree(directory)
+        if cached is not None:
+            cached.mark_deleted()
+        self._sessions.pop(session_id, None)
+        _LOG.info("deleted session %s", session_id)
 
     async def bind_channel(self, session_id: str, channel_handle: str) -> Session:
         """Rebind ``channel_handle`` to the live session ``session_id``: any

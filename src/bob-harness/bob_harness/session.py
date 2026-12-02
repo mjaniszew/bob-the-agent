@@ -65,6 +65,7 @@ from bob_harness.persist import AtomicCounter, JsonlWriter
 
 __all__ = [
     "ACCEPTS_USER_MESSAGE",
+    "BUSY_STATES",
     "EVENTS",
     "META_KEYS",
     "STATES",
@@ -103,6 +104,8 @@ STATES: set[str] = set(TRANSITIONS) | {
 ACCEPTS_USER_MESSAGE: frozenset[str] = frozenset(
     {"created", "idle", "failed", "agent_failed", "routing"}
 )
+# Mid-run states: a session in one of these is never deleted (/clear refuses).
+BUSY_STATES: frozenset[str] = frozenset({"routing", "agent_running", "relaying"})
 
 # Transcript event kinds; unknown kinds raise ValueError (decision 4).
 EVENTS: set[str] = {
@@ -213,6 +216,9 @@ class Session:
         self._counter = meta
         self._data: dict = _normalize_meta(dict(self._counter.load()), self._session_dir)
         self._lock = asyncio.Lock()
+        # Tombstone (SessionManager.delete): once the dir is removed, surviving
+        # references must never re-create it (persist re-creates parents).
+        self._deleted = False
 
     # ------------------------------------------------------------------
     # Constructors
@@ -421,13 +427,26 @@ class Session:
         self._append_line("state_change", {"from": old, "archived": True}, state="archived")
         self._write_meta()
 
+    def mark_deleted(self) -> None:
+        """Tombstone this instance after its directory was removed: later
+        transcript/meta writes log a warning and do nothing."""
+        self._deleted = True
+
+    @property
+    def deleted(self) -> bool:
+        return self._deleted
+
     # ------------------------------------------------------------------
     # Internal, non-reentrant helpers (callers hold the invariants)
     # ------------------------------------------------------------------
     def _append_line(self, kind: str, data: dict | None, *, state: str | None = None) -> None:
         """Append one transcript line; the caller already owns serialization
         (the asyncio.Lock in the async paths, or single-threaded boot duties
-        otherwise). Does not touch meta.json."""
+        otherwise). Does not touch meta.json. A deleted session (tombstoned
+        by :meth:`mark_deleted`) logs a warning and writes nothing."""
+        if self._deleted:
+            _LOG.warning("session %s: write after delete ignored", self.id)
+            return
         line: dict = {
             "ts": _now(),
             "session_id": self.id,
@@ -441,6 +460,9 @@ class Session:
     def _write_meta(self) -> None:
         """Atomically rewrite the full 10-key meta mapping; ``updated``
         refreshes, ``created`` (and everything else in ``_data``) is written
-        unchanged."""
+        unchanged. A deleted session logs a warning and writes nothing."""
+        if self._deleted:
+            _LOG.warning("session %s: write after delete ignored", self.id)
+            return
         self._data["updated"] = _now()
         self._counter.set(dict(self._data))

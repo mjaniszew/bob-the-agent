@@ -22,6 +22,7 @@ __all__ = [
     "ConfigLoadError",
     "ConfigValidationError",
     "MemoryBudgetError",
+    "SessionBusyError",
     "SessionFSMError",
 ]
 
@@ -107,3 +108,24 @@ class MemoryBudgetError(ConfigError):
         super().__init__(
             filename, f"{filename} budget {budget} exceeded: {post_len} chars post-edit"
         )
+
+
+class SessionBusyError(ConfigError):
+    """A session operation (delete) refused because the session is mid-run.
+
+    Raised by :meth:`bob_harness.session_manager.SessionManager.delete` when
+    the cached instance or the on-disk meta is in
+    :data:`bob_harness.session.BUSY_STATES`; nothing is touched. Subclasses
+    :class:`ConfigError` (not ``ValueError``) — harness single catch-family
+    convention, same as :class:`SessionFSMError` — so the gateway's plain
+    ``except ValueError`` -> 404 paths never swallow "busy".
+
+    Attributes:
+        session_id: id of the refused session (also the inherited ``key``).
+        state: the busy state that blocked the operation.
+    """
+
+    def __init__(self, session_id: str, state: str) -> None:
+        self.session_id = session_id
+        self.state = state
+        super().__init__(session_id, f"session {session_id} is busy ({state})")
