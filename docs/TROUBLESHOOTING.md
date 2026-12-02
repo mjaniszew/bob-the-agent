@@ -357,22 +357,40 @@ ls -la volumes/agent/profiles/<name>/
 
 **Symptoms**: Picking a slash command shows "The application did not respond", or the `/` menu lists old Hermes commands (`/model`, `/yolo`, `/resume`, ...)
 
-**Cause**: the bot application's global slash commands are stale (registered by the legacy Hermes Discord gateway) and nothing answers them. bob-harness replaces them with its own commands (`/help /sessions /session /new /status`) on every start.
+**Cause**: the bot application's global slash commands are stale (registered by the legacy Hermes Discord gateway) and nothing answers them. bob-harness replaces them with its own commands (`/help /sessions /session /new /clear /status`) on every start.
 
 **Solutions**:
 1. Check the sync in the logs:
    ```bash
    docker compose logs agent | grep -i "slash command"
    ```
-   Expect `discord slash commands synced: help, new, session, sessions, status`. `sync failed` usually means the bot was invited without the `applications.commands` scope — re-invite it with that scope.
+   Expect `discord slash commands synced: clear, help, new, session, sessions, status`. `sync failed` usually means the bot was invited without the `applications.commands` scope — re-invite it with that scope.
 2. Make sure `BOB_HARNESS_DISCORD_SYNC_COMMANDS` is not `false` in `.env` (default `true`), then `docker compose restart agent`.
 3. Reload the Discord client (Ctrl/Cmd+R) — it caches the command list.
 4. Each handled command logs `command /<name> surface=discord ok=<bool>`; a missing line means the interaction never reached bob-harness (check `DISCORD_BOT_TOKEN` and the allowlist).
-5. Without `DISCORD_ALLOWED_USERS`/`DISCORD_ALLOWED_ROLES`, `/sessions` and `/session` only list/resume Discord sessions (web sessions stay hidden) — by design.
+5. Without `DISCORD_ALLOWED_USERS`/`DISCORD_ALLOWED_ROLES`, `/sessions`, `/session` and `/clear` only list/resume/delete Discord sessions (web sessions stay hidden) — by design.
 
 #### Commands Typed As Text
 
 Text messages starting with a registered command (e.g. `/sessions` sent as a plain message) are handled by the same harness command layer; any other `/word` gets "unknown command — try /help" and is never sent to an agent. Text like `/etc/hosts what is this?` is not command-shaped and goes to the agent as usual.
+
+#### `/clear` Says Busy
+
+**Symptoms**: `session ABCD2345 is busy (agent_running) — try again when the run finishes`, `cannot clear busy sessions (relaying) — wait for the runs to finish`, or a bulk clear ending in `(N busy, skipped)`
+
+**Cause**: sessions in `routing`, `agent_running` or `relaying` are mid-run and are never deleted. **Solution**: wait for the run to finish (`/sessions` shows the state), then run `/clear` again.
+
+#### Web Says `unknown session id` After A Clear
+
+**Symptoms**: the web chat answers a normal message with `unknown session id`
+
+**Cause**: the page is still pinned to a session that was cleared from another surface (Discord or `docker exec bob-the-agent bob-harness clear …`). **Solution**: send `/new` (or `/clear`, which replies `session ABCD2345 no longer exists — nothing to clear` and unpins it) or reload the page.
+
+#### `/clear` Says `could not delete session …`
+
+**Symptoms**: `could not delete session ABCD2345: <reason>` (e.g. `Permission denied`)
+
+**Cause**: a filesystem error while removing `sessions/<ID>/` (permissions, read-only or full volume). The session is already dropped from the gateway's cache; leftover files may remain. **Solution**: check the data volume (`docker exec bob-the-agent ls -la /opt/data/bob-harness/sessions/ABCD2345`), fix permissions/space, and run `/clear ABCD2345` again.
 
 ### Network Issues
 

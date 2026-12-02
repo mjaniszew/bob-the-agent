@@ -97,9 +97,10 @@ The bot handles these itself (never sent to an agent):
 | `/sessions` | List recent sessions, newest first |
 | `/session "<id>"` | Resume a session by id |
 | `/new` | Start a fresh conversation (archives the current one, opens a new thread) |
+| `/clear [id\|status]` | Delete a session by id, every session in a status (`idle`, `archived`, `failed`, …), or the current one (no argument). Busy sessions are never deleted |
 | `/status` | Harness status report |
 
-These are registered as Discord **slash (application) commands** by bob-harness itself: on the first connect after startup the bot overwrites the application's global command list with exactly `/help`, `/sessions`, `/session`, `/new` and `/status` (log line `discord slash commands synced: help, new, session, sessions, status`). This replaces any stale commands an earlier gateway registered for the same application (e.g. the legacy Hermes list with `/yolo`, `/model`, ...). Picking a slash command in Discord sends an interaction; the harness answers it with the same command layer (allowlist included; a user who is not allowed gets an ephemeral `not allowed`). `/session` takes the id as its `id` option. Typing the command as plain text (`/session "ABCD2345"`) still works too.
+These are registered as Discord **slash (application) commands** by bob-harness itself: on the first connect after startup the bot overwrites the application's global command list with exactly `/help`, `/sessions`, `/session`, `/new`, `/clear` and `/status` (log line `discord slash commands synced: clear, help, new, session, sessions, status`). This replaces any stale commands an earlier gateway registered for the same application (e.g. the legacy Hermes list with `/yolo`, `/model`, ...). Picking a slash command in Discord sends an interaction; the harness answers it with the same command layer (allowlist included; a user who is not allowed gets an ephemeral `not allowed`). `/session` takes the id as its `id` option; `/clear` has an optional `target` option (session id or status; empty = the current session). Typing the command as plain text (`/session "ABCD2345"`) still works too.
 
 - The global commands are re-synced (bulk overwrite) on every bob-harness start; this is idempotent (the same list is written each time), and `BOB_HARNESS_DISCORD_SYNC_COMMANDS=false` disables it.
 - Set `BOB_HARNESS_DISCORD_SYNC_COMMANDS=false` (or `0` / `no`) to skip the sync and leave the application's commands untouched; default is to sync. A failed sync is logged (`discord slash command sync failed: ...`) and the bot keeps running.
@@ -108,7 +109,9 @@ These are registered as Discord **slash (application) commands** by bob-harness 
 
 `/session "<id>"` makes this channel continue that session, including sessions started on the web. It is refused while either the channel's current session or the target is busy. Unknown commands such as `/foo` reply `unknown command /foo — try /help`.
 
-Without a user/role allowlist (`DISCORD_ALLOWED_USERS` / `DISCORD_ALLOWED_ROLES`), /sessions and /session only see Discord sessions: web, task and other sessions are neither listed nor resumable (they read as `unknown session`). Configure an allowlist to resume web sessions from Discord.
+Without a user/role allowlist (`DISCORD_ALLOWED_USERS` / `DISCORD_ALLOWED_ROLES`), /sessions and /session only see Discord sessions: web, task and other sessions are neither listed nor resumable (they read as `unknown session`). Configure an allowlist to resume web sessions from Discord. The same rule applies to `/clear`: without an allowlist it only deletes Discord sessions.
+
+`/clear` permanently deletes the session's `sessions/<ID>/` directory (result files and project workdirs are kept). Clearing the channel's current session posts the result line (`cleared session ABCD2345 — <title>`) and then opens a fresh thread like `/new` (nothing is archived; the deleted session is gone). A busy session is refused: `session ABCD2345 is busy (agent_running) — try again when the run finishes`.
 
 ### How replies look in Discord
 
@@ -118,7 +121,7 @@ Discord shows only the agent's answer, with no technical info:
 - The reply is the user-facing response only. The route line (`[routed to …]`), streamed progress, tool activity and the hermes session footer (`Resume this session with:`, `Session:`, …) are not shown. They are still recorded: open the session in the web UI (or replay it there with `/session`) to see them.
 - Long replies are split into several messages at paragraph or line breaks. A code block that spans two messages is closed and reopened, so each message renders correctly. Nothing is dropped.
 - A failed run shows `⚠️ run failed: <reason>`, and an empty reply shows `(empty reply)`.
-- `/sessions`, `/session`, `/status` and `/help` output is shown in a code block so the columns line up. Short errors such as `unknown command /foo — try /help` stay plain text.
+- `/sessions`, `/session`, `/status` and `/help` output is shown in a code block so the columns line up. `/clear` output and short errors such as `unknown command /foo — try /help` stay plain text.
 
 ### Discord Configuration
 
