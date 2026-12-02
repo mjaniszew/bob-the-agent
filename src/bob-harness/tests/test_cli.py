@@ -1,7 +1,8 @@
 """Terminal CLI tests (UI2 Task 2.7): ``bob-harness <command>`` is the terminal
 surface of the harness command layer — it prints the command text, exits 0 on
 success / 1 on a command error / 2 on a config error, and is read-only over
-the data volume (never creates or touches session files)."""
+the data volume (never creates or touches session files) — except ``/clear``,
+which deletes the sessions it names (task 26)."""
 
 from __future__ import annotations
 
@@ -130,3 +131,68 @@ def test_read_only_with_sessions(cfg: HarnessConfig, capsys: pytest.CaptureFixtu
     assert before, "fixture session was not written"
     _run_all(sid)
     assert _snapshot(data_dir) == before
+
+
+# ----------------------------------------------------------------------
+# Task 26: /clear is the one CLI command that writes (it deletes sessions)
+# ----------------------------------------------------------------------
+def _make_idle_session(cfg: HarnessConfig, title: str) -> str:
+    async def _build() -> str:
+        manager = SessionManager(cfg)
+        session = await manager.get_or_create(title=title)
+        await session.append_event("user", {"text": "hi", "source": "web"})
+        for state in ("routing", "agent_running", "relaying", "idle"):
+            await manager.move(session, state)
+        return session.id
+
+    return asyncio.run(_build())
+
+
+def test_clear_by_id(cfg: HarnessConfig, capsys: pytest.CaptureFixture[str]) -> None:
+    sid = _make_session(cfg)
+    root = SessionManager(cfg).sessions_root
+    assert main(["clear", sid.lower()]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith(f"cleared session {sid} — Casual greeting")
+    assert "new conversation" not in out  # the terminal has no current session
+    assert not (root / sid).exists()
+
+
+def test_clear_without_target_is_usage_error(
+    cfg: HarnessConfig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sid = _make_session(cfg)
+    assert main(["clear"]) == 1
+    assert capsys.readouterr().out.strip() == (
+        "usage: /clear <id> | /clear <status> (the terminal has no current session)"
+    )
+    assert (SessionManager(cfg).sessions_root / sid).is_dir()
+
+
+def test_clear_status_deletes_only_that_status(
+    cfg: HarnessConfig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first = _make_idle_session(cfg, "one")
+    second = _make_idle_session(cfg, "two")
+    created = _make_session(cfg)  # state "created": not idle, kept
+    root = SessionManager(cfg).sessions_root
+    assert main(["clear", "IDLE"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("cleared 2 idle sessions: ")
+    assert first in out and second in out
+    assert not (root / first).exists() and not (root / second).exists()
+    assert (root / created).is_dir()
+    assert main(["clear", "idle"]) == 0
+    assert capsys.readouterr().out.strip() == "no idle sessions to clear"
+
+
+def test_clear_unknown_target(cfg: HarnessConfig, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["clear", "ZZZZ2345"]) == 1
+    assert "unknown session: ZZZZ2345" in capsys.readouterr().out
+    assert main(["clear", "foo"]) == 1
+    assert "unknown session id or status: foo" in capsys.readouterr().out
+
+
+def test_help_lists_clear(cfg: HarnessConfig, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["help"]) == 0
+    assert "/clear [id|status]" in capsys.readouterr().out

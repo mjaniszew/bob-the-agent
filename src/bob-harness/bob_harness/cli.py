@@ -2,9 +2,13 @@
 
 ``docker exec bob-the-agent bob-harness sessions`` (image wrapper
 ``/usr/local/bin/bob-harness``). The leading ``/`` is optional; no arguments
-prints ``/help``. Read-only over the data volume: commands only read
-``meta.json`` / ``transcript.jsonl`` and ``SessionManager(cfg)`` creates
-nothing until a session is created (which no command does).
+prints ``/help``. Every command except ``/clear`` is read-only over the data
+volume: they only read ``meta.json`` / ``transcript.jsonl`` and
+``SessionManager(cfg)`` creates nothing until a session is created (which no
+command does). ``/clear <id>`` / ``/clear <status>`` permanently deletes
+``sessions/<ID>/`` directories (busy sessions are refused; a running gateway
+drops its cached copy on next lookup). ``/clear`` with no argument is a usage
+error here: the terminal has no current session.
 
 Exit codes: 0 ok, 1 command error (or not a command), 2 configuration error.
 """

@@ -1184,3 +1184,118 @@ def test_transcript_enriches_legacy_final(tmp_volume: Path, cfg: HarnessConfig) 
     assert after == before  # enrichment is read-side only
     raw = [r for r in read_jsonl(transcript) if r["kind"] == "agent_final"][-1]
     assert raw["data"]["meta"] == {"agent": "hermes"}
+
+
+# ----------------------------------------------------------------------
+# Task 26: /clear over the web API (the new_session intent unpins)
+# ----------------------------------------------------------------------
+def _idle_session(client: TestClient, text: str = "hello") -> str:
+    sid = client.post("/api/chat", json={"text": text}, headers=HEADERS).json()["session_id"]
+    assert wait_idle(client, sid) == "idle"
+    return sid
+
+
+def test_chat_clear_current_unpins_and_deletes(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    del tmp_volume
+    app, adapter, _bus, manager = make_app(cfg, delay_s=0)
+    with TestClient(app) as client:
+        sid = _idle_session(client)
+        runs = len(adapter.specs)
+        ledger = _ledger_rows(cfg)
+        response = client.post(
+            "/api/chat", json={"text": "/clear", "session_id": sid}, headers=HEADERS
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["command"] == "clear" and body["ok"] is True
+        assert body["session_id"] is None and body["new_session"] is True
+        assert body["data"] == {"cleared": [sid], "status": None}
+        assert body["text"].startswith(f"cleared session {sid} — ")
+        assert "new conversation" in body["text"]
+        assert not (manager.sessions_root / sid).exists()
+        # the stale registry entry is evicted: the old id is gone for good
+        again = client.post(
+            "/api/chat", json={"text": "hi", "session_id": sid}, headers=HEADERS
+        )
+        assert again.status_code == 404
+        assert again.json()["detail"] == "unknown session id"
+        assert not (manager.sessions_root / sid).exists()
+    assert len(adapter.specs) == runs  # neither the command nor the 404 ran anything
+    assert _ledger_rows(cfg) == ledger
+
+
+def test_chat_clear_htmx_fragment_unpins(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    del tmp_volume
+    app, _adapter, _bus, manager = make_app(cfg, delay_s=0)
+    with TestClient(app) as client:
+        sid = _idle_session(client)
+        htmx = {**HEADERS, "HX-Request": "true"}
+        fragment = client.post(
+            "/api/chat", data={"text": "/clear", "session_id": sid}, headers=htmx
+        ).text
+        assert 'class="command-result"' in fragment
+        assert 'data-command="clear"' in fragment
+        assert 'data-ok="true"' in fragment
+        assert 'data-new-session="true"' in fragment
+        assert 'data-session-id=""' in fragment
+        assert f"cleared session {sid}" in fragment
+    assert not (manager.sessions_root / sid).exists()
+
+
+def test_chat_clear_status_keeps_other_pinned_session(
+    tmp_volume: Path, cfg: HarnessConfig
+) -> None:
+    del tmp_volume
+    app, adapter, _bus, manager = make_app(cfg, delay_s=0.3)
+    with TestClient(app) as client:
+        idle_sid = _idle_session(client, "first")
+        busy_sid = client.post("/api/chat", json={"text": "second"}, headers=HEADERS).json()[
+            "session_id"
+        ]
+        body = client.post(
+            "/api/chat", json={"text": "/clear idle", "session_id": busy_sid}, headers=HEADERS
+        ).json()
+        assert body["ok"] is True and body["command"] == "clear"
+        assert body["text"] == f"cleared 1 idle session: {idle_sid}"
+        assert body["session_id"] == busy_sid and body["new_session"] is False
+        assert body["data"] == {"cleared": [idle_sid], "status": "idle"}
+        assert wait_idle(client, busy_sid) == "idle"
+    assert not (manager.sessions_root / idle_sid).exists()
+    assert (manager.sessions_root / busy_sid).is_dir()
+    assert len(adapter.specs) == 2
+
+
+def test_chat_clear_status_named_session_id_is_not_bulk(
+    tmp_volume: Path, cfg: HarnessConfig
+) -> None:
+    """The web id guard accepts ``session_id="idle"``; an empty /clear never
+    goes through the status lookup, so nothing is bulk-deleted."""
+    del tmp_volume
+    app, _adapter, _bus, manager = make_app(cfg, delay_s=0)
+    with TestClient(app) as client:
+        sid = _idle_session(client)
+        body = client.post(
+            "/api/chat", json={"text": "/clear", "session_id": "idle"}, headers=HEADERS
+        ).json()
+        assert body["ok"] is False and body["command"] == "clear"
+        assert body["text"] == "unknown session: idle"
+        assert body["new_session"] is False
+    assert (manager.sessions_root / sid).is_dir()
+
+
+def test_chat_clear_current_already_deleted_elsewhere_unpins(
+    tmp_volume: Path, cfg: HarnessConfig
+) -> None:
+    del tmp_volume
+    app, _adapter, _bus, manager = make_app(cfg, delay_s=0)
+    with TestClient(app) as client:
+        sid = _idle_session(client)
+        SessionManager(cfg).delete(sid)  # e.g. the terminal CLI, another process
+        body = client.post(
+            "/api/chat", json={"text": "/clear", "session_id": sid}, headers=HEADERS
+        ).json()
+        assert body["ok"] is True and body["command"] == "clear"
+        assert body["text"].startswith(f"session {sid} no longer exists — nothing to clear")
+        assert body["new_session"] is True and body["session_id"] is None
+        assert body["data"] == {"cleared": [], "status": None}
+    assert not (manager.sessions_root / sid).exists()
