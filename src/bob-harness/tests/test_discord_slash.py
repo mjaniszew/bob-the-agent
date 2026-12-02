@@ -45,7 +45,7 @@ def test_tree_registers_exactly_the_discord_commands() -> None:
     registry = default_registry()
     tree = build_tree(_client(), registry, _Recorder())
     commands = _commands(tree)
-    assert set(commands) == {"help", "sessions", "session", "new", "status"}
+    assert set(commands) == {"help", "sessions", "session", "new", "clear", "status"}
     summaries = {command.name: command.summary for command in registry.commands_for("discord")}
     for name, command in commands.items():
         assert command.description == summaries[name]
@@ -56,6 +56,9 @@ def test_tree_registers_exactly_the_discord_commands() -> None:
     assert option.type is discord.AppCommandOptionType.string
     for name in ("help", "sessions", "new", "status"):
         assert commands[name].parameters == []
+    (target,) = commands["clear"].parameters  # task 26: optional id-or-status
+    assert target.name == "target" and target.required is False
+    assert target.type is discord.AppCommandOptionType.string
     # the payload tree.sync() would send serializes (no HTTP here)
     payload = {command.name: command.to_dict(tree) for command in tree.get_commands()}
     assert payload["session"]["options"] == [
@@ -72,7 +75,7 @@ def test_session_payload_pins_the_signature_trick() -> None:
         discord.Client(intents=discord.Intents.none()), default_registry(), _Recorder()
     )
     assert {command.name for command in tree.get_commands()} == {
-        "help", "sessions", "session", "new", "status"
+        "help", "sessions", "session", "new", "clear", "status"
     }
     session = tree.get_command("session")
     assert session is not None

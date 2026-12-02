@@ -387,3 +387,204 @@ async def test_session_history_shows_pipeline_status_milestones(cfg) -> None:
         "[status] phase plan finished in 2m10s",
         "done",
     ]
+
+
+# ---------------------------------------------------------------------------
+# /clear (task 26)
+# ---------------------------------------------------------------------------
+def set_state(manager: SessionManager, sid: str, state: str) -> None:
+    meta_path = manager.sessions_root / sid / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["state"] = state
+    meta["archived"] = state == "archived"
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+
+def exists(manager: SessionManager, sid: str) -> bool:
+    return (manager.sessions_root / sid).exists()
+
+
+async def test_clear_by_id_deletes_other_session(cfg) -> None:
+    manager = SessionManager(cfg)
+    current, other = await make_session(manager, "cur"), await make_session(manager, "other")
+    for sid in (current, other):
+        set_state(manager, sid, "idle")
+    result = await default_registry().dispatch(f'/clear "{other}"', ctx(cfg, manager, current=current))
+    assert result.ok and result.command == "clear" and not result.new_session
+    assert result.text == f"cleared session {other} — other"
+    assert result.data == {"cleared": [other], "status": None}
+    assert not exists(manager, other) and exists(manager, current)
+
+
+async def test_clear_by_id_of_current_starts_new(cfg) -> None:
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "cur")
+    set_state(manager, sid, "idle")
+    result = await default_registry().dispatch(f"/clear {sid.lower()}", ctx(cfg, manager, current=sid))
+    assert result.ok and result.new_session
+    assert result.text.endswith("\nnew conversation — your next message starts a fresh session")
+    assert not exists(manager, sid)
+
+
+async def test_clear_without_args_clears_current(cfg) -> None:
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "cur")
+    set_state(manager, sid, "idle")
+    result = await default_registry().dispatch("/clear", ctx(cfg, manager, current=sid))
+    assert result.ok and result.new_session and not exists(manager, sid)
+    assert result.data["cleared"] == [sid]
+
+
+async def test_clear_without_args_and_no_current_session(cfg) -> None:
+    result = await default_registry().dispatch("/clear", ctx(cfg, SessionManager(cfg)))
+    assert result.ok and not result.new_session
+    assert result.text == "no active session — nothing to clear"
+
+
+async def test_clear_without_args_never_bulk_deletes(cfg) -> None:
+    """A status-shaped *current* id (web guard allows 'idle') is not a status."""
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "victim")
+    set_state(manager, sid, "idle")
+    result = await default_registry().dispatch("/clear", ctx(cfg, manager, current="idle"))
+    assert not result.ok and exists(manager, sid)
+
+
+async def test_clear_without_args_current_already_gone(cfg) -> None:
+    result = await default_registry().dispatch(
+        "/clear", ctx(cfg, SessionManager(cfg), current="ABCDEFGH")
+    )
+    assert result.ok and result.new_session and "no longer exists" in result.text
+    assert result.data == {"cleared": [], "status": None}
+
+
+async def test_clear_status_reports_busy_skips(cfg) -> None:
+    manager = SessionManager(cfg)
+    a, b = [await make_session(manager, t) for t in ("a", "b")]
+    set_state(manager, a, "idle")
+    set_state(manager, b, "idle")
+    (await manager.get_or_create(b))._data["state"] = "agent_running"  # cached says busy
+    result = await default_registry().dispatch("/clear idle", ctx(cfg, manager))
+    assert result.data["cleared"] == [a] and "(1 busy, skipped)" in result.text
+    assert exists(manager, b)
+
+
+async def test_clear_without_args_in_terminal_is_usage_error(cfg) -> None:
+    result = await default_registry().dispatch("/clear", ctx(cfg, SessionManager(cfg), surface="terminal"))
+    assert not result.ok
+    assert result.text == "usage: /clear <id> | /clear <status> (the terminal has no current session)"
+
+
+@pytest.mark.parametrize("status", ["idle", "archived", "failed", "agent_failed", "created", "IDLE"])
+async def test_clear_by_status_deletes_only_that_status(cfg, status) -> None:
+    manager = SessionManager(cfg)
+    hit1, hit2, keep = [await make_session(manager, t) for t in ("a", "b", "c")]
+    set_state(manager, hit1, status.lower())
+    set_state(manager, hit2, status.lower())
+    set_state(manager, keep, "idle" if status.lower() != "idle" else "failed")
+    result = await default_registry().dispatch(f"/clear {status}", ctx(cfg, manager))
+    assert result.ok and sorted(result.data["cleared"]) == sorted([hit1, hit2])
+    assert result.data["status"] == status.lower()
+    assert f"cleared 2 {status.lower()} sessions" in result.text
+    assert exists(manager, keep) and not exists(manager, hit1) and not exists(manager, hit2)
+
+
+async def test_clear_status_including_current_starts_new(cfg) -> None:
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "cur")
+    set_state(manager, sid, "idle")
+    result = await default_registry().dispatch("/clear idle", ctx(cfg, manager, current=sid))
+    assert result.ok and result.new_session
+    assert result.text == (
+        f"cleared 1 idle session: {sid}\n"
+        "new conversation — your next message starts a fresh session"
+    )
+
+
+async def test_clear_status_lists_at_most_twenty_ids(cfg) -> None:
+    manager = SessionManager(cfg)
+    ids = [await make_session(manager, f"s{i}") for i in range(22)]
+    for sid in ids:
+        set_state(manager, sid, "failed")
+    result = await default_registry().dispatch("/clear failed", ctx(cfg, manager))
+    assert result.text.startswith("cleared 22 failed sessions: ")
+    assert result.text.endswith(", … 2 more") and len(result.data["cleared"]) == 22
+
+
+async def test_clear_status_with_no_matches(cfg) -> None:
+    result = await default_registry().dispatch("/clear archived", ctx(cfg, SessionManager(cfg)))
+    assert result.ok and result.text == "no archived sessions to clear"
+    assert result.data == {"cleared": [], "status": "archived"}
+
+
+async def test_clear_archived_matches_archived_flag(cfg) -> None:
+    """``archived`` also matches ``meta.archived == true`` whatever the state."""
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "old")
+    set_state(manager, sid, "idle")
+    meta_path = manager.sessions_root / sid / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["archived"] = True
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    result = await default_registry().dispatch("/clear archived", ctx(cfg, manager))
+    assert result.data["cleared"] == [sid] and not exists(manager, sid)
+
+
+@pytest.mark.parametrize("status", ["routing", "agent_running", "relaying", "Agent_Running"])
+async def test_clear_busy_status_refused(cfg, status) -> None:
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "busy")
+    set_state(manager, sid, status.lower())
+    result = await default_registry().dispatch(f"/clear {status}", ctx(cfg, manager))
+    assert not result.ok and exists(manager, sid)
+    assert result.text == (
+        f"cannot clear busy sessions ({status.lower()}) — wait for the runs to finish"
+    )
+
+
+async def test_clear_busy_session_by_id_refused(cfg) -> None:
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "busy")
+    set_state(manager, sid, "agent_running")
+    result = await default_registry().dispatch(f"/clear {sid}", ctx(cfg, manager))
+    assert not result.ok
+    assert result.text == f"session {sid} is busy (agent_running) — try again when the run finishes"
+    assert exists(manager, sid)
+
+
+async def test_status_name_wins_over_id_shape(cfg) -> None:
+    """'archived' uppercases to a valid id shape; it must mean the status."""
+    result = await default_registry().dispatch("/clear archived", ctx(cfg, SessionManager(cfg)))
+    assert result.ok and result.data["status"] == "archived"
+
+
+@pytest.mark.parametrize("arg", ["foo", "ABC", "../x"])
+async def test_clear_unknown_target(cfg, arg) -> None:
+    result = await default_registry().dispatch(f"/clear {arg}", ctx(cfg, SessionManager(cfg)))
+    assert not result.ok
+    assert result.text == (
+        f"unknown session id or status: {arg} — statuses: "
+        "agent_failed, archived, created, failed, idle"
+    )
+
+
+async def test_clear_unknown_id(cfg) -> None:
+    result = await default_registry().dispatch("/clear ZZZZZZZZ", ctx(cfg, SessionManager(cfg)))
+    assert not result.ok and result.text == "unknown session: ZZZZZZZZ"
+
+
+async def test_untrusted_discord_clear_only_touches_discord_sessions(cfg) -> None:
+    manager = SessionManager(cfg)
+    web, disc = await make_session(manager, "web"), await make_session(manager, "d", channel="discord:9")
+    for sid in (web, disc):
+        set_state(manager, sid, "idle")
+    untrusted = CommandContext(cfg=cfg, manager=manager, surface="discord", trusted=False)
+    assert (await default_registry().dispatch(f"/clear {web}", untrusted)).text == f"unknown session: {web}"
+    result = await default_registry().dispatch("/clear idle", untrusted)
+    assert result.data["cleared"] == [disc] and exists(manager, web)
+
+
+async def test_help_lists_clear(cfg) -> None:
+    for surface in ("web", "discord", "terminal"):
+        result = await default_registry().dispatch("/help", ctx(cfg, SessionManager(cfg), surface=surface))
+        assert "/clear [id|status]" in result.text and "delete" in result.text

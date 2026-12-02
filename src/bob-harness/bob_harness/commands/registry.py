@@ -56,7 +56,9 @@ class CommandContext:
 @dataclass(frozen=True)
 class CommandResult:
     """Command outcome. ``switch_session`` / ``new_session`` are *intents*
-    the surface applies; handlers never mutate sessions themselves."""
+    the surface applies; handlers never switch/create sessions themselves
+    (``/clear`` deletes via ``SessionManager.delete`` and reports the ids in
+    ``data["cleared"]``)."""
 
     text: str
     ok: bool = True

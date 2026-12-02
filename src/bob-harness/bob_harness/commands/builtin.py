@@ -1,9 +1,13 @@
-"""Built-in harness commands: ``/help`` ``/sessions`` ``/session`` ``/new`` ``/status``.
+"""Built-in harness commands: ``/help`` ``/sessions`` ``/session`` ``/new``
+``/clear`` ``/status``.
 
-Handlers are read-only over the session store: they read ``meta.json`` and
-``transcript.jsonl`` directly (no :class:`~bob_harness.session.Session` is
-loaded, so no writer is attached) and return *intents* (``switch_session``,
-``new_session``) that each surface applies.
+Handlers read ``meta.json`` and ``transcript.jsonl`` directly (no
+:class:`~bob_harness.session.Session` is loaded, so no writer is attached)
+and return *intents* (``switch_session``, ``new_session``) that each surface
+applies. The one mutation is ``/clear``: it deletes sessions through
+:meth:`~bob_harness.session_manager.SessionManager.delete` (validated,
+busy-safe, registry-evicting) and returns ``new_session`` when the caller's
+current session was among the deleted ones.
 """
 
 from __future__ import annotations
@@ -19,9 +23,11 @@ from bob_harness.commands.registry import (
     Param,
 )
 from bob_harness.commands.status import build_status
+from bob_harness.errors import SessionBusyError
 from bob_harness.gateway.reply_format import split_reply
 from bob_harness.persist import read_jsonl
 from bob_harness.pipelines import is_status_tick
+from bob_harness.session import BUSY_STATES, STATES
 
 __all__ = ["default_registry"]
 
@@ -31,6 +37,9 @@ _HISTORY_KINDS = frozenset({"user", "router", "agent_final"})
 _UNTITLED = "(untitled)"
 # straight and typographic quotes (phones and Discord autocorrect "" to “”)
 _QUOTES = "\"'\u201c\u201d\u2018\u2019"
+_CLEAR_LISTED = 20
+_CLEARABLE_STATES = sorted(STATES - BUSY_STATES)
+_NEW_LINE = "new conversation — your next message starts a fresh session"
 
 
 def _read_meta(path: Path) -> dict | None:
@@ -170,9 +179,133 @@ async def _session(ctx: CommandContext, args: str) -> CommandResult:
 
 
 async def _new(ctx: CommandContext, args: str) -> CommandResult:
+    return CommandResult(text=_NEW_LINE, new_session=True)
+
+
+class _ClearRefused(Exception):
+    """One session could not be cleared; ``busy`` tells bulk skips apart."""
+
+    def __init__(self, text: str, *, busy: bool = False) -> None:
+        super().__init__(text)
+        self.text = text
+        self.busy = busy
+
+
+def _clear_one(ctx: CommandContext, session_id: str) -> dict:
+    """Delete one visible session and return its (pre-delete) meta; raises
+    :class:`_ClearRefused` with the user-facing error otherwise."""
+    meta = _read_meta(ctx.manager.sessions_root / session_id / "meta.json")
+    if meta is None or not _visible(ctx, meta):  # never leak existence
+        raise _ClearRefused(f"unknown session: {session_id}")
+    try:
+        ctx.manager.delete(session_id)
+    except SessionBusyError as exc:
+        raise _ClearRefused(
+            f"session {session_id} is busy ({exc.state}) — try again when the run finishes",
+            busy=True,
+        ) from exc
+    except ValueError as exc:
+        raise _ClearRefused(f"unknown session: {session_id}") from exc
+    return meta
+
+
+def _cleared(
+    ctx: CommandContext, text: str, cleared: list[str], status: str | None
+) -> CommandResult:
+    current = ctx.current_session_id is not None and ctx.current_session_id in cleared
     return CommandResult(
-        text="new conversation — your next message starts a fresh session", new_session=True
+        text=text + (f"\n{_NEW_LINE}" if current else ""),
+        new_session=current,
+        data={"cleared": cleared, "status": status},
     )
+
+
+def _clear_by_id(ctx: CommandContext, session_id: str) -> CommandResult:
+    try:
+        meta = _clear_one(ctx, session_id)
+    except _ClearRefused as exc:
+        return CommandResult(text=exc.text, ok=False)
+    title = meta.get("title") or _UNTITLED
+    return _cleared(ctx, f"cleared session {session_id} — {title}", [session_id], None)
+
+
+def _clear_current(ctx: CommandContext, current: str) -> CommandResult:
+    # The current id is never a status (the web id guard accepts "idle").
+    if _SESSION_ID_RE.fullmatch(current) is None:
+        return CommandResult(text=f"unknown session: {current}", ok=False)
+    if not (ctx.manager.sessions_root / current / "meta.json").is_file():
+        # Already gone (cleared elsewhere): unstick the caller like /new.
+        return CommandResult(
+            text=f"session {current} no longer exists — nothing to clear\n{_NEW_LINE}",
+            new_session=True,
+            data={"cleared": [], "status": None},
+        )
+    return _clear_by_id(ctx, current)
+
+
+def _clear_status(ctx: CommandContext, status: str) -> CommandResult:
+    root = ctx.manager.sessions_root
+    matches: list[str] = []
+    if root.is_dir():
+        for directory in sorted(root.iterdir()):
+            if directory.is_symlink() or not directory.is_dir():
+                continue
+            meta = _read_meta(directory / "meta.json")
+            if meta is None or not _visible(ctx, meta):
+                continue
+            state = "archived" if meta.get("archived") else meta.get("state")
+            if state == status:
+                matches.append(directory.name)
+    cleared: list[str] = []
+    busy = 0
+    for session_id in matches:
+        try:
+            _clear_one(ctx, session_id)
+        except _ClearRefused as exc:
+            busy += exc.busy  # vanished meanwhile: silently not counted
+            continue
+        cleared.append(session_id)
+    skip_note = f" ({busy} busy, skipped)" if busy else ""
+    if not cleared:
+        return CommandResult(
+            text=f"no {status} sessions to clear{skip_note}",
+            data={"cleared": [], "status": status},
+        )
+    shown = ", ".join(cleared[:_CLEAR_LISTED])
+    more = f", … {len(cleared) - _CLEAR_LISTED} more" if len(cleared) > _CLEAR_LISTED else ""
+    noun = "session" if len(cleared) == 1 else "sessions"
+    return _cleared(
+        ctx, f"cleared {len(cleared)} {status} {noun}: {shown}{more}{skip_note}", cleared, status
+    )
+
+
+async def _clear(ctx: CommandContext, args: str) -> CommandResult:
+    """``/clear`` (current session), ``/clear <status>`` (bulk; status names
+    win over the id shape), ``/clear <id>``. Busy sessions are refused."""
+    raw = args.strip().strip(_QUOTES).strip()
+    if not raw:
+        if ctx.surface == "terminal":
+            return CommandResult(
+                text="usage: /clear <id> | /clear <status> (the terminal has no current session)",
+                ok=False,
+            )
+        if ctx.current_session_id is None:
+            return CommandResult(text="no active session — nothing to clear")
+        return _clear_current(ctx, ctx.current_session_id)
+    status = raw.lower()
+    if status in BUSY_STATES:
+        return CommandResult(
+            text=f"cannot clear busy sessions ({status}) — wait for the runs to finish", ok=False
+        )
+    if status in STATES:
+        return _clear_status(ctx, status)
+    session_id = raw.upper()
+    if _SESSION_ID_RE.fullmatch(session_id) is None:
+        return CommandResult(
+            text=f"unknown session id or status: {raw} — statuses: {', '.join(_CLEARABLE_STATES)}",
+            ok=False,
+        )
+    return _clear_by_id(ctx, session_id)
 
 
 async def _status(ctx: CommandContext, args: str) -> CommandResult:
@@ -208,6 +341,16 @@ def default_registry() -> CommandRegistry:
         usage="/new",
         summary="start a fresh conversation",
         surfaces=frozenset({"web", "discord"}),
+    )
+    registry.register(
+        "clear",
+        _clear,
+        usage="/clear [id|status]",
+        # <=100 chars: test_discord_slash pins description == summary
+        summary="delete a session by id, all sessions in a status, or the current one",
+        params=(
+            Param("target", "session id or status (idle, archived, …); empty = current session"),
+        ),
     )
     registry.register("status", _status, usage="/status", summary="harness status report")
     return registry
