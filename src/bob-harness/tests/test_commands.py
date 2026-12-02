@@ -409,7 +409,9 @@ async def test_clear_by_id_deletes_other_session(cfg) -> None:
     current, other = await make_session(manager, "cur"), await make_session(manager, "other")
     for sid in (current, other):
         set_state(manager, sid, "idle")
-    result = await default_registry().dispatch(f'/clear "{other}"', ctx(cfg, manager, current=current))
+    result = await default_registry().dispatch(
+        f'/clear "{other}"', ctx(cfg, manager, current=current)
+    )
     assert result.ok and result.command == "clear" and not result.new_session
     assert result.text == f"cleared session {other} — other"
     assert result.data == {"cleared": [other], "status": None}
@@ -420,7 +422,9 @@ async def test_clear_by_id_of_current_starts_new(cfg) -> None:
     manager = SessionManager(cfg)
     sid = await make_session(manager, "cur")
     set_state(manager, sid, "idle")
-    result = await default_registry().dispatch(f"/clear {sid.lower()}", ctx(cfg, manager, current=sid))
+    result = await default_registry().dispatch(
+        f"/clear {sid.lower()}", ctx(cfg, manager, current=sid)
+    )
     assert result.ok and result.new_session
     assert result.text.endswith("\nnew conversation — your next message starts a fresh session")
     assert not exists(manager, sid)
@@ -470,12 +474,18 @@ async def test_clear_status_reports_busy_skips(cfg) -> None:
 
 
 async def test_clear_without_args_in_terminal_is_usage_error(cfg) -> None:
-    result = await default_registry().dispatch("/clear", ctx(cfg, SessionManager(cfg), surface="terminal"))
+    result = await default_registry().dispatch(
+        "/clear", ctx(cfg, SessionManager(cfg), surface="terminal")
+    )
     assert not result.ok
-    assert result.text == "usage: /clear <id> | /clear <status> (the terminal has no current session)"
+    assert result.text == (
+        "usage: /clear <id> | /clear <status> (the terminal has no current session)"
+    )
 
 
-@pytest.mark.parametrize("status", ["idle", "archived", "failed", "agent_failed", "created", "IDLE"])
+@pytest.mark.parametrize(
+    "status", ["idle", "archived", "failed", "agent_failed", "created", "IDLE"]
+)
 async def test_clear_by_status_deletes_only_that_status(cfg, status) -> None:
     manager = SessionManager(cfg)
     hit1, hit2, keep = [await make_session(manager, t) for t in ("a", "b", "c")]
@@ -548,7 +558,9 @@ async def test_clear_busy_session_by_id_refused(cfg) -> None:
     set_state(manager, sid, "agent_running")
     result = await default_registry().dispatch(f"/clear {sid}", ctx(cfg, manager))
     assert not result.ok
-    assert result.text == f"session {sid} is busy (agent_running) — try again when the run finishes"
+    assert result.text == (
+        f"session {sid} is busy (agent_running) — try again when the run finishes"
+    )
     assert exists(manager, sid)
 
 
@@ -575,18 +587,22 @@ async def test_clear_unknown_id(cfg) -> None:
 
 async def test_untrusted_discord_clear_only_touches_discord_sessions(cfg) -> None:
     manager = SessionManager(cfg)
-    web, disc = await make_session(manager, "web"), await make_session(manager, "d", channel="discord:9")
+    web = await make_session(manager, "web")
+    disc = await make_session(manager, "d", channel="discord:9")
     for sid in (web, disc):
         set_state(manager, sid, "idle")
     untrusted = CommandContext(cfg=cfg, manager=manager, surface="discord", trusted=False)
-    assert (await default_registry().dispatch(f"/clear {web}", untrusted)).text == f"unknown session: {web}"
+    refused = await default_registry().dispatch(f"/clear {web}", untrusted)
+    assert refused.text == f"unknown session: {web}"
     result = await default_registry().dispatch("/clear idle", untrusted)
     assert result.data["cleared"] == [disc] and exists(manager, web)
 
 
 async def test_help_lists_clear(cfg) -> None:
     for surface in ("web", "discord", "terminal"):
-        result = await default_registry().dispatch("/help", ctx(cfg, SessionManager(cfg), surface=surface))
+        result = await default_registry().dispatch(
+            "/help", ctx(cfg, SessionManager(cfg), surface=surface)
+        )
         assert "/clear [id|status]" in result.text and "delete" in result.text
 
 
