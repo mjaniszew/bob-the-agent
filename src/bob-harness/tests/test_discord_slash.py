@@ -200,7 +200,7 @@ class _FakeTree:
             def __init__(self, name: str) -> None:
                 self.name = name
 
-        return [_Cmd(name) for name in ("status", "help", "session", "new", "sessions")]
+        return [_Cmd(name) for name in ("status", "help", "session", "new", "clear", "sessions")]
 
 
 async def test_sync_runs_once_on_first_ready(
@@ -214,7 +214,9 @@ async def test_sync_runs_once_on_first_ready(
         await syncer.on_ready()  # reconnect: no second sync
     assert tree.syncs == 1
     assert any(
-        record.getMessage() == "discord slash commands synced: help, new, session, sessions, status"
+        record.getMessage() == (
+            "discord slash commands synced: clear, help, new, session, sessions, status"
+        )
         for record in caplog.records
     )
 

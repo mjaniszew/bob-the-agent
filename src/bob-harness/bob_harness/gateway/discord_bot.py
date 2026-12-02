@@ -660,8 +660,8 @@ class DiscordBot:
         ``note_key`` and acknowledge. ``lead`` (e.g. the /clear result line)
         is sent through ``reply`` before the acknowledgement. No state check:
         callers settle that (/new archives, /clear already deleted)."""
-        if lead:
-            await reply(lead)
+        for part in split_for_discord(lead, _COMMAND_CHUNK_CHARS) if lead else []:
+            await reply(part)
         short = datetime.now(UTC).strftime("%H:%M")
         thread = None
         try:
@@ -670,10 +670,15 @@ class DiscordBot:
             self._log.warning("thread creation failed (falling back): %s", exc)
             thread = None
         target = thread if thread is not None else channel
-        fresh = await self._manager.get_or_create(channel_handle=f"discord:{target.id}")
-        await fresh.append_event(
-            "note", {"note": "new conversation started", note_key: prior}
-        )
+        try:
+            fresh = await self._manager.get_or_create(channel_handle=f"discord:{target.id}")
+            await fresh.append_event(
+                "note", {"note": "new conversation started", note_key: prior}
+            )
+        except (ValueError, OSError) as exc:  # honest reply, never an unanswered command
+            self._log.warning("fresh session for %s failed: %s", target.id, exc)
+            await reply(f"command failed: {exc}")
+            return False
         self._session_channels[fresh.id] = target.id
         if thread is None:
             await reply("🆕 conversation started")

@@ -1719,7 +1719,12 @@ async def test_clear_vanished_current_still_starts_fresh(
     cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``session X no longer exists`` (cleared elsewhere) carries new_session
-    with nothing cleared: the channel still gets a fresh session."""
+    with nothing cleared: the channel still gets a fresh session.
+
+    Unit-level on purpose: in the real path ``find_by_channel`` evicts a
+    session whose meta vanished before dispatch (-> "no active session"), so
+    this branch is only reachable through a race (deleted between the lookup
+    and the handler's meta check)."""
     bot, _bus, manager, _adapter, client = await _make_bot(
         cfg, monkeypatch, chunk_ms=1.0, allow_threads=False
     )
@@ -1744,3 +1749,56 @@ async def test_clear_vanished_current_still_starts_fresh(
     assert fresh is not None
     notes = [r for r in transcript_records(cfg, fresh.id) if r.get("kind") == "note"]
     assert notes[-1]["data"] == {"note": "new conversation started", "cleared": "GONE2345"}
+
+
+async def test_clear_fresh_session_failure_still_answers(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review fix: a failing get_or_create after /clear deleted the session
+    ends in an honest reply (interaction path: a followup), never a crash."""
+    bot, _bus, manager, _adapter, client = await _make_bot(cfg, monkeypatch, chunk_ms=1.0)
+    chan = client.channels[5100]
+    session_s = await _guild_turn(bot, client, 5100, 5101, "first")
+    real_delete = manager.delete
+
+    def delete_then_break(session_id: str) -> None:
+        real_delete(session_id)
+
+        async def broken(*_args: object, **_kwargs: object) -> None:
+            raise ValueError("sessions volume is read-only")
+
+        monkeypatch.setattr(manager, "get_or_create", broken)
+
+    monkeypatch.setattr(manager, "delete", delete_then_break)
+    sent_before = len(client.sent_to[chan.id])
+    await bot.on_message(make_message(client, "/clear", channel=chan, user=FakeUser(5101)))
+    assert not (manager.sessions_root / session_s.id).exists()
+    texts = client.sent_to[chan.id][sent_before:]
+    assert texts[0].startswith(f"cleared session {session_s.id} — ")
+    assert texts[-1] == "command failed: sessions volume is read-only"
+    assert chan.threads_created  # the thread was opened before the failure
+
+
+async def test_clear_long_lead_is_split_for_discord(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review fix: the /clear lead goes through split_for_discord."""
+    bot, _bus, _manager, _adapter, client = await _make_bot(
+        cfg, monkeypatch, chunk_ms=1.0, allow_threads=False
+    )
+    chan = client.channels[5100]
+    replies: list[str] = []
+
+    async def reply(part: str) -> None:
+        replies.append(part)
+
+    result = CommandResult(
+        text="cleared 99 idle sessions: " + "ABCD2345, " * 400,
+        command="clear",
+        new_session=True,
+        data={"cleared": [], "status": "idle"},
+    )
+    assert await bot._apply_command(chan, result, reply, current_id="ABCD2345") is True
+    assert len(replies) >= 3
+    assert all(len(part) <= 1900 for part in replies)
+    assert replies[-1] == "🆕 conversation started"
