@@ -147,6 +147,11 @@ _WORKDIR_PREFIX = "/app/projects/"
 _LIVE_SESSION_STATES = frozenset({"agent_running", "relaying"})
 
 
+def _task_session_title(task_id: str, task_title: str) -> str:
+    """A task session's title: ``T<id>: <task title, 80 chars>``."""
+    return f"T<{task_id}>: {(task_title or 'task')[:80]}"
+
+
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
@@ -435,9 +440,13 @@ class TaskLoop:
                     session_id,
                     exc,
                 )
-                session = await self._manager.get_or_create(
-                    None, title=f"T<{task_id}>: resumed after session cleared"
-                )
+                task_title = getattr(live.get("analysis"), "task_title", "") or ""
+                if not task_title:
+                    description = self._raw_task_yaml(task_id).get("description")
+                    task_title = description if isinstance(description, str) else ""
+                title = _task_session_title(task_id, task_title)
+                title += " (resumed after session cleared)"
+                session = await self._manager.get_or_create(None, title=title)
                 AtomicCounter(task.directory / _STATE_FILENAME).set(
                     {"agent_session": session.id, "updated": _utc_now()}
                 )
@@ -1423,8 +1432,9 @@ class TaskLoop:
     # ------------------------------------------------------------------
     async def _open_session(self, task: TaskDir, analysis: Any, agent: str) -> Session:
         task_title = getattr(analysis, "task_title", "") or ""
-        title = f"T<{task.id}>: {(task_title or 'task')[:80]}"
-        session = await self._manager.get_or_create(None, title=title)
+        session = await self._manager.get_or_create(
+            None, title=_task_session_title(task.id, task_title)
+        )
         await self._safe_move(session, "routing")
         AtomicCounter(task.directory / _STATE_FILENAME).set(
             {"agent_session": session.id, "updated": _utc_now()}

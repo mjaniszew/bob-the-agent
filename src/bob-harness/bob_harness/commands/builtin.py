@@ -206,13 +206,17 @@ def _clear_one(ctx: CommandContext, session_id: str) -> dict:
         ) from exc
     except ValueError as exc:
         raise _ClearRefused(f"unknown session: {session_id}") from exc
+    except OSError as exc:
+        raise _ClearRefused(
+            f"could not delete session {session_id}: {exc.strerror or exc}"
+        ) from exc
     return meta
 
 
 def _cleared(
     ctx: CommandContext, text: str, cleared: list[str], status: str | None
 ) -> CommandResult:
-    current = ctx.current_session_id is not None and ctx.current_session_id in cleared
+    current = ctx.current_session_id in cleared
     return CommandResult(
         text=text + (f"\n{_NEW_LINE}" if current else ""),
         new_session=current,
@@ -262,7 +266,8 @@ def _clear_status(ctx: CommandContext, status: str) -> CommandResult:
         try:
             _clear_one(ctx, session_id)
         except _ClearRefused as exc:
-            busy += exc.busy  # vanished meanwhile: silently not counted
+            if exc.busy:  # vanished / undeletable: not counted as busy
+                busy += 1
             continue
         cleared.append(session_id)
     skip_note = f" ({busy} busy, skipped)" if busy else ""
@@ -302,7 +307,10 @@ async def _clear(ctx: CommandContext, args: str) -> CommandResult:
     session_id = raw.upper()
     if _SESSION_ID_RE.fullmatch(session_id) is None:
         return CommandResult(
-            text=f"unknown session id or status: {raw} — statuses: {', '.join(_CLEARABLE_STATES)}",
+            text=(
+                f"unknown session id or status: {raw} — "
+                f"statuses: {', '.join(_CLEARABLE_STATES)}"
+            ),
             ok=False,
         )
     return _clear_by_id(ctx, session_id)

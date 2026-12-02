@@ -109,3 +109,35 @@ async def test_cached_session_deleted_by_other_process_is_evicted(cfg) -> None:
     assert gateway.find_by_channel("discord:1") is None
     fresh = await gateway.get_or_create(channel_handle="discord:1")
     assert fresh.id != session.id
+    # the evicted reference is tombstoned: a late write never re-creates it
+    assert session.deleted
+    await session.append_event("user", {"text": "late write"})
+    assert not (gateway.sessions_root / session.id).exists()
+
+
+async def test_find_by_channel_eviction_tombstones(cfg) -> None:
+    gateway = SessionManager(cfg)
+    session = await _idle(gateway, channel="discord:3")
+    SessionManager(cfg).delete(session.id)
+    assert gateway.find_by_channel("discord:3") is None
+    assert session.deleted
+    session.rename("late")
+    assert not (gateway.sessions_root / session.id).exists()
+
+
+async def test_partial_rmtree_failure_still_tombstones(cfg, monkeypatch) -> None:
+    """A failing rmtree must never leave a live cached instance whose late
+    writes resurrect the half-deleted dir."""
+    import bob_harness.session_manager as sm
+
+    manager = SessionManager(cfg)
+    session = await _idle(manager)
+
+    def boom(path, *args, **kwargs):
+        raise OSError(13, "Permission denied")
+
+    monkeypatch.setattr(sm.shutil, "rmtree", boom)
+    with pytest.raises(OSError):
+        manager.delete(session.id)
+    assert session.deleted
+    assert session.id not in manager._sessions

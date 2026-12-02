@@ -135,8 +135,10 @@ class SessionManager:
             if cached is not None:
                 if self._is_live(cached):
                     return cached
-                # Deleted by another process (terminal CLI /clear): evict and
-                # fall through to the disk path's honest "unknown session id".
+                # Deleted by another process (terminal CLI /clear): tombstone,
+                # evict, and fall through to the disk path's honest
+                # "unknown session id".
+                cached.mark_deleted()
                 self._sessions.pop(session_id, None)
             directory = self._root / session_id
             if not (directory / _META_FILENAME).is_file():
@@ -162,7 +164,7 @@ class SessionManager:
         Unreadable metas are skipped silently (the scan is best-effort)."""
         stale = [sid for sid, session in self._sessions.items() if not self._is_live(session)]
         for sid in stale:  # deleted elsewhere (terminal CLI /clear): evict
-            self._sessions.pop(sid, None)
+            self._sessions.pop(sid).mark_deleted()
         for session in self._sessions.values():
             if not session.archived and session.channel == channel_handle:
                 return session
@@ -202,8 +204,9 @@ class SessionManager:
         :class:`ValueError`; a mid-run session (cached instance OR on-disk
         meta in :data:`~bob_harness.session.BUSY_STATES`) raises
         :class:`~bob_harness.errors.SessionBusyError` and nothing is touched.
-        A cached instance is tombstoned so surviving references never
-        re-create the directory. Synchronous on purpose: inside the gateway's
+        A cached instance is tombstoned (before the removal) so surviving
+        references never re-create the directory; an :class:`OSError` from
+        the removal propagates. Synchronous on purpose: inside the gateway's
         event loop the busy check and the removal cannot interleave with a
         turn starting."""
         if _SESSION_ID_PATTERN.fullmatch(session_id or "") is None:
@@ -216,10 +219,12 @@ class SessionManager:
         for state in (cached.state if cached is not None else None, meta.get("state")):
             if state in BUSY_STATES:
                 raise SessionBusyError(session_id, str(state))
-        shutil.rmtree(directory)
+        # Tombstone + evict BEFORE removing: a partial rmtree (OSError) must
+        # never leave a live instance whose late writes resurrect the dir.
         if cached is not None:
             cached.mark_deleted()
         self._sessions.pop(session_id, None)
+        shutil.rmtree(directory)
         _LOG.info("deleted session %s", session_id)
 
     async def bind_channel(self, session_id: str, channel_handle: str) -> Session:

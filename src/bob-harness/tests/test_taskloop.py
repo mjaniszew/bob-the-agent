@@ -662,7 +662,9 @@ async def test_answer_restored_gate_whose_session_was_cleared(cfg) -> None:
         await _wait_state(store, _T1, "DONE")
         new_session = store.read_state(_T1)["agent_session"]
         assert new_session != old_session
-        assert _session_meta(cfg, new_session)["title"].startswith(f"T<{_T1}>:")
+        assert _session_meta(cfg, new_session)["title"] == (
+            f"T<{_T1}>: cleared gate marker (resumed after session cleared)"
+        )
         assert not (manager.sessions_root / old_session).exists()
         assert "gate_answered" in _kinds_of(store, _T1)
     finally:

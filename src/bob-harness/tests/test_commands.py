@@ -588,3 +588,23 @@ async def test_help_lists_clear(cfg) -> None:
     for surface in ("web", "discord", "terminal"):
         result = await default_registry().dispatch("/help", ctx(cfg, SessionManager(cfg), surface=surface))
         assert "/clear [id|status]" in result.text and "delete" in result.text
+
+
+async def test_clear_reports_os_error_without_raising(cfg, monkeypatch) -> None:
+    import bob_harness.session_manager as sm
+
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "stuck")
+    set_state(manager, sid, "idle")
+    cached = await manager.get_or_create(sid)
+
+    def boom(path, *args, **kwargs):
+        raise OSError(13, "Permission denied")
+
+    monkeypatch.setattr(sm.shutil, "rmtree", boom)
+    result = await default_registry().dispatch(f"/clear {sid}", ctx(cfg, manager))
+    assert not result.ok
+    assert result.text == f"could not delete session {sid}: Permission denied"
+    assert cached.deleted
+    bulk = await default_registry().dispatch("/clear idle", ctx(cfg, manager))
+    assert "busy" not in bulk.text
