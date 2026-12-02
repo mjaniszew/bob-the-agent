@@ -390,7 +390,9 @@ Text messages starting with a registered command (e.g. `/sessions` sent as a pla
 
 **Symptoms**: `could not delete session ABCD2345: <reason>` (e.g. `Permission denied`)
 
-**Cause**: a filesystem error while removing `sessions/<ID>/` (permissions, read-only or full volume). The session is already dropped from the gateway's cache; leftover files may remain. **Solution**: check the data volume (`docker exec bob-the-agent ls -la /opt/data/bob-harness/sessions/ABCD2345`), fix permissions/space, and run `/clear ABCD2345` again.
+**Cause**: a filesystem error while moving `sessions/<ID>/` into the trash folder `/opt/data/bob-harness/state/trash/` (permissions, read-only or full volume). The move is atomic, so nothing was deleted: the session is still listed and usable. **Solution**: check the data volume (`docker exec bob-the-agent ls -la /opt/data/bob-harness/sessions/ABCD2345 /opt/data/bob-harness/state`), fix permissions/space, and run `/clear ABCD2345` again.
+
+If the move succeeded but cleaning up the trash copy failed, `/clear` still reports success and the logs show a `could not clean up /opt/data/bob-harness/state/trash/ABCD2345-<hex>` warning. That leftover folder is no longer a session (boot replay and `/sessions` never see it) and can be removed by hand: `docker exec bob-the-agent rm -rf /opt/data/bob-harness/state/trash/ABCD2345-<hex>`.
 
 ### Network Issues
 

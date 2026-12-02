@@ -14,10 +14,11 @@ The :class:`SessionManager` wraps the per-session machinery of
   session is created — unless a ``channel_handle`` is given and another live
   (non-archived) session already owns that channel (channel mapping, section
   2.4), in which case THAT session is reused.
-- **Delete (/clear, task 26)** — :meth:`delete` removes ``sessions/<id>/``
-  after validating the id and refusing busy sessions
-  (:class:`~bob_harness.errors.SessionBusyError`), tombstones and evicts the
-  cached instance. A cached session whose ``meta.json`` vanished (deleted by
+- **Delete (/clear, task 26)** — :meth:`delete` validates the id, refuses
+  busy sessions (:class:`~bob_harness.errors.SessionBusyError`), atomically
+  moves ``sessions/<id>/`` to ``state/trash/`` (failure -> nothing deleted),
+  tombstones and evicts the cached instance, then removes the trash copy
+  (failure -> warning only). A cached session whose ``meta.json`` vanished (deleted by
   another process, e.g. the terminal CLI) is evicted lazily by
   :meth:`get_or_create` / :meth:`find_by_channel`.
 - **Agent-to-agent handoff (section 3.2)** — :meth:`create_child` spawns a
@@ -60,6 +61,7 @@ import logging
 import os
 import re
 import shutil
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -104,6 +106,7 @@ class SessionManager:
         self._cfg = cfg
         self._bus = bus
         self._root = Path(cfg.storage.data_dir) / _SESSION_ROOT
+        self._trash_root = Path(cfg.storage.data_dir) / "state" / "trash"
         self._sessions: dict[str, Session] = {}
 
     @property
@@ -204,11 +207,18 @@ class SessionManager:
         :class:`ValueError`; a mid-run session (cached instance OR on-disk
         meta in :data:`~bob_harness.session.BUSY_STATES`) raises
         :class:`~bob_harness.errors.SessionBusyError` and nothing is touched.
-        A cached instance is tombstoned (before the removal) so surviving
-        references never re-create the directory; an :class:`OSError` from
-        the removal propagates. Synchronous on purpose: inside the gateway's
-        event loop the busy check and the removal cannot interleave with a
-        turn starting."""
+        Removal is two-phase so a failure never leaves a half-deleted,
+        meta-less orphan under ``sessions/``: the dir is first moved
+        atomically (``os.rename``, same filesystem) to
+        ``<data_dir>/state/trash/<id>-<hex>`` — an :class:`OSError` there
+        propagates with NOTHING deleted and the session fully live. Only
+        after a successful move is the cached instance tombstoned (surviving
+        references never re-create the dir) and evicted; then the trash copy
+        is ``rmtree``'d, and a failure there only logs a warning naming the
+        leftover path (the session is already gone). Boot replay walks only
+        ``sessions/``, so leftover trash is invisible to it. Synchronous on
+        purpose: inside the gateway's event loop the busy check and the
+        removal cannot interleave with a turn starting."""
         if _SESSION_ID_PATTERN.fullmatch(session_id or "") is None:
             raise ValueError(f"invalid session id {session_id!r}: expected 8 chars from A-Z2-7")
         directory = self._root / session_id
@@ -219,13 +229,25 @@ class SessionManager:
         for state in (cached.state if cached is not None else None, meta.get("state")):
             if state in BUSY_STATES:
                 raise SessionBusyError(session_id, str(state))
-        # Tombstone + evict BEFORE removing: a partial rmtree (OSError) must
-        # never leave a live instance whose late writes resurrect the dir.
+        trash_root = self._trash_root
+        trash_root.mkdir(parents=True, exist_ok=True)
+        trash_path = trash_root / f"{session_id}-{uuid.uuid4().hex}"
+        os.rename(directory, trash_path)  # atomic; OSError -> nothing deleted
+        # Tombstone + evict only once the dir has left sessions/: a late write
+        # from a surviving reference must never resurrect it.
         if cached is not None:
             cached.mark_deleted()
         self._sessions.pop(session_id, None)
-        shutil.rmtree(directory)
         _LOG.info("deleted session %s", session_id)
+        try:
+            shutil.rmtree(trash_path)
+        except OSError as exc:
+            _LOG.warning(
+                "deleted session %s but could not clean up %s: %s (remove it by hand)",
+                session_id,
+                trash_path,
+                exc,
+            )
 
     async def bind_channel(self, session_id: str, channel_handle: str) -> Session:
         """Rebind ``channel_handle`` to the live session ``session_id``: any

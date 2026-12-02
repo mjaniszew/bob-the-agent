@@ -125,9 +125,46 @@ async def test_find_by_channel_eviction_tombstones(cfg) -> None:
     assert not (gateway.sessions_root / session.id).exists()
 
 
-async def test_partial_rmtree_failure_still_tombstones(cfg, monkeypatch) -> None:
-    """A failing rmtree must never leave a live cached instance whose late
-    writes resurrect the half-deleted dir."""
+def _trash_root(cfg):
+    from pathlib import Path
+
+    return Path(cfg.storage.data_dir) / "state" / "trash"
+
+
+async def test_delete_moves_to_trash_then_removes(cfg) -> None:
+    """The dir leaves sessions/ atomically; the trash copy is cleaned up."""
+    manager = SessionManager(cfg)
+    session = await _idle(manager)
+    manager.delete(session.id)
+    assert not (manager.sessions_root / session.id).exists()
+    trash = _trash_root(cfg)
+    assert trash.is_dir() and list(trash.iterdir()) == []
+
+
+async def test_rename_failure_leaves_session_fully_live(cfg, monkeypatch) -> None:
+    """A failed move deletes nothing: the dir is intact, the cached instance
+    is NOT tombstoned and the session stays loadable."""
+    import bob_harness.session_manager as sm
+
+    manager = SessionManager(cfg)
+    session = await _idle(manager)
+
+    def boom(src, dst, *args, **kwargs):
+        raise OSError(13, "Permission denied")
+
+    monkeypatch.setattr(sm.os, "rename", boom)
+    with pytest.raises(OSError, match="Permission denied"):
+        manager.delete(session.id)
+    monkeypatch.undo()
+    assert (manager.sessions_root / session.id / "meta.json").is_file()
+    assert not session.deleted
+    assert await manager.get_or_create(session.id) is session
+    assert (await SessionManager(cfg).get_or_create(session.id)).id == session.id
+
+
+async def test_trash_cleanup_failure_is_logged_not_raised(cfg, monkeypatch, caplog) -> None:
+    """The session already left sessions/: a failing rmtree of the trash copy
+    only warns (naming the leftover path); the clear itself succeeded."""
     import bob_harness.session_manager as sm
 
     manager = SessionManager(cfg)
@@ -137,7 +174,14 @@ async def test_partial_rmtree_failure_still_tombstones(cfg, monkeypatch) -> None
         raise OSError(13, "Permission denied")
 
     monkeypatch.setattr(sm.shutil, "rmtree", boom)
-    with pytest.raises(OSError):
+    with caplog.at_level("WARNING", logger="bob_harness.session_manager"):
         manager.delete(session.id)
-    assert session.deleted
-    assert session.id not in manager._sessions
+    assert not (manager.sessions_root / session.id).exists()
+    assert session.deleted and session.id not in manager._sessions
+    leftovers = list(_trash_root(cfg).iterdir())
+    assert len(leftovers) == 1 and leftovers[0].name.startswith(f"{session.id}-")
+    assert (leftovers[0] / "meta.json").is_file()
+    assert str(leftovers[0]) in caplog.text
+    with pytest.raises(ValueError, match="unknown session id"):
+        await manager.get_or_create(session.id)
+    assert manager.replay()["sessions"] == 0

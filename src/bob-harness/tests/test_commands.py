@@ -598,13 +598,33 @@ async def test_clear_reports_os_error_without_raising(cfg, monkeypatch) -> None:
     set_state(manager, sid, "idle")
     cached = await manager.get_or_create(sid)
 
+    def boom(src, dst, *args, **kwargs):
+        raise OSError(13, "Permission denied")
+
+    monkeypatch.setattr(sm.os, "rename", boom)
+    result = await default_registry().dispatch(f"/clear {sid}", ctx(cfg, manager))
+    assert not result.ok
+    assert result.text == f"could not delete session {sid}: Permission denied"
+    # nothing was deleted: the session is still live, listed and loadable
+    assert not cached.deleted
+    assert (manager.sessions_root / sid / "meta.json").is_file()
+    bulk = await default_registry().dispatch("/clear idle", ctx(cfg, manager))
+    assert "busy" not in bulk.text
+
+
+async def test_clear_succeeds_when_trash_cleanup_fails(cfg, monkeypatch) -> None:
+    """The session already left sessions/: a failing rmtree of its trash copy
+    is a logged warning, never a user-facing failure."""
+    import bob_harness.session_manager as sm
+
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "stuck")
+    set_state(manager, sid, "idle")
+
     def boom(path, *args, **kwargs):
         raise OSError(13, "Permission denied")
 
     monkeypatch.setattr(sm.shutil, "rmtree", boom)
     result = await default_registry().dispatch(f"/clear {sid}", ctx(cfg, manager))
-    assert not result.ok
-    assert result.text == f"could not delete session {sid}: Permission denied"
-    assert cached.deleted
-    bulk = await default_registry().dispatch("/clear idle", ctx(cfg, manager))
-    assert "busy" not in bulk.text
+    assert result.ok and result.data["cleared"] == [sid]
+    assert not exists(manager, sid)
