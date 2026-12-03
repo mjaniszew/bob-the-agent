@@ -1,4 +1,4 @@
-import { formatBytes, percent, relativeTime } from './format'
+import { formatBytes, formatDuration, percent, relativeTime } from './format'
 
 describe('relativeTime', () => {
   const now = Date.parse('2026-12-03T12:00:00Z')
@@ -43,5 +43,20 @@ describe('percent', () => {
   it('returns null when the total is missing or zero', () => {
     expect(percent(1, 0)).toBeNull()
     expect(percent(null, 4)).toBeNull()
+  })
+})
+
+describe('formatDuration', () => {
+  it('formats seconds as the two largest units', () => {
+    expect(formatDuration(45)).toBe('45s')
+    expect(formatDuration(125)).toBe('2m 5s')
+    expect(formatDuration(3 * 3600 + 12 * 60 + 7)).toBe('3h 12m')
+    expect(formatDuration(90061)).toBe('1d 1h')
+  })
+
+  it('returns n/a for missing or invalid input', () => {
+    expect(formatDuration(null)).toBe('n/a')
+    expect(formatDuration(undefined)).toBe('n/a')
+    expect(formatDuration(Number.NaN)).toBe('n/a')
   })
 })

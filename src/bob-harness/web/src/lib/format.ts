@@ -50,3 +50,22 @@ export function percent(
   if (part === null || part === undefined || !total) return null
   return Math.round((part / total) * 100)
 }
+
+/** Seconds as the two largest units: "45s", "2m 5s", "3h 12m", "1d 1h". */
+export function formatDuration(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return 'n/a'
+  const total = Math.max(0, Math.floor(seconds))
+  const units: Array<[string, number]> = [
+    ['d', Math.floor(total / 86400)],
+    ['h', Math.floor((total % 86400) / 3600)],
+    ['m', Math.floor((total % 3600) / 60)],
+    ['s', total % 60],
+  ]
+  const first = units.findIndex(([, n]) => n > 0)
+  if (first === -1) return '0s'
+  return units
+    .slice(first, first + 2)
+    .filter(([, n], i) => i === 0 || n > 0)
+    .map(([unit, n]) => `${n}${unit}`)
+    .join(' ')
+}

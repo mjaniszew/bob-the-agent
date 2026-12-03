@@ -1,4 +1,4 @@
-import type { Overview } from '@/lib/overview'
+import type { AgentInfo, Overview } from '@/lib/overview'
 
 // "ANSI Shadow" block letters (6 rows each) for the BOB-HARNESS title.
 const GLYPHS: Record<string, string[]> = {
@@ -23,8 +23,8 @@ function blockLetters(text: string): string {
 
 const ART = blockLetters(TITLE)
 
-function agentLine(agent: Record<string, unknown>): string {
-  const parts = [String(agent.name ?? '?')]
+function agentLine(agent: AgentInfo): string {
+  const parts = [agent.name || '?']
   if (agent.default_model) parts.push(String(agent.default_model))
   const profile = agent.default_profile ?? agent.default_agent
   if (profile) parts.push(`profile ${String(profile)}`)
