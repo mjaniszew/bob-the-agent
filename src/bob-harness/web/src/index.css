@@ -92,7 +92,7 @@
     --status-warn: #b45309;
     --status-error: #b91c1c;
     /* chat block tags: distinct grays (colour only for errors) */
-    --chat-ts: #a1a1aa;
+    --chat-ts: #74747c;
     --chat-user: #09090b;
     --chat-router: #71717a;
     --chat-response: #27272a;
