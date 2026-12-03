@@ -1,0 +1,302 @@
+import { act, renderHook, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { resetRedirectForTests } from '@/lib/api'
+import { mockFetch } from '@/test/fetchMock'
+import { type InputIO, useChatSession } from './useChatSession'
+
+class FakeEventSource {
+  static instances: FakeEventSource[] = []
+  static readonly CONNECTING = 0
+  static readonly OPEN = 1
+  static readonly CLOSED = 2
+  readonly url: string
+  readyState = 0
+  closed = false
+  onerror: ((this: FakeEventSource, ev: Event) => void) | null = null
+  private listeners = new Map<string, Array<(ev: MessageEvent) => void>>()
+
+  constructor(url: string) {
+    this.url = url
+    FakeEventSource.instances.push(this)
+  }
+
+  addEventListener(name: string, fn: (ev: MessageEvent) => void) {
+    this.listeners.set(name, [...(this.listeners.get(name) ?? []), fn])
+  }
+
+  close() {
+    this.closed = true
+    this.readyState = 2
+  }
+
+  emit(name: string, data: unknown) {
+    const ev = new MessageEvent(name, { data: JSON.stringify(data) })
+    for (const fn of this.listeners.get(name) ?? []) fn(ev)
+  }
+
+  fail(readyState: number) {
+    this.readyState = readyState
+    this.onerror?.call(this, new Event('error'))
+  }
+}
+
+const ROUTE = {
+  session_id: 'AAAAAAAA',
+  state: 'agent_running',
+  route: { agent: 'hermes', task_title: 'Casual greeting' },
+  fallback: false,
+}
+
+function io(initial = ''): InputIO & { value: string } {
+  const box = {
+    value: initial,
+    get: () => box.value,
+    set: (v: string) => {
+      box.value = v
+    },
+  }
+  return box
+}
+
+function lines(result: { current: ReturnType<typeof useChatSession> }): string[] {
+  return result.current.state.blocks.map((b) => `${b.tag} ${b.body}`.trimEnd())
+}
+
+let assign: ReturnType<typeof vi.fn>
+
+beforeEach(() => {
+  FakeEventSource.instances = []
+  vi.stubGlobal('EventSource', FakeEventSource)
+  assign = vi.fn()
+  vi.stubGlobal('location', { ...window.location, assign })
+  resetRedirectForTests()
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
+describe('useChatSession', () => {
+  it('send clears the input, echoes [you] and POSTs {text, session_id}', async () => {
+    const fetchFn = mockFetch({ 'POST /api/chat': ROUTE })
+    const { result } = renderHook(() => useChatSession())
+    const input = io('hi bob')
+    await act(() => result.current.send('hi bob', input))
+    expect(input.value).toBe('')
+    const [url, init] = fetchFn.mock.calls[0]
+    expect(url).toBe('/api/chat')
+    expect(init?.method).toBe('POST')
+    expect(JSON.parse(String(init?.body))).toEqual({ text: 'hi bob', session_id: null })
+    expect(lines(result)).toEqual(['[you] hi bob', '[routed to hermes] Casual greeting'])
+  })
+
+  it('ignores empty input', async () => {
+    const fetchFn = mockFetch({ 'POST /api/chat': ROUTE })
+    const { result } = renderHook(() => useChatSession())
+    await act(() => result.current.send('   ', io('   ')))
+    expect(fetchFn).not.toHaveBeenCalled()
+    expect(result.current.state.blocks).toEqual([])
+  })
+
+  it('a new session id opens the stream, maps events, and the next send carries the id', async () => {
+    const fetchFn = mockFetch({ 'POST /api/chat': ROUTE })
+    const { result } = renderHook(() => useChatSession())
+    await act(() => result.current.send('hi', io()))
+    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
+    const es = FakeEventSource.instances[0]
+    expect(es.url).toBe('/api/chat/stream?session_id=AAAAAAAA')
+    act(() => es.emit('reply.chunk', { text: 'Yo', source: 'agent' }))
+    expect(result.current.state.streamStatus).toBe('live')
+    act(() => es.emit('reply.final', { text: 'Yo', meta: { response: 'Yo', info: 'f' } }))
+    act(() => es.emit('session.status', { old: 'agent_running', new: 'idle' }))
+    expect(result.current.state.sessionState).toBe('idle')
+    act(() => es.emit('heartbeat', {}))
+    expect(result.current.state.streamStatus).toBe('alive')
+    act(() => es.fail(FakeEventSource.CONNECTING))
+    expect(result.current.state.streamStatus).toBe('interrupted')
+    act(() => es.fail(FakeEventSource.CLOSED))
+    expect(result.current.state.streamStatus).toBe('closed')
+    expect(lines(result).slice(2)).toEqual(['[response] Yo', '[info] f'])
+
+    await act(() => result.current.send('again', io()))
+    expect(JSON.parse(String(fetchFn.mock.calls[1][1]?.body))).toEqual({
+      text: 'again',
+      session_id: 'AAAAAAAA',
+    })
+    expect(FakeEventSource.instances).toHaveLength(1) // same session: no reopen
+  })
+
+  it('switching session closes the previous stream', async () => {
+    let n = 0
+    mockFetch({
+      'POST /api/chat': () => ({ body: { ...ROUTE, session_id: n++ ? 'BBBBBBBB' : 'AAAAAAAA' } }),
+    })
+    const { result } = renderHook(() => useChatSession())
+    await act(() => result.current.send('a', io()))
+    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
+    await act(() => result.current.send('b', io()))
+    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(2))
+    expect(FakeEventSource.instances[0].closed).toBe(true)
+    expect(FakeEventSource.instances[1].url).toContain('BBBBBBBB')
+  })
+
+  it('a failed POST renders [error] and restores the text only into an empty input', async () => {
+    mockFetch({ 'POST /api/chat': () => ({ status: 404, body: { detail: 'unknown session id' } }) })
+    const { result } = renderHook(() => useChatSession())
+    const empty = io('keep me')
+    await act(() => result.current.send('keep me', empty))
+    expect(empty.value).toBe('keep me')
+    expect(lines(result)).toEqual(['[you] keep me', '[error] request failed: 404'])
+
+    const typed: InputIO & { value: string } = io('old')
+    const send = result.current.send('old', typed)
+    typed.value = 'new' // the user started typing while the request was pending
+    await act(() => send)
+    expect(typed.value).toBe('new')
+  })
+
+  it('a network error says "network"', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Promise.reject(new TypeError('Failed to fetch'))))
+    const { result } = renderHook(() => useChatSession())
+    const input = io('x')
+    await act(() => result.current.send('x', input))
+    expect(lines(result).at(-1)).toBe('[error] request failed: network')
+    expect(input.value).toBe('x')
+  })
+
+  it('a 401 goes to /login', async () => {
+    mockFetch({ 'POST /api/chat': () => ({ status: 401, body: { detail: 'no' } }) })
+    const { result } = renderHook(() => useChatSession())
+    await act(() => result.current.send('x', io()))
+    expect(assign).toHaveBeenCalledWith('/login')
+  })
+
+  it('continueSession sends /session "<id>" then replays /api/session/<id>?tail=500; send is blocked meanwhile', async () => {
+    let release: (v: unknown) => void = () => {}
+    const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/chat') {
+        const body = JSON.parse(String(init?.body))
+        if (body.text.startsWith('/session')) {
+          return Response.json({
+            command: 'session',
+            ok: true,
+            text: 'resumed session BBBBBBBB — T (idle)\nmore',
+            session_id: 'BBBBBBBB',
+            new_session: false,
+            data: { state: 'idle' },
+          })
+        }
+        return Response.json(ROUTE)
+      }
+      if (url === '/api/session/BBBBBBBB?tail=500') {
+        await new Promise((r) => {
+          release = r
+        })
+        return Response.json({
+          events: [{ kind: 'user', ts: '2026-12-01T08:00:00Z', data: { text: 'old q' } }],
+        })
+      }
+      return Response.json({}, { status: 404 })
+    })
+    vi.stubGlobal('fetch', fetchFn)
+    const { result } = renderHook(() => useChatSession())
+    let done: Promise<void> = Promise.resolve()
+    act(() => {
+      done = result.current.continueSession('BBBBBBBB')
+    })
+    await waitFor(() => expect(result.current.state.replaying).toBe(true))
+    expect(JSON.parse(String(fetchFn.mock.calls[0][1]?.body))).toEqual({
+      text: '/session "BBBBBBBB"',
+      session_id: null,
+    })
+    // blocked while replaying: nothing posted, input untouched
+    const input = io('typed')
+    await act(() => result.current.send('typed', input))
+    expect(fetchFn.mock.calls.filter(([u]) => u === '/api/chat')).toHaveLength(1)
+    expect(input.value).toBe('typed')
+    await act(async () => {
+      release(undefined)
+      await done
+    })
+    expect(result.current.state.replaying).toBe(false)
+    expect(lines(result)).toEqual(['[harness] resumed session BBBBBBBB — T (idle)', '[you] old q'])
+    expect(result.current.state.sessionId).toBe('BBBBBBBB')
+  })
+
+  it('a failed history fetch shows the error and unlocks', async () => {
+    mockFetch({
+      'POST /api/chat': {
+        command: 'session',
+        ok: true,
+        text: 'resumed session BBBBBBBB',
+        session_id: 'BBBBBBBB',
+        new_session: false,
+        data: {},
+      },
+      '/api/session/BBBBBBBB?tail=500': () => ({ status: 500, body: { detail: 'boom' } }),
+    })
+    const { result } = renderHook(() => useChatSession())
+    await act(() => result.current.continueSession('BBBBBBBB'))
+    expect(result.current.state.replaying).toBe(false)
+    expect(lines(result).at(-1)).toBe('[error] history unavailable: boom')
+  })
+
+  it('a typed /session command also replays', async () => {
+    const fetchFn = mockFetch({
+      'POST /api/chat': {
+        command: 'session',
+        ok: true,
+        text: 'resumed session BBBBBBBB',
+        session_id: 'BBBBBBBB',
+        new_session: false,
+        data: {},
+      },
+      '/api/session/BBBBBBBB?tail=500': { events: [] },
+    })
+    const { result } = renderHook(() => useChatSession())
+    await act(() => result.current.send('/session BBBBBBBB', io()))
+    expect(fetchFn.mock.calls.map(([u]) => u)).toContain('/api/session/BBBBBBBB?tail=500')
+    expect(lines(result)).toEqual(['[harness] resumed session BBBBBBBB'])
+  })
+
+  it('newChat sends /new and unpins (stream closed)', async () => {
+    let n = 0
+    const fetchFn = mockFetch({
+      'POST /api/chat': () =>
+        n++ === 0
+          ? { body: ROUTE }
+          : {
+              body: {
+                command: 'new',
+                ok: true,
+                text: 'new conversation',
+                session_id: null,
+                new_session: true,
+                data: {},
+              },
+            },
+    })
+    const { result } = renderHook(() => useChatSession())
+    await act(() => result.current.send('hi', io()))
+    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
+    await act(() => result.current.newChat())
+    expect(JSON.parse(String(fetchFn.mock.calls[1][1]?.body))).toEqual({
+      text: '/new',
+      session_id: 'AAAAAAAA',
+    })
+    expect(result.current.state.sessionId).toBeNull()
+    expect(result.current.state.streamStatus).toBe('off')
+    expect(FakeEventSource.instances[0].closed).toBe(true)
+    expect(lines(result).at(-1)).toBe('[harness] new conversation')
+  })
+
+  it('closes the stream on unmount', async () => {
+    mockFetch({ 'POST /api/chat': ROUTE })
+    const { result, unmount } = renderHook(() => useChatSession())
+    await act(() => result.current.send('hi', io()))
+    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
+    unmount()
+    expect(FakeEventSource.instances[0].closed).toBe(true)
+  })
+})
