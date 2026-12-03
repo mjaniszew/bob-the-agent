@@ -106,6 +106,8 @@ docker compose up -d
 docker compose ps
 ```
 
+The image build includes a small Node stage (`node:24.23.0-alpine`, pulled on the first build) that builds the React web dashboard from `src/bob-harness/web/`. Only the built static files are copied into `bob-the-agent:latest`, so the host needs no Node and the runtime image carries no UI build dependencies. Later builds reuse the cached npm download.
+
 Alternative build options:
 ```bash
 # Build and start in one step
@@ -150,6 +152,8 @@ curl http://localhost:8888/healthz
 # Check agent logs (all profiles)
 docker compose logs agent --tail 5
 ```
+
+Then open the web dashboard at `http://127.0.0.1:8181` and sign in with `BOB_HARNESS_UI_USERNAME` / `BOB_HARNESS_UI_PASSWORD` (see [Web UI login](./CONFIGURATION.md#web-ui-login)). If the page says `web UI not built`, see [Troubleshooting](./TROUBLESHOOTING.md#web-ui-says-503-web-ui-not-built).
 
 ### Step 6: Pair Discord Bot (Optional)
 
@@ -206,6 +210,20 @@ docker build -t bob-the-agent:latest -f dockerfiles/Dockerfile.hermes .
 # Restart all services
 docker compose up -d
 ```
+
+### Working on the Web Dashboard
+
+The dashboard source lives in `src/bob-harness/web/` (React + Vite + Tailwind + shadcn/ui). `scripts/web.sh` runs Node in Docker (`node:24.23.0-alpine`, `node_modules` in the named volume `bob-web-node-modules`), so you don't need Node on the host:
+
+```bash
+scripts/web.sh install        # npm ci
+scripts/web.sh build          # build into src/bob-harness/bob_harness/gateway/static/app/ (gitignored)
+scripts/web.sh test           # Vitest unit/component tests
+scripts/web.sh test src/chat  # a subset of the tests
+scripts/web.sh shell          # interactive shell in the Node container
+```
+
+A gateway started from the source tree picks up a rebuilt bundle on the next page load (no restart). The deployed container serves the bundle baked into the image, so rebuild the image (`docker build …` as above) and run `docker compose up -d agent` to ship UI changes.
 
 ## Updating
 

@@ -118,25 +118,34 @@ See [Discord Setup](docs/DISCORD_SETUP.md) for detailed instructions.
 
 ## Gateway web UI
 
-Open `http://127.0.0.1:8181` — you are sent to the login page; sign in with `BOB_HARNESS_UI_USERNAME` / `BOB_HARNESS_UI_PASSWORD`. A 30-day session cookie keeps you signed in; **log out** in the header ends the session. Then type a message. The input field clears on every send and your message is echoed in the chat log as `[you] ...`. If a send fails, the text is put back so nothing is lost.
+Open `http://127.0.0.1:8181`. You are sent to the login page; sign in with `BOB_HARNESS_UI_USERNAME` / `BOB_HARNESS_UI_PASSWORD`. A 30-day session cookie keeps you signed in; **Log out** at the bottom of the left menu ends the session.
 
-**Theme:** the selector next to **log out** switches the colours between **system** (the default; follows your OS light/dark setting, live), **light** and **dark** (dark-gray background, soft off-white text, toned colours). The choice is stored per browser in the `bob_harness_theme` cookie for 1 year, survives reloads and logout, and the login page follows it too.
+The UI is a React dashboard (task 28). The left menu (collapsible to icons) has five pages:
 
-Every chat entry is a block with an `HH:MM:SS` timestamp, a type tag and a color (light theme shown; the dark theme uses lighter tones of the same hues):
+- **Home:** gateway status, counts of sessions, tasks, jobs and skills, the configured agents, router calls today and system usage (load, memory, disk, process RSS, uptime).
+- **Chat:** a terminal-style chat with a status line (`● ready │ session <id> │ stream: live │ N sessions`) and a `❯` prompt. The sessions panel on the right (collapsible) has **New chat** and lists recent sessions; click one and confirm **Continue** to resume it.
+- **Tasks:** the task queue with a state filter; click a row for details. Tasks waiting for input have an answer box.
+- **Jobs:** scheduled jobs; click a row for the schedule, next run, payload summary and last runs.
+- **Skills:** searchable list of installed skills.
 
-| Tag | Meaning | Color |
-|-----|---------|-------|
-| `[you]` | Your message | black |
-| `[routed to <agent>]` | Router decision (once per turn) | blue |
-| `[response]` | The agent's answer, without the hermes footer | green |
-| `[info]` | Hermes session footer (resume command, session id, ...), monospace | grey block |
-| `[tool]` | Activity such as `┊ ...` tool progress and `↻ Resumed session ...` | purple |
-| `[error]` | Failed run or request | red |
-| `[harness]` | Command output and notices | amber |
+**Theme:** the selector in the left menu switches between **system** (the default; follows your OS light/dark setting, live), **light** and **dark** (neutral grays). The choice is stored per browser in the `bob_harness_theme` cookie for 1 year, survives reloads and logout, and the login page follows it too. The menu and sessions-panel collapse states are kept in the browser's `localStorage`.
+
+In the chat, the input clears on every send and your message is echoed as `[you] ...`. If a send fails, the text is put back so nothing is lost. Every chat entry is a block with an `HH:MM:SS` timestamp and a type tag. Tags use shades of gray; only errors are red:
+
+| Tag | Meaning |
+|-----|---------|
+| `[you]` | Your message |
+| `[routed to <agent>]` | Router decision (once per turn) |
+| `[response]` | The agent's answer, without the hermes footer |
+| `[info]` | Hermes session footer (resume command, session id, ...), monospace block |
+| `[tool]` | Activity such as `┊ ...` tool progress and `↻ Resumed session ...` |
+| `[status]` | Progress of long multi-phase runs |
+| `[error]` | Failed run or request (red) |
+| `[harness]` | Command output and notices |
 
 Discord shows only the `[response]` part: a `⏳ working on: <title>` placeholder that is edited into the answer, with no route line, footer or activity (see [docs/DISCORD_SETUP.md](docs/DISCORD_SETUP.md#how-replies-look-in-discord)).
 
-Streaming chunks appear in a transient block that the final reply replaces, so nothing is duplicated. `session.status` changes show in the header label, not in the log. `/session` replays history in the same format.
+Streaming chunks appear in a transient block that the final reply replaces, so nothing is duplicated. `session.status` changes show in the status line, not in the log. `/session` replays history in the same format.
 
 ```
 15:25:49 [routed to hermes] Casual greeting
@@ -285,6 +294,8 @@ bob-the-agent/
 ├── dockerfiles/
 │   └── Dockerfile.hermes     # Hermes Agent container
 ├── src/
+│   ├── bob-harness/          # Python harness (gateway, router, Discord bot, task loop)
+│   │   └── web/              # React web dashboard source (Vite + Tailwind + shadcn/ui)
 │   ├── agents/               # Agent definitions (researcher, simple)
 │   │   ├── researcher/       # Research specialist
 │   │   └── simple/           # Simple task handler
@@ -308,9 +319,19 @@ DOCKER_TESTS=1 npx jest --runInBand --config tests/jest.config.js tests/docker-c
 # (slow on CPU-only local inference — prefer verifying with cloud models)
 ```
 
+Web dashboard (no Node needed on the host; `scripts/web.sh` runs `node:24.23.0-alpine` in Docker and keeps `node_modules` in the `bob-web-node-modules` volume):
+
+```bash
+scripts/web.sh test            # Vitest unit/component tests (web/src/**/*.test.ts(x))
+scripts/web.sh test src/chat   # a subset
+scripts/web.sh build           # build into src/bob-harness/bob_harness/gateway/static/app/ (gitignored)
+```
+
+The Python suite (including the Playwright browser tests in `src/bob-harness/tests/ui_browser/`, which need `scripts/web.sh build` first) runs in the image via `scripts/dev-incontainer-tests.sh`.
+
 ### Building from Source
 
-All agent services share a single `bob-the-agent:latest` image:
+All agent services share a single `bob-the-agent:latest` image. The Dockerfile builds the web dashboard in a separate Node stage (the first build pulls `node:24.23.0-alpine`) and copies only the built files into the image:
 
 ```bash
 # Build the image

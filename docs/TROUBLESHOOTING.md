@@ -339,6 +339,26 @@ ls -la volumes/agent/profiles/<name>/
 
 **Solution**: Set `BOB_HARNESS_UI_USERNAME` / `BOB_HARNESS_UI_PASSWORD` in `.env` (compose passes both through; an empty password disables the login), then recreate the container so `.env` is re-read: `docker compose up -d agent`. Check the values inside the container without printing the password: `docker exec bob-the-agent sh -c 'test -n "$BOB_HARNESS_UI_PASSWORD" && echo password-set; echo "$BOB_HARNESS_UI_USERNAME"'`. Scripts can still use the `X-API-Key` header.
 
+#### Web UI Says 503 `web UI not built`
+
+**Symptoms**: `http://127.0.0.1:8181/` (or `/login`, `/chat`, …) answers `503` with `web UI not built — run scripts/web.sh build`.
+
+**Cause**: the React bundle (`bob_harness/gateway/static/app/index.html`) is missing. The image builds it in its Node stage, so this usually means a gateway run from a source checkout (tests, dev) or an image built before task 28.
+
+**Solution**: in a source checkout run `scripts/web.sh build`; no restart needed, the bundle is looked up per request. For the container, rebuild the image (`docker build -t bob-the-agent:latest -f dockerfiles/Dockerfile.hermes .`) and run `docker compose up -d agent`. If the Node stage fails, check that Docker can pull `node:24.23.0-alpine`.
+
+#### Web UI Shows A Blank Page After An Update
+
+**Symptoms**: an empty white/dark page, or a console error about a missing `/assets/index-….js`.
+
+**Cause**: the browser still runs an old page that points at bundle files from the previous build. `index.html` is sent with `Cache-Control: no-store`, so a reload normally fixes it.
+
+**Solution**: hard-refresh (Ctrl+Shift+R / Cmd+Shift+R). If that does not help, check that the asset loads: `curl -sI http://127.0.0.1:8181/assets/<file>.js` should be `200`.
+
+#### Web UI Layout Stuck (Menu Or Sessions Panel Always Collapsed)
+
+The left menu and the chat sessions panel remember their collapsed state in the browser's `localStorage` (`bob.sidebar`, `bob.sessionsPanel`). Use the toggle buttons, or clear them in the browser dev tools console: `localStorage.removeItem('bob.sidebar'); localStorage.removeItem('bob.sessionsPanel')`, then reload. These keys are layout preferences only; the theme is stored in the `bob_harness_theme` cookie.
+
 ### Discord Bot Issues
 
 #### Bot Offline
