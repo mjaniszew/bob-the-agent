@@ -103,6 +103,7 @@ from bob_harness.gateway.pipeline_dispatch import (
 )
 from bob_harness.gateway.reply_format import with_split
 from bob_harness.gateway.login_page import render_login_page
+from bob_harness.gateway.overview import build_overview, router_today, task_counts
 from bob_harness.gateway.ui import render_page
 from bob_harness.gateway.ui_sessions import UiSessionStore
 from bob_harness.memory import MemoryEngine
@@ -309,6 +310,7 @@ def create_app(
         ttl_s=_COOKIE_MAX_AGE_S,
     )
     task_store = TaskStore(cfg)
+    started_at = time.monotonic()  # /api/overview uptime
     commands = commands_ if commands_ is not None else default_registry()
 
     app = FastAPI(title="bob-harness-gateway")
@@ -1243,6 +1245,37 @@ def create_app(
         )
 
     # ------------------------------------------------------------------
+    # Dashboard overview (task 28)
+    # ------------------------------------------------------------------
+    def _all_session_rows() -> list[dict]:
+        """Meta rows of every readable session (archived included)."""
+        rows: list[dict] = []
+        sessions_root = Path(cfg.storage.data_dir) / "sessions"
+        if sessions_root.is_dir():
+            for directory in sorted(sessions_root.iterdir()):
+                if not directory.is_dir():
+                    continue
+                row = _meta_row(directory, str(directory.name))
+                if row is not None:
+                    rows.append(row)
+        return rows
+
+    @app.get("/api/overview", dependencies=[Depends(require_auth)])
+    async def get_overview() -> Response:
+        """Dashboard home summary (counts, agents, router counters, system
+        usage); see :mod:`bob_harness.gateway.overview`. Names, counts and
+        non-secret settings only; unreadable system readings are ``null``."""
+        return JSONResponse(
+            build_overview(
+                cfg,
+                session_rows=_all_session_rows(),
+                task_store=task_store,
+                scheduler_=scheduler_,
+                started_at=started_at,
+            )
+        )
+
+    # ------------------------------------------------------------------
     # Materials report (7.2)
     # ------------------------------------------------------------------
     def _materials_report() -> tuple[str, dict]:
@@ -1251,15 +1284,7 @@ def create_app(
         data_dir = Path(cfg.storage.data_dir)
         today = datetime.now(UTC).strftime("%Y-%m-%d")
 
-        session_rows: list[dict] = []
-        sessions_root = data_dir / "sessions"
-        if sessions_root.is_dir():
-            for directory in sorted(sessions_root.iterdir()):
-                if not directory.is_dir():
-                    continue
-                row = _meta_row(directory, str(directory.name))
-                if row is not None:
-                    session_rows.append(row)
+        session_rows = _all_session_rows()
 
         memory_rows: list[dict] = []
         budgets = cfg.memory.budgets
@@ -1293,17 +1318,7 @@ def create_app(
                 except OSError:
                     index_chars = 0
 
-        ledger_calls = 0
-        ledger_fallbacks = 0
-        ledger_path = data_dir / "state" / "router_ledger.jsonl"
-        if ledger_path.is_file():
-            try:
-                rows = read_jsonl(ledger_path)
-            except (OSError, ValueError):
-                rows = []
-            today_rows = [row for row in rows if str(row.get("ts", "")).startswith(today)]
-            ledger_calls = len(today_rows)
-            ledger_fallbacks = sum(1 for row in today_rows if row.get("fallback") is True)
+        ledger_calls, ledger_fallbacks = router_today(data_dir)
 
         runs_rows: list[dict] = []
         runs_total = 0
@@ -1362,17 +1377,10 @@ def create_app(
         # data_dir). Counts only: no event/result contents, no gate payloads,
         # no raw gates.jsonl rows (gates NEVER touch /materials). The runs
         # ledger listing above is populated by the taskloop runner rows.
-        task_counts: dict[str, int] = {}
-        try:
-            task_states = task_store.list_tasks()
-        except OSError:
-            task_states = {}
-        for state in task_states.values():
-            if isinstance(state, str):
-                task_counts[state] = task_counts.get(state, 0) + 1
-        tasks_total = sum(task_counts.values())
+        tasks_by_state = task_counts(task_store)
+        tasks_total = sum(tasks_by_state.values())
         if tasks_total:
-            by_state = ", ".join(f"{state} {count}" for state, count in sorted(task_counts.items()))
+            by_state = ", ".join(f"{state} {count}" for state, count in tasks_by_state.items())
             report_lines.append(f"tasks: {tasks_total} ({by_state})")
         else:
             report_lines.append("tasks: 0")
@@ -1384,7 +1392,7 @@ def create_app(
             "skills": {"index_chars": index_chars, "names": skill_names},
             "router": {"calls": ledger_calls, "fallback": ledger_fallbacks},
             "runs": runs_rows if runs_path.is_file() else None,
-            "tasks": {"total": tasks_total, "by_state": dict(sorted(task_counts.items()))},
+            "tasks": {"total": tasks_total, "by_state": tasks_by_state},
             "schedule_jobs": schedule_jobs,
         }
         return "\n".join(report_lines), payload
