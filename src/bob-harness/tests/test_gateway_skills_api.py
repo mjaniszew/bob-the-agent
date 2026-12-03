@@ -82,3 +82,21 @@ def test_api_skills_empty_and_missing_root(cfg, tmp_volume: Path) -> None:
         assert client.get("/api/skills", headers=HEADERS).json() == {"skills": [], "count": 0}
         (tmp_volume / "skills").mkdir(parents=True, exist_ok=True)
         assert client.get("/api/skills", headers=HEADERS).json() == {"skills": [], "count": 0}
+
+
+def test_api_skills_unreadable_root_is_empty_not_500(cfg, tmp_volume: Path, monkeypatch) -> None:
+    (tmp_volume / "skills").mkdir(parents=True)
+    real_iterdir = Path.iterdir
+
+    def _denied(self):
+        if self.name == "skills":
+            raise PermissionError("denied")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", _denied)
+    assert SkillsEngine(cfg).list_skills() == []
+    app, *_ = make_app(cfg)
+    with TestClient(app) as client:
+        resp = client.get("/api/skills", headers=HEADERS)
+    assert resp.status_code == 200
+    assert resp.json() == {"skills": [], "count": 0}

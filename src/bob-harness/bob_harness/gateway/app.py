@@ -110,7 +110,13 @@ from bob_harness.gateway.pipeline_dispatch import (
     route_line as format_route_line,
 )
 from bob_harness.gateway.reply_format import with_split
-from bob_harness.gateway.spa import SPA_DIR, SPA_ROUTES, mount_assets, spa_index_response
+from bob_harness.gateway.spa import (
+    NOT_BUILT_DETAIL,
+    SPA_DIR,
+    SPA_ROUTES,
+    mount_assets,
+    spa_index_response,
+)
 from bob_harness.gateway.ui_sessions import UiSessionStore
 from bob_harness.memory import MemoryEngine
 from bob_harness.persist import read_jsonl
@@ -184,7 +190,7 @@ def _sanitize_event(event: dict) -> dict:
 
 
 class ChatIn(BaseModel):
-    """JSON body of ``POST /api/chat`` (the HTMX form path is parsed manually)."""
+    """JSON body of ``POST /api/chat`` (form-encoded bodies are parsed manually)."""
 
     text: str
     session_id: str | None = None
@@ -289,6 +295,8 @@ def create_app(
     started_at = time.monotonic()  # /api/overview uptime
     commands = commands_ if commands_ is not None else default_registry()
     web_dir = spa_dir if spa_dir is not None else SPA_DIR
+    if not (web_dir / "index.html").is_file():
+        _LOG.warning("%s (looked in %s)", NOT_BUILT_DETAIL, web_dir)
 
     app = FastAPI(title="bob-harness-gateway")
     app.state.limiter = limiter
@@ -491,9 +499,9 @@ def create_app(
         return spa_index_response(web_dir)
 
     for spa_route in SPA_ROUTES:
-        app.add_api_route(spa_route, spa_page, methods=["GET"], include_in_schema=False)
+        app.add_api_route(spa_route, spa_page, methods=["GET", "HEAD"], include_in_schema=False)
 
-    @app.get("/login", include_in_schema=False)
+    @app.api_route("/login", methods=["GET", "HEAD"], include_in_schema=False)
     async def login_page(request: Request) -> Response:
         """The SPA login page (public); an authenticated caller goes
         straight to ``/``."""

@@ -7,7 +7,7 @@
   answer() shares one loop with the gate asyncio primitives — exactly the
   supervisor wiring production uses.
 - Gap 2 — GET /api/tasks plain JSON listing: empty store -> [] and populated
-  rows with states/descriptions (WP-U1 covers only the htmx + one-row smoke).
+  rows with states/descriptions (WP-U1 covered only a one-row smoke).
 - Gap 3 — the REAL F15 timer path: short ``tasks.gate_timeout_s`` override
   arms a genuine asyncio timer; ONE ``gate.notify`` kind=timeout event, the
   task FAILS with reason gate_timeout, and a second timeout window does not

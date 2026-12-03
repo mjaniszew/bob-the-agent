@@ -200,10 +200,14 @@ class SkillsEngine:
         """
         if not self._root.is_dir():
             return
-        folders = sorted(
-            (entry for entry in self._root.iterdir() if entry.is_dir()),
-            key=lambda entry: entry.name,
-        )
+        try:
+            folders = sorted(
+                (entry for entry in self._root.iterdir() if entry.is_dir()),
+                key=lambda entry: entry.name,
+            )
+        except OSError as exc:  # unreadable root (permissions): no skills, never a crash
+            _LOG.warning("skills root %s unreadable: %s", self._root, exc)
+            return
         for folder in folders:
             skill_md = folder / "SKILL.md"
             try:

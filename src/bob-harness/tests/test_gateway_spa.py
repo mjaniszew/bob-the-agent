@@ -153,3 +153,24 @@ def test_real_bundle_when_built(tmp_volume, cfg) -> None:
         asset = client.get(match.group(1))
         assert asset.status_code == 200
         assert "javascript" in asset.headers["content-type"]
+
+
+def test_head_on_spa_routes(tmp_volume, cfg) -> None:
+    with _client(cfg) as client:
+        for path in GATED:
+            assert client.head(path).status_code == 303, path
+            resp = client.head(path, headers=HEADERS)
+            assert resp.status_code == 200, path
+            assert resp.headers["cache-control"] == "no-store"
+        assert client.head("/login").status_code == 200
+
+
+def test_missing_bundle_logs_warning_at_startup(tmp_volume, cfg, tmp_path: Path, caplog) -> None:
+    import logging
+
+    caplog.set_level(logging.WARNING, logger="bob_harness.gateway")
+    make_app(cfg, spa_dir=tmp_path / "no-bundle")
+    assert "web UI not built — run scripts/web.sh build" in caplog.text
+    caplog.clear()
+    make_app(cfg)  # fake bundle present: no warning
+    assert "web UI not built" not in caplog.text

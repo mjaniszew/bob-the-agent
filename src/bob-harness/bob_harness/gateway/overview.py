@@ -147,6 +147,9 @@ def read_disk(path: Path) -> dict | None:
 
 
 def build_system(data_dir: Path, *, root: Path | None = None) -> dict:
+    """The ``system`` block. ``root`` is a test seam: the filesystem root the
+    /proc + cgroup readers look under (default ``/``); the load average and
+    CPU count always come from the live ``os`` calls."""
     root = _SYSTEM_ROOT if root is None else root
     return {
         "load": read_load(),
