@@ -1,5 +1,5 @@
 import { MessageSquarePlus, PanelRightClose, PanelRightOpen, RefreshCw } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -31,6 +31,8 @@ export interface SessionsPanelProps {
   onRefresh(): void
   onNewChat(): void
   onContinue(id: string): void
+  /** Where focus goes after Continue (default: Radix returns it to the row). */
+  onContinueFocus?(): void
   /** Clock override (tests). */
   now?: number
 }
@@ -54,8 +56,10 @@ export function SessionsPanel({
   onRefresh,
   onNewChat,
   onContinue,
+  onContinueFocus,
   now,
 }: SessionsPanelProps) {
+  const continued = useRef(false)
   const [open, setOpen] = useLocalStorageBool('bob.sessionsPanel', true)
   const [pending, setPending] = useState<SessionRow | null>(null)
   const sorted = useMemo(
@@ -159,7 +163,15 @@ export function SessionsPanel({
         })}
       </ul>
       <AlertDialog open={pending !== null} onOpenChange={(next) => !next && setPending(null)}>
-        <AlertDialogContent>
+        <AlertDialogContent
+          onCloseAutoFocus={(event) => {
+            if (continued.current && onContinueFocus) {
+              event.preventDefault()
+              onContinueFocus()
+            }
+            continued.current = false
+          }}
+        >
           <AlertDialogHeader>
             <AlertDialogTitle className="break-all">
               Continue session ‹{pending ? label(pending) : ''}›?
@@ -173,6 +185,7 @@ export function SessionsPanel({
             <AlertDialogAction
               data-testid="continue-confirm"
               onClick={() => {
+                continued.current = true
                 if (pending) onContinue(pending.session_id)
                 setPending(null)
               }}

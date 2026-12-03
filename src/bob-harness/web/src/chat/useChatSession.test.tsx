@@ -34,6 +34,13 @@ class FakeEventSource {
     for (const fn of this.listeners.get(name) ?? []) fn(ev)
   }
 
+  onopen: ((this: FakeEventSource, ev: Event) => void) | null = null
+
+  open() {
+    this.readyState = 1
+    this.onopen?.call(this, new Event('open'))
+  }
+
   fail(readyState: number) {
     this.readyState = readyState
     this.onerror?.call(this, new Event('error'))
@@ -298,5 +305,74 @@ describe('useChatSession', () => {
     await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
     unmount()
     expect(FakeEventSource.instances[0].closed).toBe(true)
+  })
+
+  it('locks sends while a /session POST is pending; no second POST', async () => {
+    let answer: (r: Response) => void = () => {}
+    const fetchFn = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/chat' && JSON.parse(String(init?.body)).text.startsWith('/session')) {
+        return new Promise<Response>((r) => {
+          answer = r
+        })
+      }
+      if (url.startsWith('/api/session/')) return Promise.resolve(Response.json({ events: [] }))
+      return Promise.resolve(Response.json(ROUTE))
+    })
+    vi.stubGlobal('fetch', fetchFn)
+    const { result } = renderHook(() => useChatSession())
+    let pending: Promise<void> = Promise.resolve()
+    act(() => {
+      pending = result.current.send('/session BBBBBBBB', io())
+    })
+    expect(result.current.locked).toBe(true)
+    const input = io('hi')
+    await act(() => result.current.send('hi', input))
+    expect(fetchFn.mock.calls.filter(([u]) => u === '/api/chat')).toHaveLength(1)
+    expect(input.value).toBe('hi')
+    await act(async () => {
+      answer(
+        Response.json({
+          command: 'session',
+          ok: false,
+          text: 'busy (agent_running)',
+          session_id: null,
+          new_session: false,
+          data: {},
+        }),
+      )
+      await pending
+    })
+    expect(result.current.locked).toBe(false)
+    await act(() => result.current.send('hi', io()))
+    expect(fetchFn.mock.calls.filter(([u]) => u === '/api/chat')).toHaveLength(2)
+  })
+
+  it('onopen marks the stream live', async () => {
+    mockFetch({ 'POST /api/chat': ROUTE })
+    const { result } = renderHook(() => useChatSession())
+    await act(() => result.current.send('hi', io()))
+    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
+    expect(result.current.state.streamStatus).toBe('connecting')
+    act(() => FakeEventSource.instances[0].open())
+    expect(result.current.state.streamStatus).toBe('live')
+  })
+
+  it('a switch closes the old stream at once and ignores its late events', async () => {
+    let n = 0
+    mockFetch({
+      'POST /api/chat': () => ({ body: { ...ROUTE, session_id: n++ ? 'BBBBBBBB' : 'AAAAAAAA' } }),
+    })
+    const { result } = renderHook(() => useChatSession())
+    await act(() => result.current.send('a', io()))
+    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
+    const old = FakeEventSource.instances[0]
+    await act(() => result.current.send('b', io()))
+    expect(old.closed).toBe(true)
+    const before = result.current.state.blocks.length
+    act(() => old.emit('reply.final', { text: 'stale', meta: {} }))
+    act(() => old.emit('session.status', { new: 'idle' }))
+    expect(result.current.state.blocks).toHaveLength(before)
+    expect(result.current.state.sessionState).toBe('agent_running')
   })
 })

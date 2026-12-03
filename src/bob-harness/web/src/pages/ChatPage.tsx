@@ -26,6 +26,8 @@ export function ChatPage() {
   const logRef = useRef<HTMLDivElement>(null)
   const [copied, setCopied] = useState(false)
   const refreshSessions = sessions.refresh
+  const copiedTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  useEffect(() => () => clearTimeout(copiedTimer.current), [])
 
   // Auto-scroll to the newest block.
   useEffect(() => {
@@ -38,6 +40,7 @@ export function ChatPage() {
     if (state.sessionId) void refreshSessions()
   }, [state.sessionId, state.sessionState, refreshSessions])
 
+  const streaming = state.blocks.some((b) => b.type === 'streaming')
   const lastResponse = [...state.blocks].reverse().find((b) => b.type === 'response')
 
   const copyLast = useCallback(async () => {
@@ -45,7 +48,8 @@ export function ChatPage() {
     try {
       await navigator.clipboard.writeText(lastResponse.body)
       setCopied(true)
-      setTimeout(() => setCopied(false), 1500)
+      clearTimeout(copiedTimer.current)
+      copiedTimer.current = setTimeout(() => setCopied(false), 1500)
     } catch {
       setCopied(false)
     }
@@ -81,22 +85,22 @@ export function ChatPage() {
             </button>
           </div>
         )}
+        {state.blocks.length === 0 && (
+          <ChatBanner overview={overview.data} sessionId={state.sessionId} />
+        )}
         <div
           id="chat-log"
           ref={logRef}
           role="log"
-          aria-live="polite"
+          aria-busy={streaming}
           className="chat-log min-h-0 flex-1 overflow-y-auto font-mono text-[13px] leading-relaxed"
         >
-          {state.blocks.length === 0 && (
-            <ChatBanner overview={overview.data} sessionId={state.sessionId} />
-          )}
           <ChatLog blocks={state.blocks} />
         </div>
         <StatusLine state={state} sessions={sessions.data?.length} />
         <div className="flex items-center gap-3">
           <div className="min-w-0 flex-1">
-            <PromptInput readOnly={state.replaying} onSend={onSend} />
+            <PromptInput readOnly={chat.locked} onSend={onSend} />
           </div>
           <button
             type="button"
@@ -117,6 +121,7 @@ export function ChatPage() {
         onRefresh={() => void sessions.refresh()}
         onNewChat={() => void chat.newChat()}
         onContinue={(id) => void chat.continueSession(id)}
+        onContinueFocus={() => document.getElementById('chat-text')?.focus()}
       />
     </div>
   )

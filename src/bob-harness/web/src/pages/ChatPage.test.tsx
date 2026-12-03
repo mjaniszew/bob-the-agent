@@ -230,6 +230,83 @@ describe('ChatPage', () => {
     await waitFor(() => expect(sessionCalls()).toBe(before + 1))
   })
 
+  it('a11y: no aria-live on the log, banner outside it, aria-busy + hidden streaming block', async () => {
+    setup()
+    render(<ChatPage />)
+    const log = screen.getByRole('log')
+    expect(log).not.toHaveAttribute('aria-live')
+    expect(log).not.toContainElement(screen.getByTestId('chat-banner'))
+    await send('hi')
+    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
+    act(() => FakeEventSource.instances[0].emit('reply.chunk', { text: 'Yo', source: 'agent' }))
+    const streaming = log.querySelector('.msg-streaming')
+    expect(streaming).toHaveAttribute('aria-hidden', 'true')
+    expect(log).toHaveAttribute('aria-busy', 'true')
+    act(() => FakeEventSource.instances[0].emit('reply.final', { text: 'Yo', meta: {} }))
+    expect(log).toHaveAttribute('aria-busy', 'false')
+  })
+
+  it('Continue in the sessions panel focuses the prompt', async () => {
+    mockFetch({
+      '/api/overview': OVERVIEW_WITH_AGENTS,
+      '/api/sessions': SESSIONS,
+      'POST /api/chat': {
+        command: 'session',
+        ok: true,
+        text: 'resumed session BBBBBBBB',
+        session_id: 'BBBBBBBB',
+        new_session: false,
+        data: {},
+      },
+      '/api/session/BBBBBBBB?tail=500': { events: [] },
+    })
+    const user = userEvent.setup()
+    render(<ChatPage />)
+    const rows = await screen.findAllByTestId('session-row')
+    await user.click(rows[1])
+    await user.click(await screen.findByTestId('continue-confirm'))
+    await waitFor(() => expect(document.activeElement?.id).toBe('chat-text'))
+  })
+
+  it('the prompt is read-only while a /session POST is pending', async () => {
+    let answer: (r: Response) => void = () => {}
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url === '/api/chat') {
+          return new Promise<Response>((r) => {
+            answer = r
+          })
+        }
+        if (url === '/api/sessions') return Promise.resolve(Response.json(SESSIONS))
+        return Promise.resolve(Response.json(OVERVIEW_WITH_AGENTS))
+      }),
+    )
+    render(<ChatPage />)
+    await send('/session BBBBBBBB')
+    expect(prompt()).toHaveAttribute('readonly')
+    await act(async () =>
+      answer(Response.json({ command: 'session', ok: false, text: 'busy', session_id: null, new_session: false, data: {} })),
+    )
+    await waitFor(() => expect(prompt()).not.toHaveAttribute('readonly'))
+  })
+
+  it('clears the copied-state timer on unmount', async () => {
+    setup()
+    const user = userEvent.setup()
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: vi.fn(async () => {}) }, configurable: true })
+    const { unmount } = render(<ChatPage />)
+    await user.type(prompt(), 'hi{Enter}')
+    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
+    act(() => FakeEventSource.instances[0].emit('reply.final', { text: 'x', meta: {} }))
+    await user.click(screen.getByTestId('copy-last-response'))
+    const clear = vi.spyOn(globalThis, 'clearTimeout')
+    unmount()
+    expect(clear).toHaveBeenCalled()
+    clear.mockRestore()
+  })
+
   it('has the chat column and the sessions panel side by side', () => {
     setup()
     render(<ChatPage />)

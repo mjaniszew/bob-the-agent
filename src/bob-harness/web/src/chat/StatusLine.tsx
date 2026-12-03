@@ -1,6 +1,4 @@
-import type { ChatState, StreamStatus } from './chatReducer'
-
-const RUNNING = new Set(['routing', 'agent_running', 'relaying'])
+import { BUSY_SESSION_STATES, type ChatState, type StreamStatus } from './chatReducer'
 
 const STREAM_LABEL: Record<StreamStatus, string> = {
   off: 'off',
@@ -13,7 +11,7 @@ const STREAM_LABEL: Record<StreamStatus, string> = {
 
 /** `● ready │ session <id> (<state>) │ stream: <s> │ <n> sessions` */
 export function StatusLine({ state, sessions }: { state: ChatState; sessions: number | undefined }) {
-  const busy = state.replaying || (state.sessionState !== null && RUNNING.has(state.sessionState))
+  const busy = state.replaying || (state.sessionState !== null && BUSY_SESSION_STATES.has(state.sessionState))
   const phase = state.replaying ? 'replaying' : busy ? 'working' : 'ready'
   const sep = <span className="text-foreground/25">│</span>
   return (

@@ -38,6 +38,9 @@ export interface Block {
   ts: string
 }
 
+/** Session states of a run in flight (the status line shows "working"). */
+export const BUSY_SESSION_STATES: ReadonlySet<string> = new Set(['routing', 'agent_running', 'relaying'])
+
 export type StreamStatus = 'off' | 'connecting' | 'live' | 'alive' | 'interrupted' | 'closed'
 
 export interface ChatState {
@@ -309,7 +312,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
     }
     case 'chatAnswered': {
       const ts = action.ts ?? now()
-      return 'command' in action.json
+      return typeof action.json.command === 'string'
         ? answerCommand(state, action.json, ts)
         : answerRoute(state, action.json, ts)
     }

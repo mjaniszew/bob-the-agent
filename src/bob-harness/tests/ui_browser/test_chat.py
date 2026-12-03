@@ -28,6 +28,25 @@ TS = re.compile(r"^\d\d:\d\d:\d\d$")
 LOG = "#chat-log"
 
 
+def _stable_box(page, selector: str) -> dict:
+    """The element's bounding box once two consecutive frames agree
+    (width transitions settled)."""
+    previous = None
+    for _ in range(100):
+        box = page.locator(selector).bounding_box()
+        if box == previous:
+            return box
+        previous = box
+        page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+    raise AssertionError(f"{selector} never settled: {previous}")
+
+
+def _wait_stream_open(page) -> None:
+    page.wait_for_function(
+        "/stream: (live|alive)/.test(document.querySelector('[data-testid=stream-status]').textContent)"
+    )
+
+
 @pytest.fixture
 def chat(page, ui_server):
     open_chat(page, ui_server["base_url"])
@@ -98,14 +117,9 @@ def test_layout_fills_free_space_both_panels(chat) -> None:
     chat.click("[data-testid=sidebar-toggle]")
     chat.click("[data-testid=sessions-collapse]")
     chat.locator("[data-testid=sessions-expand]").wait_for()
-    for _ in range(40):  # width transitions settle
-        sidebar = chat.locator("[data-testid=sidebar]").bounding_box()
-        if sidebar["width"] <= 64:
-            break
-        chat.wait_for_timeout(50)
-    chat.wait_for_timeout(300)
-    column = chat.locator("[data-testid=chat-column]").bounding_box()
-    rail = chat.locator("[data-testid=sessions-panel]").bounding_box()
+    sidebar = _stable_box(chat, "[data-testid=sidebar]")
+    column = _stable_box(chat, "[data-testid=chat-column]")
+    rail = _stable_box(chat, "[data-testid=sessions-panel]")
     assert sidebar["width"] <= 64 and rail["width"] <= 48
     assert abs(column["x"] - sidebar["width"]) <= 4
     assert abs(column["width"] - (viewport["width"] - sidebar["width"] - rail["width"])) <= 4
@@ -130,6 +144,16 @@ def test_input_cleared_and_echoed(chat) -> None:
     assert chat.locator("[data-testid=chat-banner]").count() == 0  # banner only on an empty log
 
 
+def test_input_cleared_on_every_send(chat) -> None:
+    send(chat, "first")
+    chat.wait_for_selector(f"{LOG} .msg-info")
+    assert chat.input_value("#chat-text") == ""
+    send(chat, "second")
+    assert chat.input_value("#chat-text") == ""
+    chat.wait_for_function(f"document.querySelectorAll('{LOG} .msg-router').length >= 2")
+    assert chat.input_value("#chat-text") == ""
+
+
 def test_input_cleared_before_response(chat) -> None:
     held = _hold_chat(chat)
     send(chat, "hello bob")
@@ -141,8 +165,10 @@ def test_input_cleared_before_response(chat) -> None:
 
 def test_empty_input_is_ignored(chat) -> None:
     send(chat, "   ")
-    chat.wait_for_timeout(300)
-    assert block_types(chat) == []
+    send(chat, "/help")  # the next real send is the first block
+    chat.wait_for_selector(f"{LOG} .msg-harness")
+    assert block_types(chat) == ["user", "harness"]
+    assert chat.inner_text(f"{LOG} .msg-user .body") == "/help"
 
 
 def test_arrow_up_recalls_last_line(chat) -> None:
@@ -295,7 +321,7 @@ def _turn_types(page) -> list[list[str]]:
 def test_route_line_follows_its_user_block(chat, last) -> None:
     send(chat, "one")
     chat.wait_for_selector(f"{LOG} .msg-router")
-    chat.wait_for_timeout(500)  # let the EventSource connect
+    _wait_stream_open(chat)  # turn 1's run may already be over
     delay_chat_answers(chat, 0.6)  # turn 2: the SSE final lands before the POST answer
     send(chat, "two")
     chat.wait_for_function(f"document.querySelectorAll('{LOG} .msg-router').length >= 2")

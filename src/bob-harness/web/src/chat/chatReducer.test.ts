@@ -129,6 +129,12 @@ describe('chatReducer — route answer', () => {
     expect(lines(s)[1]).toBe('[routed to opencode] Build [pipeline coding]')
   })
 
+  it('a non-string command field is still a route answer', () => {
+    const s = run([{ type: 'userSent', text: 'x' }, route({ command: undefined })])
+    expect(lines(s)[1]).toBe('[routed to hermes] Casual greeting')
+    expect(s.sessionId).toBe('AAAAAAAA')
+  })
+
   it('unknown agent renders as ?', () => {
     const s = run([{ type: 'userSent', text: 'x' }, route({ route: { task_title: 'T' } })])
     expect(s.blocks[1].tag).toBe('[routed to ?]')
