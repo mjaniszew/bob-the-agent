@@ -157,3 +157,14 @@ def test_page_styles_use_variables_only() -> None:
         assert not hits, (name, hits)
         assert "var(--" in own, name
         assert "background: var(--bg)" in own and "color: var(--fg)" in own, name
+
+
+def test_page_controls_keep_browser_colours() -> None:
+    # Control colours belong to THEME_CSS's dark-only rules; the pages' own
+    # input/button/select rules set layout only (light = browser defaults).
+    for name, page in _pages().items():
+        own = _own_style(page)
+        for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", own):
+            if re.search(r"(^|[\s,>+~])(input|button|select)\b", selectors):
+                assert not re.search(r"(^|[\s;])(color|background(-color)?)\s*:", body), (
+                    name, selectors.strip(), body)

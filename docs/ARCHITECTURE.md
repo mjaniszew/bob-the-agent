@@ -23,7 +23,7 @@ The system runs as a single container managed by Docker Compose. The orchestrato
 │  │  Python bob-harness (the orchestrator; task 22 replaces the old │         │
 │  │  gateway; replaces the old "main"-profile orchestration):  │         │
 │  │  ├─ gateway (:8181, htmx UI, login page + X-API-Key auth)   │         │
-│  │  │   └─ UI theme switch (system/light/dark, cookie)          │         │
+│  │  │   └─ UI theme switch (system/light/dark, cookie)         │         │
 │  │  ├─ pydantic-AI router brain (hermes vs opencode + profile)  │        │
 │  │  ├─ Discord bot (single identity, bob-harness-owned)            │         │
 │  │  └─ taskloop + scheduler (inbox queue, cron jobs)           │         │

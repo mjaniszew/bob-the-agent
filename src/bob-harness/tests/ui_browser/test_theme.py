@@ -95,11 +95,21 @@ def test_pick_dark_under_os_light_persists(themed_page) -> None:
     assert cookie["path"] == "/" and cookie["sameSite"] == "Lax"
     assert not cookie["httpOnly"]
     assert abs(cookie["expires"] - (time.time() + 31536000)) < 300
-    pg.emulate_media(color_scheme="light")
-    assert _theme(pg) == "dark"  # explicit choice ignores OS flips
     _reload(pg)
     assert _theme(pg) == "dark" and _mode(pg) == "dark"
     assert pg.input_value("#theme-select") == "dark"
+
+
+def _frames(pg) -> None:
+    pg.evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+
+
+def test_picked_mode_ignores_os_change(themed_page) -> None:
+    pg = themed_page("light")
+    _pick(pg, "light")
+    pg.emulate_media(color_scheme="dark")
+    _frames(pg)
+    assert _theme(pg) == "light" and _mode(pg) == "light"
 
 
 def test_pick_light_under_os_dark_persists(themed_page) -> None:
@@ -120,6 +130,7 @@ def test_pick_system_after_dark_follows_os(themed_page) -> None:
     _pick(pg, "dark")
     _pick(pg, "system")
     assert _cookie(pg)["value"] == "system"
+    assert _mode(pg) == "system" and pg.input_value("#theme-select") == "system"
     assert _theme(pg) == "light"
     pg.emulate_media(color_scheme="dark")
     _wait_theme(pg, "dark")
