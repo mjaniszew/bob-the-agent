@@ -153,6 +153,34 @@ def page(ui_server):
         browser.close()
 
 
+@pytest.fixture
+def themed_page(ui_server):
+    """Factory for theme tests (task 27): ``themed_page(color_scheme="light",
+    theme_cookie=None, login=True)`` opens a page in a FRESH context with the
+    emulated OS colour scheme, optionally a pre-set ``bob_harness_theme``
+    cookie, signed in through the form unless ``login=False``. All contexts
+    share one browser and close at teardown."""
+    with sync_api.sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=CHROMIUM, args=["--no-sandbox"])
+        contexts = []
+
+        def make(color_scheme: str = "light", theme_cookie: str | None = None, login: bool = True):
+            context = browser.new_context(viewport={"width": 1280, "height": 900}, color_scheme=color_scheme)
+            contexts.append(context)
+            if theme_cookie is not None:
+                context.add_cookies([{"name": "bob_harness_theme", "value": theme_cookie,
+                                      "url": ui_server["base_url"]}])
+            pg = context.new_page()
+            if login:
+                login_through_form(pg, ui_server["base_url"])
+            return pg
+
+        yield make
+        for context in contexts:
+            context.close()
+        browser.close()
+
+
 def shot(page, name: str) -> None:
     """Save a proof screenshot when BOB_UI_SHOTS is set (no-op otherwise)."""
     target = os.environ.get("BOB_UI_SHOTS")
