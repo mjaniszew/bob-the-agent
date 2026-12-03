@@ -1,0 +1,52 @@
+/** Small display helpers shared by the dashboard pages. */
+
+const DASH = '—'
+
+/** Accepts epoch ms, epoch seconds (values below 1e11) or an ISO string. */
+function toMillis(value: number | string | null | undefined): number | null {
+  if (value === null || value === undefined) return null
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return null
+    return value < 1e11 ? value * 1000 : value
+  }
+  const parsed = Date.parse(value)
+  return Number.isNaN(parsed) ? null : parsed
+}
+
+export function relativeTime(
+  value: number | string | null | undefined,
+  now: number = Date.now(),
+): string {
+  const ms = toMillis(value)
+  if (ms === null) return DASH
+  const secs = Math.max(0, Math.floor((now - ms) / 1000))
+  if (secs < 10) return 'just now'
+  if (secs < 60) return `${secs}s ago`
+  const mins = Math.floor(secs / 60)
+  if (mins < 60) return `${mins}m ago`
+  const hours = Math.floor(mins / 60)
+  if (hours < 24) return `${hours}h ago`
+  return `${Math.floor(hours / 24)}d ago`
+}
+
+const UNITS = ['KB', 'MB', 'GB', 'TB']
+
+export function formatBytes(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) return DASH
+  if (bytes < 1024) return `${bytes} B`
+  let value = bytes / 1024
+  let unit = 0
+  while (value >= 1024 && unit < UNITS.length - 1) {
+    value /= 1024
+    unit += 1
+  }
+  return `${value.toFixed(1)} ${UNITS[unit]}`
+}
+
+export function percent(
+  part: number | null | undefined,
+  total: number | null | undefined,
+): number | null {
+  if (part === null || part === undefined || !total) return null
+  return Math.round((part / total) * 100)
+}

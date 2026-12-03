@@ -8,8 +8,8 @@
     "test:watch": "jest --config tests/jest.config.js --watch",
     "test:coverage": "jest --config tests/jest.config.js --coverage",
     "test:docker": "jest --config tests/jest.config.js --testPathPattern=docker-compose --testTimeout=300000",
-    "lint": "eslint 'src/**/*.ts'",
-    "lint:fix": "eslint 'src/**/*.ts' --fix"
+    "lint": "eslint 'src/**/*.ts' --ignore-pattern 'src/bob-harness/web/**'",
+    "lint:fix": "eslint 'src/**/*.ts' --ignore-pattern 'src/bob-harness/web/**' --fix"
   },
   "devDependencies": {
     "@types/jest": "^29.5.11",

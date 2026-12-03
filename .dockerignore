@@ -15,3 +15,7 @@
 # Secrets must never enter the build context (compose reads .env itself).
 .env
 .env.*
+# Web dashboard: node_modules lives in a docker volume / build stage; the
+# bundle is rebuilt by the Dockerfile web stage.
+**/node_modules/
+src/bob-harness/bob_harness/gateway/static/app/

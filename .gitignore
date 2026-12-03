@@ -151,3 +151,5 @@ Claude outputs/
 # Python bytecode
 __pycache__/
 *.pyc
+# Web dashboard build output (scripts/web.sh build / Dockerfile web stage)
+src/bob-harness/bob_harness/gateway/static/app/
