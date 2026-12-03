@@ -36,11 +36,13 @@ def test_root_redirects_to_login_when_unauthenticated(tmp_volume, cfg):
         assert r.status_code == 303 and r.headers["location"] == "/login"
 
 
-def test_login_page_has_user_and_password_fields(tmp_volume, cfg):
+def test_login_route_serves_the_spa(tmp_volume, cfg):
+    """Task 28: /login is the SPA index (the React LoginPage renders the
+    username/password form); never a browser auth popup."""
     with _client(cfg) as client:
         r = client.get("/login")
         assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
-        assert 'name="username"' in r.text and 'type="password"' in r.text
+        assert 'id="root"' in r.text
         assert "window.prompt" not in r.text
         assert "www-authenticate" not in r.headers  # never a browser auth popup
 
@@ -52,7 +54,7 @@ def test_credential_login_opens_chat(tmp_volume, cfg):
         sc = r.headers["set-cookie"].lower()
         assert "httponly" in sc and "samesite=lax" in sc and "path=/" in sc
         page = client.get("/")
-        assert page.status_code == 200 and 'id="chat-form"' in page.text
+        assert page.status_code == 200 and 'id="root"' in page.text
         assert client.get("/api/sessions").status_code == 200
         assert client.get("/login").headers.get("location") == "/"
 
@@ -107,8 +109,8 @@ def test_x_api_key_header_still_opens_page(tmp_volume, cfg):
 def test_unconfigured_password_disables_ui_login(tmp_volume, monkeypatch):
     monkeypatch.delenv("BOB_HARNESS_UI_PASSWORD")
     with _client(load_config()) as client:
-        page = client.get("/login")
-        assert page.status_code == 200 and "BOB_HARNESS_UI_PASSWORD" in page.text
+        assert client.get("/login").status_code == 200  # the SPA shows the hint
+        assert client.get("/api/login/status").json() == {"configured": False}
         assert client.post("/api/login", json={"username": "admin", "password": ""}).status_code == 503
 
 
@@ -169,6 +171,7 @@ def test_password_never_in_any_response(tmp_volume, cfg):
     with _client(cfg) as client:
         grab(client.get("/"))
         grab(client.get("/login"))
+        grab(client.get("/api/login/status"))
         grab(client.post("/api/login", json={"username": UI_USER, "password": "wrong"}))
         grab(client.post("/api/login", content=b"{bad json", headers={"content-type": "application/json"}))
         grab(client.post("/api/login", content=b"x", headers={"content-type": "text/plain"}))
@@ -177,7 +180,8 @@ def test_password_never_in_any_response(tmp_volume, cfg):
         grab(client.get("/login"))
         for cmd in ("/status", "/help", "/sessions"):
             grab(client.post("/api/chat", json={"text": cmd}))
-        for path in ("/api/sessions", "/api/tasks", "/materials", "/healthz"):
+        for path in ("/api/sessions", "/api/tasks", "/materials", "/healthz",
+                     "/api/overview", "/api/skills"):
             grab(client.get(path))
         # a normal chat turn creates a session: its transcript route too
         turn = grab(client.post("/api/chat", json={"text": "fix the bug"}))
@@ -200,6 +204,7 @@ def test_password_never_in_any_response(tmp_volume, cfg):
     # unconfigured password: the 503 credential path
     with _client(cfg.model_copy(update={"ui": cfg.ui.model_copy(update={"password": None})})) as client:
         grab(client.get("/login"))
+        grab(client.get("/api/login/status"))
         r = grab(client.post("/api/login", json={"username": UI_USER, "password": UI_PASSWORD}))
         assert r.status_code == 503
     blob = "\n".join(seen)

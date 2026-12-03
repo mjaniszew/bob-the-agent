@@ -6,7 +6,8 @@
 # image build, stack start, gateway HTTP 200, startup marker in container logs,
 # no-banner start (P7), in-container harness import, executor-backed task pickup
 # (P7 default runner=executor), the v2 requirements.lock dependency pins (P9),
-# screenshot e2e readiness (P7 capture flow), and all four compose services Up.
+# screenshot e2e readiness (P7 capture flow; the React web UI index + bundle),
+# and all four compose services Up.
 #
 # Usage: ./scripts/host-smoke.sh [--skip-build]
 #
@@ -187,19 +188,24 @@ else
     "pydantic-ai-harness[coder]==0.73.0 (requirements.txt) or pydantic-ai-harness==0.73.0 (lock) missing"
 fi
 
-# 7. screenshot e2e entry (P7): the gateway serves the capture-ready page and
-# the screenshot capture commands are documented; the scripted login -> chat ->
-# task board -> answer capture flow lives in src/bob-harness/docs/.
-# The page needs auth now: fetch it inside the container with the API key
-# (never printed), as collect-proof.sh does.
+# 7. screenshot e2e entry (P7; task 28 React SPA): the gateway serves the
+# built web UI — the index mounts on id="root" and references a hashed
+# /assets/*.js bundle that fetches 200 — and the screenshot capture commands
+# are documented in src/bob-harness/docs/.
+# The page needs auth: fetch it inside the container with the API key
+# (never printed), as collect-proof.sh does. /assets is public.
 page="$(docker compose exec -T agent sh -c 'curl -fsS --max-time 10 -H "X-API-Key: $BOB_HARNESS_API_KEY" http://127.0.0.1:8181/' 2>/dev/null || true)"
-for needle in 'id="tasks"' 'id="chat-form"' 'id="fallback-banner"' 'data-answer-swap="/api/tasks/answer/"'; do
-  if printf '%s' "$page" | grep -qF "$needle"; then
-    : # capture-ready DOM state present
-  else
-    fail "7/9" "gateway page carries capture-ready DOM" "missing: ${needle}"
-  fi
-done
+if ! printf '%s' "$page" | grep -qF 'id="root"'; then
+  fail "7/9" "gateway serves the web UI index" 'missing id="root" (web UI not built?)'
+fi
+asset="$(printf '%s' "$page" | grep -oE '/assets/[^"]+\.js' | head -n 1 || true)"
+if [ -z "$asset" ]; then
+  fail "7/9" "gateway serves the web UI index" "no /assets/*.js reference in the index"
+fi
+asset_status="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "http://${GATEWAY_HOST}${asset}" 2>/dev/null || true)"
+if [ "$asset_status" != "200" ]; then
+  fail "7/9" "web UI bundle asset loads" "${asset} -> status ${asset_status}"
+fi
 if docker compose exec -T agent test -f /app/bob-harness/src/bob-harness/docs/taking-ux-captures.md \
   || docker compose exec -T agent test -f /app/bob-harness/docs/taking-ux-captures.md; then
   pass "7/9" "screenshot capture doc present + page capture-ready (see docs/taking-ux-captures.md)"

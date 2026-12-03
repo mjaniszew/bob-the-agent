@@ -2,21 +2,23 @@
 2.7, 5.2, 5.3 and 7.2; DECISIONS.md D6/D8; plan phase R6).
 
 :func:`create_app(cfg, bus, manager, *, router_brain=None, adapters=None,
-test_limiter=None, taskloop_=None, scheduler_=None, commands_=None)` wires:
+test_limiter=None, taskloop_=None, scheduler_=None, commands_=None, spa_dir=None)` wires:
 
 - **Auth (D6/5.2, task 25)** — ``X-API-Key`` (``hmac.compare_digest``
   against ``cfg.api_key``; ``401`` + ``WWW-Authenticate: APIKey``) OR a
   ``bob_harness_session`` HttpOnly cookie issued by ``POST /api/login``. The
   browser logs in on ``GET /login`` with the username/password from
   ``BOB_HARNESS_UI_USERNAME`` / ``BOB_HARNESS_UI_PASSWORD`` (automation may
-  still send ``{"api_key": ...}``). The cookie is an opaque random token
+  still send ``{"api_key": ...}``); the public ``GET /api/login/status``
+  says whether that login is configured. The cookie is an opaque random token
   (``secrets.token_urlsafe(32)``) with no relation to any secret; the server
   keeps only ``sha256(token)`` in ``<data_dir>/state/ui_sessions.json``
   (:class:`~bob_harness.gateway.ui_sessions.UiSessionStore`), scoped by a
   server-side credential fingerprint so a credential change drops every
   session. ``POST /api/logout`` revokes the token. The password is only
   ever compared (constant time) and never echoed, logged or sent anywhere.
-  ``GET /`` redirects unauthenticated callers to ``/login`` (303).
+  The SPA routes (``/``, ``/chat``, ``/tasks``, ``/jobs``, ``/skills``)
+  redirect unauthenticated callers to ``/login`` (303).
 - **404-not-403 (5.3)** — every id-bearing route validates the id against the
   generic ``^[a-zA-Z0-9-_]{1,64}$`` guard (a superset of the 8-char base32
   alphabet) BEFORE any lookup; guard misses and unknown sessions both return
@@ -24,13 +26,19 @@ test_limiter=None, taskloop_=None, scheduler_=None, commands_=None)` wires:
 - **Rate limits (5.2/5.3)** — slowapi with in-memory storage keyed by remote
   address: ``cfg.rate_limit.per_minute``/minute on the writes (chat/login/
   handoff), ``cfg.rate_limit.stream_per_minute``/minute on the SSE stream.
-- **Routes** — see the section 2.7 table (repo-adjusted names): healthz, page,
-  vendored htmx asset, chat turn, SSE stream, session meta list, transcript
+- **Web UI (task 28)** — the React SPA built into ``gateway/static/app``
+  (:mod:`bob_harness.gateway.spa`): the same ``index.html`` for every SPA
+  route and ``/login`` (``no-store``), public hashed ``/assets/*``; ``503``
+  with a build hint when the bundle is missing. Every API answers JSON only.
+- **Routes** — see the section 2.7 table (repo-adjusted names): healthz, SPA
+  pages + assets, chat turn, SSE stream, session meta list, transcript
   tail, materials report (7.2: sizes/counts/names only — NEVER file contents,
   env values, or raw ledger rows), task list/detail meta routes + the
    WAITING_INPUT gate answer write (2.11/D18; repo-adjusted answer path) and
    the internal handoff proxy. R11 adds the ``/api/schedule`` list, create
-   and delete routes over the wired scheduler engine.
+   and delete routes over the wired scheduler engine; task 28 adds the
+   read-only dashboard routes ``/api/overview``, ``/api/skills`` and
+   ``/api/schedule/{job_id}``.
 
 - **Streaming contract** — the bus is NOT replayable: an SSE connection
   receives only events published while subscribed (``?seq=`` resume drops
@@ -62,7 +70,6 @@ from __future__ import annotations
 
 import asyncio
 import hmac
-import html
 import json
 import logging
 import re
@@ -74,7 +81,7 @@ from pathlib import Path
 
 import yaml
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, Security
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, ValidationError
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -90,6 +97,7 @@ from bob_harness.bus import Bus
 from bob_harness.commands import CommandContext, CommandRegistry, CommandResult, default_registry
 from bob_harness.config import HarnessConfig
 from bob_harness.errors import SessionFSMError
+from bob_harness.gateway.overview import build_overview, router_today, task_counts
 from bob_harness.gateway.pipeline_dispatch import (
     dispatch,
     opencode_workdir,
@@ -102,9 +110,7 @@ from bob_harness.gateway.pipeline_dispatch import (
     route_line as format_route_line,
 )
 from bob_harness.gateway.reply_format import with_split
-from bob_harness.gateway.login_page import render_login_page
-from bob_harness.gateway.overview import build_overview, router_today, task_counts
-from bob_harness.gateway.ui import render_page
+from bob_harness.gateway.spa import SPA_DIR, SPA_ROUTES, mount_assets, spa_index_response
 from bob_harness.gateway.ui_sessions import UiSessionStore
 from bob_harness.memory import MemoryEngine
 from bob_harness.persist import read_jsonl
@@ -139,23 +145,6 @@ _TITLE_MAX = 80
 
 # R5 runs ledger lands with R9/R10; until then the presence check only.
 _RUNS_LEDGER_FILENAME = "runs.jsonl"
-
-# Plain-text badge per task FSM state (state.json "state" values — exactly the
-# bob_harness.tasks TRANSITIONS/STATES registry, nothing invented; bounded polish).
-_TASK_STATE_BADGES: dict[str, str] = {
-    "appeared": "new",
-    "ANALYZING": "analyze",
-    "ANALYZED": "analyzed",
-    "READY": "ready",
-    "RUNNING": "run",
-    "WAITING_DEPS": "wdeps",
-    "WAITING_INPUT": "wait",
-    "DONE": "done",
-    "FAILED": "fail",
-    "INTERRUPTED": "intr",
-}
-
-_HTMX_STATIC = Path(__file__).resolve().parent / "static" / "htmx.min.js"
 
 def _unauthorized() -> HTTPException:
     return HTTPException(
@@ -218,14 +207,11 @@ class AnswerIn(BaseModel):
 _SWITCHABLE_STATES = frozenset({"created", "idle", "failed", "agent_failed"})
 
 
-def _command_response(
-    request: Request, result: CommandResult, raw_session_id: str | None
-) -> Response:
-    """Answer a harness command: JSON, or for htmx a ``.command-result``
-    fragment whose data attributes carry the intents the page applies
-    (``data-session-id`` to pin, ``data-new-session`` to unpin). A switch
-    to a session whose reported ``data["state"]`` is mid-run is refused
-    (same text as Discord)."""
+def _command_response(result: CommandResult, raw_session_id: str | None) -> Response:
+    """Answer a harness command as JSON: ``session_id`` is the session the
+    web UI pins next (``None`` with ``new_session`` = unpin). A switch to a
+    session whose reported ``data["state"]`` is mid-run is refused (same
+    text as Discord)."""
     state = result.data.get("state")
     if result.switch_session and state is not None and state not in _SWITCHABLE_STATES:
         result = CommandResult(
@@ -234,19 +220,6 @@ def _command_response(
             command=result.command,
         )
     session_id = result.switch_session or (None if result.new_session else raw_session_id)
-    if request.headers.get("hx-request"):
-        attrs = {
-            "data-command": result.command or "",
-            "data-ok": str(result.ok).lower(),
-            "data-session-id": session_id or "",
-            "data-new-session": str(result.new_session).lower(),
-        }
-        rendered = "".join(
-            f' {name}="{html.escape(value, quote=True)}"' for name, value in attrs.items()
-        )
-        return HTMLResponse(
-            f'<div class="command-result"{rendered}><pre>{html.escape(result.text)}</pre></div>'
-        )
     return JSONResponse(
         {
             "command": result.command,
@@ -274,6 +247,7 @@ def create_app(
     taskloop_: object | None = None,
     scheduler_: object | None = None,
     commands_: CommandRegistry | None = None,
+    spa_dir: Path | None = None,
 ) -> FastAPI:
     """Build the full R6 gateway over the shared ``cfg``/``bus``/``manager``.
 
@@ -292,7 +266,9 @@ def create_app(
     503 ``scheduler not wired`` (``/materials`` still carries its empty
     ``schedule_jobs`` list). ``commands_`` injects the harness command
     registry consulted by ``POST /api/chat`` (default
-    :func:`~bob_harness.commands.default_registry`).
+    :func:`~bob_harness.commands.default_registry`). ``spa_dir`` points the
+    web UI at another built bundle (tests; default
+    :data:`~bob_harness.gateway.spa.SPA_DIR`).
     """
     limiter = test_limiter if test_limiter is not None else Limiter(key_func=get_remote_address)
     brain = router_brain if router_brain is not None else RouterBrain(cfg, bus=bus)
@@ -312,6 +288,7 @@ def create_app(
     task_store = TaskStore(cfg)
     started_at = time.monotonic()  # /api/overview uptime
     commands = commands_ if commands_ is not None else default_registry()
+    web_dir = spa_dir if spa_dir is not None else SPA_DIR
 
     app = FastAPI(title="bob-harness-gateway")
     app.state.limiter = limiter
@@ -505,27 +482,32 @@ def create_app(
         """Minimal liveness: ``{"ok": true}`` — no version, no extra fields."""
         return {"ok": True}
 
-    @app.get("/")
-    async def index(request: Request) -> Response:
-        """The chat page, served ONLY to authenticated callers (session cookie
-        or ``X-API-Key``); everyone else is redirected (303) to ``/login``."""
+    async def spa_page(request: Request) -> Response:
+        """The web UI (SPA ``index.html``), served ONLY to authenticated
+        callers (session cookie or ``X-API-Key``); everyone else is
+        redirected (303) to ``/login``."""
         if not _is_authenticated(request):
             return RedirectResponse("/login", status_code=303)
-        return render_page()
+        return spa_index_response(web_dir)
 
-    @app.get("/login")
+    for spa_route in SPA_ROUTES:
+        app.add_api_route(spa_route, spa_page, methods=["GET"], include_in_schema=False)
+
+    @app.get("/login", include_in_schema=False)
     async def login_page(request: Request) -> Response:
-        """The username/password login page (task 25); an authenticated caller
-        goes straight to ``/``. With no ``BOB_HARNESS_UI_PASSWORD`` the page
-        says login is not configured."""
+        """The SPA login page (public); an authenticated caller goes
+        straight to ``/``."""
         if _is_authenticated(request):
             return RedirectResponse("/", status_code=303)
-        return render_login_page(configured=ui_password is not None)
+        return spa_index_response(web_dir)
 
-    @app.get("/static/htmx.min.js")
-    async def htmx_static() -> FileResponse:
-        """The vendored htmx asset; NO auth (the page needs it before login)."""
-        return FileResponse(_HTMX_STATIC, media_type="application/javascript")
+    mount_assets(app, web_dir)  # public hashed bundle files (/assets/*)
+
+    @app.get("/api/login/status")
+    async def login_status() -> dict[str, bool]:
+        """Public: whether the username/password web login is configured
+        (``BOB_HARNESS_UI_PASSWORD`` set). No other fields."""
+        return {"configured": ui_password is not None}
 
     @app.post("/api/login")
     @limiter.limit(lambda: f"{cfg.rate_limit.per_minute}/minute")
@@ -623,8 +605,8 @@ def create_app(
         command is answered directly: no session, no router, no adapter) ->
         get_or_create -> route_async ->
         route line (+ fallback marker) -> spawn the adapter run task; the run
-        streams via ``GET /api/chat/stream``. htmx callers receive a route-line
-        fragment carrying ``data-session-id``; regular callers the JSON."""
+        streams via ``GET /api/chat/stream``. Answers JSON (form-encoded
+        bodies are still accepted)."""
         if brain is None:  # pragma: no cover — constructor always provides one
             raise HTTPException(status_code=503, detail="router unavailable")
 
@@ -653,7 +635,7 @@ def create_app(
         )
         if command_result is not None:
             _LOG.info("command /%s surface=web ok=%s", command_result.command, command_result.ok)
-            return _command_response(request, command_result, raw_session_id)
+            return _command_response(command_result, raw_session_id)
         try:
             session = await manager.get_or_create(raw_session_id, channel_handle=None)
         except ValueError as exc:
@@ -733,13 +715,6 @@ def create_app(
             None if run.pipeline else ref_key(cfg, route),
         )
 
-        if request.headers.get("hx-request"):
-            fragment = (
-                f'<div class="route-line" data-session-id="{session.id}"'
-                f' data-fallback="{str(fallback_engaged).lower()}">'
-                f"{html.escape(route_line)}</div>"
-            )
-            return HTMLResponse(fragment)
         return JSONResponse(
             {
                 "session_id": session.id,
@@ -927,48 +902,8 @@ def create_app(
             raw = None
         return raw if isinstance(raw, dict) else {}
 
-    def _tasks_fragment(rows: list[dict]) -> str:
-        """The htmx tasks-pane fragment (R11/U1): one ``.taskrow`` div per row —
-        id, plain-text state badge (``_TASK_STATE_BADGES``), d<depth>p<parent>
-        and the 60-char description; WAITING_INPUT rows add the inline
-        gate-answer form, DONE rows the result link. Every user-visible string
-        is html-escaped (the chat route-line fragment pattern)."""
-        parts: list[str] = []
-        for row in rows:
-            task_id = html.escape(str(row.get("id") or ""))
-            state = row.get("state")
-            state_str = state if isinstance(state, str) else ""
-            depth = row.get("depth")
-            parent = row.get("parent")
-            line = (
-                '<div class="taskrow">#'
-                + task_id
-                + " "
-                + '<span class="taskbadge">'
-                + html.escape(_TASK_STATE_BADGES.get(state_str, "?"))
-                + "</span> d"
-                + html.escape(str(depth) if depth is not None else "-")
-                + "p"
-                + html.escape(str(parent) if parent is not None else "-")
-            )
-            title = row.get("title")
-            if isinstance(title, str) and title:
-                line += " " + html.escape(title[:60])
-            if state == "WAITING_INPUT":
-                line += (
-                    '<form hx-post="/api/tasks/answer/'
-                    + task_id
-                    + '" hx-target="#tasks">'
-                    + '<input type="text" name="text" autocomplete="off" required>'
-                    + '<button type="submit">answer</button></form>'
-                )
-            if state == "DONE":
-                line += ' <a href="/api/task/' + task_id + '">result</a>'
-            parts.append(line + "</div>")
-        return "".join(parts)
-
     @app.get("/api/tasks", dependencies=[Depends(require_auth)])
-    async def list_tasks(request: Request) -> Response:
+    async def list_tasks() -> Response:
         """Meta-only task listing (2.9/7.2): ``{id, state, title, depth,
         parent, updated}`` — title = task.yaml ``description[:80]``. No
         events, no result contents, no gate payloads, no raw ledger rows.
@@ -998,8 +933,6 @@ def create_app(
                     "updated": state_data.get("updated"),
                 }
             )
-        if request.headers.get("hx-request"):
-            return HTMLResponse(_tasks_fragment(rows))
         return JSONResponse(rows)
 
     @app.get("/api/task/{task_id}", dependencies=[Depends(require_auth)])

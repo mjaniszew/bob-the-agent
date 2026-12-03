@@ -17,7 +17,6 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
 
-import pytest
 from fastapi.testclient import TestClient
 
 from bob_harness.adapters.base import RunSpec, StreamEvent
@@ -34,6 +33,10 @@ API_KEY = "test-key-123"  # conftest tmp_volume feeds BOB_HARNESS_API_KEY with t
 HEADERS = {"X-API-Key": API_KEY}
 
 _MEMORY_SENTINEL = "MEMORY_SENTINEL_XYZ"
+
+# Committed fake SPA bundle (index.html + assets/app-abc.js): make_app serves
+# it by default so no test depends on ``scripts/web.sh build`` (task 28).
+FAKE_SPA_DIR = Path(__file__).resolve().parent / "fixtures" / "spa"
 
 
 class ScriptedAdapter:
@@ -98,10 +101,12 @@ def make_app(
     rate_limit: RateLimitConfig | None = None,
     delay_s: float = 0.15,
     scheduler_: object | None = None,
+    spa_dir: Path | None = FAKE_SPA_DIR,
 ) -> tuple:
     """Fresh app per test: fake router model + a scripted adapter behind the
     R-3 seams (never a real provider/model call); ``scheduler_`` wires the
-    R11 schedule routes when given."""
+    R11 schedule routes when given. ``spa_dir`` defaults to the committed
+    fake SPA bundle; ``None`` serves the real build dir."""
     if rate_limit is not None:
         cfg = cfg.model_copy(update={"rate_limit": rate_limit})
     bus = Bus()
@@ -123,7 +128,8 @@ def make_app(
     if adapters is None:
         adapters = {"opencode": adapter, "hermes": adapter}
     app = create_app(
-        cfg, bus, manager, router_brain=brain, adapters=adapters, scheduler_=scheduler_
+        cfg, bus, manager, router_brain=brain, adapters=adapters, scheduler_=scheduler_,
+        spa_dir=spa_dir,
     )
     return app, adapter, bus, manager
 
@@ -351,7 +357,7 @@ def test_round_trip_bus_transcript_mapping(tmp_volume: Path, cfg: HarnessConfig)
 def test_chat_form_encoded(tmp_volume: Path, cfg: HarnessConfig) -> None:
     app, *_ = make_app(cfg)
     with TestClient(app) as client:
-        response = client.post("/api/chat", data={"text": "hello via the htmx form"},
+        response = client.post("/api/chat", data={"text": "hello via a form post"},
                                headers=HEADERS)
         assert response.status_code == 200
         assert response.json()["route"]["agent"] == "opencode"
@@ -419,8 +425,8 @@ def test_fallback_banner_marker(tmp_volume: Path, cfg: HarnessConfig) -> None:
 
 
 def test_chat_json_answer_carries_fallback_flag(tmp_volume: Path, cfg: HarnessConfig) -> None:
-    # The page sources the fallback notice from the POST answer (htmx:
-    # data-fallback, JSON: "fallback"), like the route line.
+    # The web UI sources the fallback notice from the POST answer's JSON
+    # "fallback" flag, like the route line.
     final = [StreamEvent(kind="final", final_text="ok")]
     app, *_ = make_app(cfg, outputs=["garbage-not-json"], events=final, delay_s=0)
     with TestClient(app) as client:
@@ -635,19 +641,12 @@ def test_materials_shape(tmp_volume: Path, cfg: HarnessConfig) -> None:
 
 
 # ----------------------------------------------------------------------
-# Static htmx asset
+# Old htmx asset (removed with the task 28 SPA)
 # ----------------------------------------------------------------------
-def test_static_htmx_served(tmp_volume: Path, cfg: HarnessConfig) -> None:
-    placeholder = b"/* htmx vendored binary missing - orchestrator to replace */"
+def test_static_htmx_removed(tmp_volume: Path, cfg: HarnessConfig) -> None:
     app, *_ = make_app(cfg)
     with TestClient(app) as client:
-        response = client.get("/static/htmx.min.js")
-        assert response.status_code == 200
-        assert response.headers["content-type"].startswith("application/javascript")
-        assert response.content
-        if placeholder in response.content:
-            pytest.skip("htmx placeholder bytes present; orchestrator to replace")
-        assert len(response.content) > 10000
+        assert client.get("/static/htmx.min.js").status_code == 404
 
 
 # ----------------------------------------------------------------------
@@ -956,34 +955,53 @@ def test_chat_session_command_resumes(tmp_volume: Path, cfg: HarnessConfig) -> N
     assert [path.name for path in _session_dirs(manager)] == [sid]
 
 
-def test_chat_command_htmx_fragment(tmp_volume: Path, cfg: HarnessConfig) -> None:
+def test_chat_command_answers_json_even_for_hx_request(
+    tmp_volume: Path, cfg: HarnessConfig
+) -> None:
+    """Task 28: the htmx fragments are gone; ``POST /api/chat`` answers JSON
+    whatever the request headers (the SPA, Discord and CLI never used them)."""
     del tmp_volume
     app, adapter, _bus, _manager = make_app(cfg, delay_s=0)
     with TestClient(app) as client:
-        htmx = {**HEADERS, "HX-Request": "true"}
-        response = client.post("/api/chat", data={"text": "/sessions"}, headers=htmx)
+        hx = {**HEADERS, "HX-Request": "true"}
+        response = client.post("/api/chat", data={"text": "/sessions"}, headers=hx)
         assert response.status_code == 200
-        assert response.headers["content-type"].startswith("text/html")
-        fragment = response.text
-        assert 'class="command-result"' in fragment
-        assert 'data-command="sessions"' in fragment
-        assert 'data-ok="true"' in fragment
-        assert 'data-new-session="false"' in fragment
-        assert "<pre>no sessions yet</pre>" in fragment
+        assert response.headers["content-type"].startswith("application/json")
+        body = response.json()
+        assert body["command"] == "sessions" and body["ok"] is True
+        assert body["new_session"] is False
+        assert body["text"] == "no sessions yet"
 
-        new = client.post("/api/chat", data={"text": "/new"}, headers=htmx).text
-        assert 'data-new-session="true"' in new
-        assert 'data-session-id=""' in new
+        new = client.post("/api/chat", data={"text": "/new"}, headers=hx).json()
+        assert new["new_session"] is True and new["session_id"] is None
 
-        unknown = client.post("/api/chat", data={"text": "/<b>x"}, headers=htmx)
+        unknown = client.post("/api/chat", data={"text": "/<b>x"}, headers=hx)
         # not command-shaped ("<" ends the name) -> routed normally
-        assert 'class="route-line"' in unknown.text
+        assert unknown.headers["content-type"].startswith("application/json")
+        assert unknown.json()["route"]["agent"] == "opencode"
 
-        bad = client.post("/api/chat", data={"text": "/session <script>"}, headers=htmx).text
-        assert "<script>" not in bad
-        assert "&lt;script&gt;" in bad
-        assert 'data-ok="false"' in bad
+        bad = client.post("/api/chat", data={"text": "/session <script>"}, headers=hx).json()
+        assert bad["ok"] is False
     assert len(adapter.specs) == 1
+
+
+def test_tasks_list_answers_json_even_for_hx_request(
+    tmp_volume: Path, cfg: HarnessConfig
+) -> None:
+    """Task 28: the htmx tasks-pane fragment is gone; JSON rows only."""
+    from bob_harness.tasks import TaskDir, TaskStore
+
+    del tmp_volume
+    store = TaskStore(cfg)
+    task_id = store.create_inbox_task("plain created chore", origin="user")
+    TaskDir.birth(store.move_from_inbox(task_id), cfg, origin="user")
+    app, *_ = make_app(cfg)
+    with TestClient(app) as client:
+        resp = client.get("/api/tasks", headers={**HEADERS, "HX-Request": "true"})
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("application/json")
+        rows = resp.json()
+        assert rows[0]["id"] == task_id and rows[0]["depth"] == 0
 
 
 def test_chat_command_malformed_session_id_404(tmp_volume: Path, cfg: HarnessConfig) -> None:
@@ -1044,9 +1062,8 @@ def test_chat_session_command_refuses_busy_target(tmp_volume: Path, cfg: Harness
             body["text"],
         )
         assert body["session_id"] is None  # no switch intent applied
-        htmx = {**HEADERS, "HX-Request": "true"}
-        fragment = client.post("/api/chat", data={"text": f"/session {sid}"}, headers=htmx).text
-        assert 'data-ok="false"' in fragment and 'data-session-id=""' in fragment
+        form = client.post("/api/chat", data={"text": f"/session {sid}"}, headers=HEADERS).json()
+        assert form["ok"] is False and form["session_id"] is None
         assert wait_idle(client, sid) == "idle"
     assert len(adapter.specs) == 1
 
@@ -1224,21 +1241,18 @@ def test_chat_clear_current_unpins_and_deletes(tmp_volume: Path, cfg: HarnessCon
     assert _ledger_rows(cfg) == ledger
 
 
-def test_chat_clear_htmx_fragment_unpins(tmp_volume: Path, cfg: HarnessConfig) -> None:
+def test_chat_clear_unpins(tmp_volume: Path, cfg: HarnessConfig) -> None:
     del tmp_volume
     app, _adapter, _bus, manager = make_app(cfg, delay_s=0)
     with TestClient(app) as client:
         sid = _idle_session(client)
-        htmx = {**HEADERS, "HX-Request": "true"}
-        fragment = client.post(
-            "/api/chat", data={"text": "/clear", "session_id": sid}, headers=htmx
-        ).text
-        assert 'class="command-result"' in fragment
-        assert 'data-command="clear"' in fragment
-        assert 'data-ok="true"' in fragment
-        assert 'data-new-session="true"' in fragment
-        assert 'data-session-id=""' in fragment
-        assert f"cleared session {sid}" in fragment
+        body = client.post(
+            "/api/chat", data={"text": "/clear", "session_id": sid}, headers=HEADERS
+        ).json()
+        assert body["command"] == "clear" and body["ok"] is True
+        assert body["new_session"] is True
+        assert body["session_id"] is None
+        assert f"cleared session {sid}" in body["text"]
     assert not (manager.sessions_root / sid).exists()
 
 

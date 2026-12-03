@@ -630,28 +630,29 @@ def test_gateway_endpoints_unchanged(tmp_volume: Path, cfg: HarnessConfig) -> No
 
 
 def test_screenshot_ready_e2e(tmp_volume: Path, cfg: HarnessConfig) -> None:
-    """The UI page carries the scripted login -> chat -> task board (answer
-    forms) -> fallback banner DOM state required for visual capture; the
+    """Task 28: the web UI is the React SPA. Its source entry mounts on
+    ``#root`` and builds into ``gateway/static/app``; when built, the served
+    index references a hashed ``/assets/*.js`` bundle that loads. The
     capture commands are documented in docs/taking-ux-captures.md."""
-    from bob_harness.gateway.ui import PAGE
+    import re
 
-    # login lives on GET /login (task 25): the chat page never prompts for
-    # the key, sends any 401 to /login and carries the log-out button.
-    assert "/api/logout" in PAGE
-    assert 'window.location.assign("/login")' in PAGE
-    assert "window.prompt" not in PAGE
-    # chat: form + log.
-    assert 'id="chat-form"' in PAGE
-    assert 'id="chatlog"' in PAGE
-    # tasks board: the htmx answer-form region (scripted flow target).
-    assert 'id="tasks"' in PAGE
-    assert "/api/tasks/answer/" in PAGE or 'answer' in PAGE
-    # sessions/materials panes.
-    assert 'id="sessions"' in PAGE
-    assert 'id="materials"' in PAGE
-    # fallback banner div + reset affordance (m4b web half 7.3).
-    assert 'id="fallback-banner"' in PAGE
-    assert 'id="reset-banner"' in PAGE
+    from bob_harness.gateway.spa import SPA_DIR
+    from tests.test_gateway_app import make_app
+
+    web = Path(__file__).resolve().parent.parent / "web"
+    source_index = (web / "index.html").read_text(encoding="utf-8")
+    assert 'id="root"' in source_index
+    assert "../bob_harness/gateway/static/app" in (web / "vite.config.ts").read_text(
+        encoding="utf-8"
+    )
+    if (SPA_DIR / "index.html").is_file():
+        app, *_ = make_app(cfg, spa_dir=None)
+        with TestClient(app) as client:
+            page = client.get("/", headers=HEADERS).text
+            assert 'id="root"' in page
+            match = re.search(r'src="(/assets/[^"]+\.js)"', page)
+            assert match, "built index must reference /assets/*.js"
+            assert client.get(match.group(1)).status_code == 200
     # capture commands documented.
     docs = (
         Path(__file__).resolve().parent.parent / "docs" / "taking-ux-captures.md"
