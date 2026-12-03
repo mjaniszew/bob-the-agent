@@ -87,6 +87,26 @@ def test_footer_system_box_theme_user_version(page) -> None:
     assert page.locator("[data-testid=version]").inner_text().strip().startswith("v")
 
 
+@pytest.mark.parametrize("key,path", [(k, p) for k, p, _ in PAGES if k != "chat"])
+def test_page_content_fills_free_width(page, ui_server, key: str, path: str) -> None:
+    """Non-chat pages have no sessions panel: the page spans the viewport
+    minus the sidebar (±4 px), with the sidebar expanded and collapsed."""
+    page.goto(ui_server["base_url"] + path)
+    page.wait_for_selector(f"[data-testid={key}-page]")
+    viewport = page.viewport_size["width"]
+    for collapsed in (False, True):
+        if collapsed:
+            page.click("[data-testid=sidebar-toggle]")
+            _wait_width(page, lambda w: w <= 64)
+        else:
+            _wait_width(page, lambda w: w > 150)
+        sidebar = _sidebar_width(page)
+        box = page.locator(f"[data-testid={key}-page]").bounding_box()
+        assert abs(box["x"] - sidebar) <= 4, (key, collapsed, box, sidebar)
+        assert abs(box["width"] - (viewport - sidebar)) <= 4, (key, collapsed, box, sidebar)
+    assert page.evaluate("document.documentElement.scrollWidth") <= viewport  # no horizontal scroll
+
+
 @pytest.mark.parametrize("scheme", ["dark", "light"])
 def test_layout_screenshots(themed_page, scheme: str) -> None:
     pg = themed_page(color_scheme=scheme)
