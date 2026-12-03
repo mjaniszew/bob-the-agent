@@ -46,7 +46,7 @@ describe('api client', () => {
 
   it('non-2xx rejects with ApiError(status, detail)', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(404, { detail: 'unknown job' })))
-    const err = await apiGet('/api/schedule/x').catch((e) => e)
+    const err = (await apiGet('/api/schedule/x').catch((e: unknown) => e)) as ApiError
     expect(err).toBeInstanceOf(ApiError)
     expect(err.status).toBe(404)
     expect(err.detail).toBe('unknown job')
@@ -57,7 +57,7 @@ describe('api client', () => {
       'fetch',
       vi.fn().mockResolvedValue(new Response('boom', { status: 500, statusText: 'Server Error' })),
     )
-    const err = await apiGet('/api/x').catch((e) => e)
+    const err = (await apiGet('/api/x').catch((e: unknown) => e)) as ApiError
     expect(err).toBeInstanceOf(ApiError)
     expect(err.status).toBe(500)
     expect(err.detail).toBe('boom')
