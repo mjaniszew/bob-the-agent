@@ -18,7 +18,7 @@ from tests.test_gateway_app import HEADERS, make_app
 
 _TOP_KEYS = {
     "version", "uptime_s", "status", "sessions", "tasks", "jobs", "skills", "agents",
-    "router", "system",
+    "router", "system", "user",
 }
 
 
@@ -137,6 +137,16 @@ def test_overview_requires_auth(cfg) -> None:
     app, *_ = make_app(cfg)
     with TestClient(app) as client:
         assert client.get("/api/overview").status_code == 401
+
+
+def test_overview_user_is_the_ui_username(tmp_volume: Path, cfg) -> None:
+    """Task 28 sidebar user row: the configured web UI username (single-user
+    login; never the password)."""
+    app, *_ = make_app(cfg)
+    with TestClient(app) as client:
+        body = client.get("/api/overview", headers=HEADERS).json()
+    assert body["user"] == cfg.ui.username
+    assert "test-pass" not in json.dumps(body)
 
 
 def test_overview_shape_and_counts(tmp_volume: Path, cfg) -> None:

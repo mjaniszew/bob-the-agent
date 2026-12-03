@@ -1205,16 +1205,18 @@ def create_app(
     async def get_overview() -> Response:
         """Dashboard home summary (counts, agents, router counters, system
         usage); see :mod:`bob_harness.gateway.overview`. Names, counts and
-        non-secret settings only; unreadable system readings are ``null``."""
-        return JSONResponse(
-            build_overview(
-                cfg,
-                session_rows=_all_session_rows(),
-                task_store=task_store,
-                scheduler_=scheduler_,
-                started_at=started_at,
-            )
+        non-secret settings only; unreadable system readings are ``null``.
+        ``user`` is the configured web UI username (single-user login) for
+        the sidebar user row — never the password."""
+        body = build_overview(
+            cfg,
+            session_rows=_all_session_rows(),
+            task_store=task_store,
+            scheduler_=scheduler_,
+            started_at=started_at,
         )
+        body["user"] = ui_user
+        return JSONResponse(body)
 
     # ------------------------------------------------------------------
     # Materials report (7.2)
