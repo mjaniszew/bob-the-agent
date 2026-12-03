@@ -146,6 +146,93 @@ def seeded_sessions(cfg) -> list[str]:
     return seed_sessions(cfg)
 
 
+# (id, state, description, origin) — TaskStore layout: tasks/<id>/{task.yaml,state.json}
+SEEDED_TASKS = [
+    ("TASKDONE", "DONE", "Summarise the weekly sales report", "user"),
+    ("TASKWAIT", "WAITING_INPUT", "Book a table for the team dinner", "user"),
+    ("TASKFAIL", "FAILED", "Scrape the pricing page of the competitor", "schedule"),
+]
+
+
+def seed_tasks(cfg) -> list[str]:
+    """Three picked-up tasks (DONE / WAITING_INPUT / FAILED) written straight
+    to ``<data_dir>/tasks/<id>/`` (task.yaml + born-style state.json, a short
+    events.jsonl, result.md for the DONE one). Returns the ids."""
+    root = Path(cfg.storage.data_dir) / "tasks"
+    now = datetime.now(timezone.utc)
+    for index, (task_id, state, description, origin) in enumerate(SEEDED_TASKS):
+        directory = root / task_id
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "task.yaml").write_text(
+            f"description: {description}\norigin: {origin}\n", encoding="utf-8"
+        )
+        updated = (now - timedelta(minutes=5 * (index + 1))).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (directory / "state.json").write_text(json.dumps({
+            "id": task_id, "state": state, "attempt": 0, "agent_session": None,
+            "parent": None, "origin": origin, "depth": 0, "updated": updated,
+        }), encoding="utf-8")
+        events = [{"task_id": task_id, "kind": "transition", "ts": updated,
+                   "data": {"old": "appeared", "new": "RUNNING"}}]
+        if state == "WAITING_INPUT":
+            events.append({"task_id": task_id, "kind": "gate_opened", "ts": updated,
+                           "data": {"question": "secret question text"}})
+        (directory / "events.jsonl").write_text(
+            "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
+        )
+        if state == "DONE":
+            (directory / "result.md").write_text("# Weekly sales\n\nAll good.\n", encoding="utf-8")
+    return [row[0] for row in SEEDED_TASKS]
+
+
+@pytest.fixture
+def seeded_tasks(cfg) -> list[str]:
+    """Opt-in: the 3 seeded tasks (DONE / WAITING_INPUT / FAILED)."""
+    return seed_tasks(cfg)
+
+
+SEEDED_SKILLS = [
+    ("web-search", "Web search", "Search the web with the configured provider and cite the sources."),
+    ("pdf-extract", "PDF extract", "Extract tables and text from PDF files into Markdown."),
+    ("s3-upload", "S3 upload", "Upload result files to an AWS S3 bucket with a presigned link."),
+]
+
+
+def seed_skills(cfg) -> list[str]:
+    """Three skills under ``<data_dir>/skills/<slug>/SKILL.md`` (frontmatter
+    name + description). Returns the slugs."""
+    root = Path(cfg.storage.data_dir) / "skills"
+    for slug, name, description in SEEDED_SKILLS:
+        folder = root / slug
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: {description}\n---\n\n# {name}\n\nSteps.\n",
+            encoding="utf-8",
+        )
+    return [row[0] for row in SEEDED_SKILLS]
+
+
+@pytest.fixture
+def seeded_skills(cfg) -> list[str]:
+    """Opt-in: the 3 seeded skills."""
+    return seed_skills(cfg)
+
+
+class FakeTaskLoop:
+    """The ``taskloop_.answer`` seam: records the answer and flips the task's
+    state.json from WAITING_INPUT to RUNNING (the real resume transition)."""
+
+    def __init__(self, cfg) -> None:
+        self.root = Path(cfg.storage.data_dir) / "tasks"
+        self.answers: list[tuple[str, str]] = []
+
+    async def answer(self, task_id: str, text: str) -> None:
+        self.answers.append((task_id, text))
+        path = self.root / task_id / "state.json"
+        state = json.loads(path.read_text(encoding="utf-8"))
+        state["state"] = "RUNNING"
+        path.write_text(json.dumps(state), encoding="utf-8")
+
+
 def _free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -182,6 +269,7 @@ def ui_server(cfg, ui_events, ui_delay, ui_outputs) -> Iterator[dict]:
         pytest.skip("playwright not installed")
     if not Path(CHROMIUM).exists() and shutil.which("chromium") is None:
         pytest.skip(f"no chromium at {CHROMIUM}")
+    taskloop = FakeTaskLoop(cfg)
     app, adapter, bus, manager = make_app(
         cfg,
         outputs=ui_outputs,
@@ -191,6 +279,7 @@ def ui_server(cfg, ui_events, ui_delay, ui_outputs) -> Iterator[dict]:
         # (default 0.25 s; ui_delay overrides it for race tests).
         delay_s=ui_delay,
         scheduler_=seeded_scheduler(),
+        taskloop_=taskloop,
         spa_dir=None,  # the REAL build (scripts/web.sh build)
     )
     port = _free_port()
@@ -205,7 +294,8 @@ def ui_server(cfg, ui_events, ui_delay, ui_outputs) -> Iterator[dict]:
             raise RuntimeError("uvicorn did not start")
         time.sleep(0.05)
     try:
-        yield {"base_url": f"http://127.0.0.1:{port}", "adapter": adapter, "manager": manager, "bus": bus}
+        yield {"base_url": f"http://127.0.0.1:{port}", "adapter": adapter, "manager": manager, "bus": bus,
+               "taskloop": taskloop}
     finally:
         server.should_exit = True
         thread.join(timeout=10)
