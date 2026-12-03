@@ -71,18 +71,24 @@ def seeded_scheduler() -> _FakeScheduler:
     """A cron + an interval job (list + detail) for the Home/Jobs pages."""
     fake = _FakeScheduler()
     fake.jobs = [
-        {"id": "daily-report", "kind": "spawn_agent", "created_ts": "2026-11-13T00:00:00+00:00"},
-        {"id": "AAAAAAAA", "kind": "drop_task", "created_ts": "2026-11-14T00:00:00+00:00"},
+        {"id": "daily-report", "kind": "spawn_agent", "created_ts": "2026-11-13T00:00:00+00:00",
+         "schedule": {"type": "cron"}},
+        {"id": "AAAAAAAA", "kind": "drop_task", "created_ts": "2026-11-14T00:00:00+00:00",
+         "schedule": {"type": "interval"}},
     ]
+    next_run = (datetime.now(timezone.utc) + timedelta(hours=3)).isoformat()
     fake.details = {
         "daily-report": {
             "id": "daily-report",
             "kind": "spawn_agent",
             "created_ts": "2026-11-13T00:00:00+00:00",
             "schedule": {"type": "cron", "expr": "0 0 9 * * *"},
-            "next_run": None,
+            "next_run": next_run,
             "payload": {"agent": "hermes", "prompt": "write the daily report"},
-            "runs": [],
+            "runs": [
+                {"ts": "2026-12-01T09:00:00+00:00", "outcome": "fired"},
+                {"ts": "2026-12-02T09:00:00+00:00", "outcome": "error"},
+            ],
         },
         "AAAAAAAA": {
             "id": "AAAAAAAA",
