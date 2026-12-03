@@ -1,4 +1,4 @@
-import { formatBytes, formatDuration, percent, relativeTime } from './format'
+import { formatBytes, formatDuration, formatTimestamp, percent, relativeTime, untilTime } from './format'
 
 describe('relativeTime', () => {
   const now = Date.parse('2026-12-03T12:00:00Z')
@@ -58,5 +58,31 @@ describe('formatDuration', () => {
     expect(formatDuration(null)).toBe('n/a')
     expect(formatDuration(undefined)).toBe('n/a')
     expect(formatDuration(Number.NaN)).toBe('n/a')
+  })
+})
+
+describe('untilTime', () => {
+  const now = Date.parse('2026-12-03T12:00:00Z')
+  it('formats a future time as "in …"', () => {
+    expect(untilTime('2026-12-03T15:00:00Z', now)).toBe('in 3h')
+    expect(untilTime('2026-12-03T12:05:30Z', now)).toBe('in 5m')
+    expect(untilTime('2026-12-05T12:00:00Z', now)).toBe('in 2d')
+    expect(untilTime('2026-12-03T12:00:20Z', now)).toBe('in 20s')
+  })
+  it('falls back to relativeTime for the past and n/a for missing', () => {
+    expect(untilTime('2026-12-03T11:00:00Z', now)).toBe('1h ago')
+    expect(untilTime(null, now)).toBe('n/a')
+    expect(untilTime('garbage', now)).toBe('n/a')
+  })
+})
+
+describe('formatTimestamp', () => {
+  it('renders an ISO time as UTC "YYYY-MM-DD HH:MM:SS UTC"', () => {
+    expect(formatTimestamp('2026-12-03T15:04:05+00:00')).toBe('2026-12-03 15:04:05 UTC')
+    expect(formatTimestamp('2026-12-03T17:04:05+02:00')).toBe('2026-12-03 15:04:05 UTC')
+  })
+  it('returns n/a for missing or invalid input', () => {
+    expect(formatTimestamp(null)).toBe('n/a')
+    expect(formatTimestamp('nope')).toBe('n/a')
   })
 })

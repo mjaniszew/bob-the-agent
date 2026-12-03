@@ -29,3 +29,13 @@ describe('StateBadge', () => {
     expect(screen.getByTestId('state-badge')).toHaveTextContent('n/a')
   })
 })
+
+describe('StateBadge scheduler outcomes', () => {
+  it.each([
+    ['fired', 'ok'],
+    ['error', 'error'],
+    ['misfire_skip', 'waiting'],
+  ])('%s -> %s tone', (state, tone) => {
+    expect(stateTone(state)).toBe(tone)
+  })
+})

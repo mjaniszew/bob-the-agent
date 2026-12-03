@@ -2,9 +2,9 @@ import { cn } from '@/lib/utils'
 
 export type Tone = 'ok' | 'error' | 'waiting' | 'neutral'
 
-const OK = new Set(['DONE', 'OK', 'SUCCESS', 'SUCCEEDED'])
+const OK = new Set(['DONE', 'OK', 'SUCCESS', 'SUCCEEDED', 'FIRED'])
 const ERROR = new Set(['FAILED', 'ERROR', 'INTERRUPTED', 'TIMEOUT'])
-const WAITING = new Set(['WAITING_INPUT', 'WAITING', 'SKIPPED'])
+const WAITING = new Set(['WAITING_INPUT', 'WAITING', 'SKIPPED', 'MISFIRE_SKIP'])
 
 /** Colour only carries meaning: green = done/ok, red = failed/error,
  * amber = waiting, everything else neutral gray. */

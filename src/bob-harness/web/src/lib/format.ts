@@ -69,3 +69,27 @@ export function formatDuration(seconds: number | null | undefined): string {
     .map(([unit, n]) => `${n}${unit}`)
     .join(' ')
 }
+
+/** A future time as "in 3h" (past times fall back to relativeTime). */
+export function untilTime(
+  value: number | string | null | undefined,
+  now: number = Date.now(),
+): string {
+  const ms = toMillis(value)
+  if (ms === null) return 'n/a'
+  if (ms <= now) return relativeTime(ms, now)
+  const secs = Math.floor((ms - now) / 1000)
+  if (secs < 60) return `in ${secs}s`
+  const mins = Math.floor(secs / 60)
+  if (mins < 60) return `in ${mins}m`
+  const hours = Math.floor(mins / 60)
+  if (hours < 24) return `in ${hours}h`
+  return `in ${Math.floor(hours / 24)}d`
+}
+
+/** An absolute time as "YYYY-MM-DD HH:MM:SS UTC". */
+export function formatTimestamp(value: number | string | null | undefined): string {
+  const ms = toMillis(value)
+  if (ms === null) return 'n/a'
+  return `${new Date(ms).toISOString().slice(0, 19).replace('T', ' ')} UTC`
+}
