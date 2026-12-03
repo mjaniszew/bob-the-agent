@@ -377,6 +377,16 @@ def shot(page, name: str) -> None:
         page.screenshot(path=str(Path(target) / f"28-{name}-{theme}.png"), full_page=True)
 
 
+def settle_animations(page, selector: str) -> None:
+    """Wait until every CSS animation on ``selector`` (e.g. a sheet's
+    slide-in) has finished — a condition, never a fixed sleep."""
+    page.wait_for_function(
+        "sel => { const el = document.querySelector(sel);"
+        " return !!el && el.getAnimations({subtree: true}).every(a => a.playState === 'finished'); }",
+        arg=selector,
+    )
+
+
 def delay_chat_answers(page, seconds: float) -> None:
     """Hold every ``POST /api/chat`` answer for ``seconds`` in the browser:
     the run's SSE events then deterministically arrive BEFORE the route-line
