@@ -1,13 +1,46 @@
-"""Live gateway web-UI screenshot scenarios (Playwright + the image's Chromium).
+"""Live gateway web-UI screenshot scenarios for the React dashboard (task 28).
 
-Runs INSIDE the live container so the login key comes from the container's own
-BOB_HARNESS_API_KEY env. The key is never printed and no .env file is read.
+Playwright + Chromium against a running gateway. Normally run INSIDE the live
+container (the image ships /usr/bin/chromium), so the credentials come from
+the container's own environment. Secrets (password, API key) are never
+printed and no .env file is read.
 
 Usage:
-  ui-capture.py <clear-input|sessions|formatting> --out DIR --prefix NAME
+  ui-capture.py dashboard --out DIR --prefix NAME [--themes dark,light]
+                [--prompt TEXT] [--auth auto|password|api-key]
                 [--base-url http://127.0.0.1:8181] [--timeout 240]
+  ui-capture.py <clear-input|sessions|formatting> --out DIR --prefix NAME
+                [--auth ...] [--base-url ...] [--timeout 240]
   ui-capture.py <long-coding|long-research|long-coding-followup> --out DIR --prefix NAME
                 --session-file PATH [--shot-every 600] [--timeout 10800]
+
+Every PNG is written as OUT/<prefix>-<name>.png (dashboard: <name> ends in
+-dark / -light, e.g. 28-home-dark.png with --prefix 28).
+
+Authentication (--auth, default auto):
+  password  sign in through the login form (#username/#password/#login-submit)
+            with BOB_UI_USER (default: BOB_HARNESS_UI_USERNAME, then "admin")
+            and BOB_UI_PASSWORD (default: BOB_HARNESS_UI_PASSWORD)
+  api-key   exchange BOB_HARNESS_API_KEY for the session cookie
+            (POST /api/login {"api_key": ...})
+  auto      password when a password is set, else api-key
+  The long scenarios always need BOB_HARNESS_API_KEY (their SSE tap and
+  session polling use the X-API-Key header).
+
+dashboard (live proof of every page, both themes):
+  the login page; Home, Chat, Tasks, Jobs, Skills (opened through the
+  sidebar, [data-testid=nav-<page>]); the sidebar collapsed; a chat turn
+  (/help, /status and a short prompt, waiting for the [response] block);
+  the chat with both panels collapsed; the sessions "Continue session?"
+  dialog (cancelled, nothing is switched); a task and a job detail sheet
+  when rows exist. Also writes OUT/<prefix>-chatlog.txt.
+  Exit codes: 0 ok, 1 the prompt got no [response] (timeout or [error]),
+  2 setup/login error.
+
+Short scenarios (task harness-ui-improvements):
+  clear-input  send "hi bob", capture just-sent + replied
+  sessions     reply, reload, /sessions, /session "<SID>", continue
+  formatting   reply, capture the chat log + full page, dump the log text
 
 Long scenarios (task test-long-running-tasks, 30-120 min each):
   long-coding / long-research  /new, send the verbatim task prompt, write the
@@ -27,12 +60,14 @@ Long scenarios (task test-long-running-tasks, 30-120 min each):
       > /tmp/ui-captures/s1.out 2>&1; echo "exit=$?" >> /tmp/ui-captures/s1.out'
 
 Runner (from repo root):
-  docker exec bob-the-agent sh -c 'test -n "$BOB_HARNESS_API_KEY" && echo key-present'
+  docker exec bob-the-agent sh -c 'test -n "$BOB_HARNESS_UI_PASSWORD" && echo password-present; test -n "$BOB_HARNESS_API_KEY" && echo key-present'
   docker exec bob-the-agent sh -c 'test -x /tmp/ui-venv/bin/python || uv venv /tmp/ui-venv --python 3.13; uv pip install --python /tmp/ui-venv/bin/python -q playwright==1.65.2'
   docker cp scripts/ui-capture.py bob-the-agent:/tmp/ui-capture.py
-  docker exec bob-the-agent /tmp/ui-venv/bin/python /tmp/ui-capture.py <scenario> --out /tmp/ui-captures --prefix <prefix>
-  docker cp bob-the-agent:/tmp/ui-captures/. docs/tasks/proof/harness-ui-improvements/
-If key-present does not print, use `docker exec bob-the-agent with-contenv ...` instead.
+  docker exec bob-the-agent /tmp/ui-venv/bin/python /tmp/ui-capture.py dashboard --out /tmp/ui-captures --prefix 28
+  docker cp bob-the-agent:/tmp/ui-captures/. docs/tasks/proof/28-refactor-web-ui/
+If neither line prints, use `docker exec bob-the-agent with-contenv ...` instead.
+Outside the container set BOB_UI_CHROMIUM to a Chromium binary (or leave it
+unset to use Playwright's own browser) and pass --base-url.
 """
 from __future__ import annotations
 
@@ -51,10 +86,23 @@ from pathlib import Path
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
-CHROMIUM = "/usr/bin/chromium"
+CHROMIUM = os.environ.get("BOB_UI_CHROMIUM", "/usr/bin/chromium")
+SHORT_SCENARIOS = ("clear-input", "sessions", "formatting")
 LONG_SCENARIOS = ("long-coding", "long-research", "long-coding-followup")
 SID_RE = re.compile(r"[A-Z2-7]{8}")
 TERMINAL_STATES = ("idle", "failed", "agent_failed")
+THEMES = ("dark", "light")
+PAGES = ("home", "chat", "tasks", "jobs", "skills")
+DEFAULT_PROMPT = "Say hello in one short sentence."
+
+# Stable selectors of the React dashboard (web/src, task 28).
+LOG = "#chat-log"
+PROMPT = "#chat-text"
+SESSION_LABEL = "[data-testid=session-label]"
+# command answers ([harness]) and failures ([error]) — the long scenarios
+# count them to see a command's reply
+RESULT_BLOCKS = f"{LOG} [data-testid=msg][data-type=harness], {LOG} [data-testid=msg][data-type=error]"
+REPLY_BLOCKS = f"{LOG} [data-testid=msg][data-type=response], {LOG} [data-testid=msg][data-type=error]"
 
 # Verbatim from docs/tasks/test-long-running-tasks.md (same strings as
 # src/bob-harness/tests/test_router_pipelines.py SCENARIO1/2/3_FULL).
@@ -241,12 +289,12 @@ def run_long(args, key: str, out: Path, page, send, results, wait_result, shot, 
             send(f'/session "{sid}"')
             page.wait_for_function(
                 "/resumed session|unknown session|is archived|busy \\(/"
-                ".test(document.querySelector('#chatlog').innerText)",
+                ".test(document.querySelector('#chat-log').innerText)",
                 timeout=30000,
             )
             page.wait_for_timeout(1500)
             shot("0-resumed.png")
-            if "resumed session" not in page.inner_text("#chatlog"):
+            if "resumed session" not in page.inner_text("#chat-log"):
                 rec.line("ERROR", "session switch failed")
                 print("session switch failed (see 0-resumed.png)", file=sys.stderr)
                 return 2
@@ -266,12 +314,12 @@ def run_long(args, key: str, out: Path, page, send, results, wait_result, shot, 
         shot("1-sent.png")
         if args.scenario != "long-coding-followup":
             page.wait_for_function(
-                "/session [A-Z2-7]{8}/.test(document.querySelector('#session-label').innerText)",
+                "/session [A-Z2-7]{8}/.test(document.querySelector('[data-testid=session-label]').innerText)",
                 timeout=120000,
             )
-            match = SID_RE.search(page.inner_text("#session-label"))
+            match = SID_RE.search(page.inner_text("[data-testid=session-label]"))
             if not match:
-                rec.line("ERROR", "no SID in #session-label")
+                rec.line("ERROR", "no SID in the status line session label")
                 return 2
             sid = match.group(0)
             sid_file.parent.mkdir(parents=True, exist_ok=True)
@@ -285,7 +333,7 @@ def run_long(args, key: str, out: Path, page, send, results, wait_result, shot, 
         )
         page.wait_for_timeout(3000)  # let the final render
         shot("9-final.png")
-        Path(path("chatlog.txt")).write_text(page.inner_text("#chatlog"), encoding="utf-8")
+        Path(path("chatlog.txt")).write_text(page.inner_text("#chat-log"), encoding="utf-8")
         (out / "session.json").write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         rec.line("DONE", f"outcome={outcome} state={data.get('state')}")
         print(f"session {sid} outcome={outcome} state={data.get('state')}", flush=True)
@@ -296,14 +344,190 @@ def run_long(args, key: str, out: Path, page, send, results, wait_result, shot, 
         rec.close()
 
 
+def count(page, selector: str) -> int:
+    return page.locator(selector).count()
+
+
+def wait_more(page, selector: str, before: int, timeout_ms: int) -> None:
+    """Wait until more than ``before`` elements match ``selector``."""
+    page.wait_for_function(
+        "([sel, n]) => document.querySelectorAll(sel).length > n",
+        arg=[selector, before],
+        timeout=timeout_ms,
+    )
+
+
+def settle(page, timeout_ms: int = 5000) -> None:
+    """Let finite animations (sheet/dialog slide-ins) finish; never hangs on
+    infinite ones (skeleton pulses, spinners)."""
+    try:
+        page.wait_for_function(
+            "document.getAnimations().every(a => a.playState !== 'running'"
+            " || a.effect?.getComputedTiming().iterations === Infinity)",
+            timeout=timeout_ms,
+        )
+    except PlaywrightTimeoutError:
+        pass
+    page.wait_for_timeout(300)
+
+
+def apply_theme(page, theme: str) -> None:
+    """Switch through the task-27 contract (window.bobTheme writes the
+    bob_harness_theme cookie) and wait until <html data-theme> follows."""
+    page.evaluate("t => window.bobTheme.set(t)", theme)
+    page.wait_for_function("t => document.documentElement.dataset.theme === t", arg=theme)
+
+
+def resolve_auth(mode: str) -> tuple[str, str | None, str | None]:
+    """(mode, user, secret) — the secret is never printed."""
+    user = os.environ.get("BOB_UI_USER") or os.environ.get("BOB_HARNESS_UI_USERNAME") or "admin"
+    password = os.environ.get("BOB_UI_PASSWORD") or os.environ.get("BOB_HARNESS_UI_PASSWORD")
+    key = os.environ.get("BOB_HARNESS_API_KEY")
+    if mode == "auto":
+        mode = "password" if password else "api-key"
+    if mode == "password":
+        if not password:
+            raise SystemExit("ui-capture: BOB_UI_PASSWORD / BOB_HARNESS_UI_PASSWORD is not set; cannot log in.")
+        return mode, user, password
+    if not key:
+        raise SystemExit("ui-capture: BOB_HARNESS_API_KEY is not set in this environment; cannot log in.")
+    return mode, None, key
+
+
+def run_dashboard(args, page, login, shot, path, timeout_ms: int) -> int:
+    """Every page in every theme + a real chat turn (see module docstring)."""
+    base = args.base_url
+    themes = [t for t in args.themes.split(",") if t]
+    code = 0
+
+    def nav(name: str) -> None:
+        page.click(f"[data-testid=nav-{name}]")
+        if name == "chat":
+            page.wait_for_selector(PROMPT)
+        else:
+            page.wait_for_selector(f"[data-testid={name}-page]")
+
+    def ready(name: str) -> None:
+        """Soft-wait until the page shows data (or its error/empty state)."""
+        waits = {
+            "home": "[data-testid=gateway-status], [data-testid=home-error]",
+            "tasks": "[data-testid=tasks-count], [data-testid=tasks-error]",
+            "jobs": "[data-testid=jobs-count], [data-testid=jobs-error], [data-testid=jobs-unavailable]",
+            "skills": "[data-testid=skills-count], [data-testid=skills-error], [data-testid=skills-empty]",
+            "chat": "[data-testid=chat-banner]",
+        }
+        try:
+            page.wait_for_selector(waits[name], timeout=15000)
+        except PlaywrightTimeoutError:
+            print(f"note: {name} page did not show data within 15s", flush=True)
+        settle(page)
+
+    def detail(theme: str, row: str, sheet: str, name: str) -> None:
+        if count(page, row) == 0:
+            print(f"note: no {name} rows, {name} detail skipped", flush=True)
+            return
+        page.locator(row).first.click()
+        page.wait_for_selector(sheet)
+        settle(page)
+        shot(f"{name}-detail-{theme}.png")
+        page.keyboard.press("Escape")
+        page.wait_for_selector(sheet, state="detached")
+
+    # 1. login page (before signing in), each theme
+    page.goto(base + "/login")
+    page.wait_for_selector("[data-testid=login-page]")
+    for theme in themes:
+        apply_theme(page, theme)
+        settle(page)
+        shot(f"login-{theme}.png")
+    login()
+    page.goto(base + "/")
+    page.wait_for_selector("[data-testid=home-page]")
+
+    # 2. a real chat turn in the first theme
+    apply_theme(page, themes[0])
+    nav("chat")
+    ready("chat")
+    for command in ("/help", "/status"):
+        before = count(page, RESULT_BLOCKS)
+        page.fill(PROMPT, command)
+        page.press(PROMPT, "Enter")
+        wait_more(page, RESULT_BLOCKS, before, 30000)
+    before_reply = count(page, REPLY_BLOCKS)
+    page.fill(PROMPT, args.prompt)
+    page.press(PROMPT, "Enter")
+    try:
+        wait_more(page, REPLY_BLOCKS, before_reply, timeout_ms)
+        last = page.locator(REPLY_BLOCKS).last
+        if last.get_attribute("data-type") != "response":
+            print("prompt answered with an [error] block", file=sys.stderr)
+            code = 1
+    except PlaywrightTimeoutError:
+        print(f"no [response] within {args.timeout}s", file=sys.stderr)
+        code = 1
+    settle(page)
+    Path(path("chatlog.txt")).write_text(page.inner_text(LOG), encoding="utf-8")
+
+    # 3. chat states in every theme (theme switch keeps the log: no reload)
+    for theme in themes:
+        apply_theme(page, theme)
+        settle(page)
+        shot(f"chat-{theme}.png")
+        page.click("[data-testid=sidebar-toggle]")
+        page.click("[data-testid=sessions-collapse]")
+        page.wait_for_selector("[data-testid=sessions-expand]")
+        settle(page)
+        shot(f"chat-panels-collapsed-{theme}.png")
+        page.click("[data-testid=sessions-expand]")
+        page.click("[data-testid=sidebar-toggle]")
+        page.wait_for_selector("[data-testid=sessions-collapse]")
+        try:
+            page.wait_for_selector("[data-testid=session-row]", timeout=15000)
+        except PlaywrightTimeoutError:
+            print("note: no session rows, continue dialog skipped", flush=True)
+        else:
+            rows = page.locator("[data-testid=session-row][data-current=false]")
+            (rows.first if rows.count() else page.locator("[data-testid=session-row]").first).click()
+            page.wait_for_selector("[role=alertdialog][data-state=open]")
+            settle(page)
+            shot(f"sessions-dialog-{theme}.png")
+            page.click("[data-testid=continue-cancel]")  # capture only: never switch
+            page.wait_for_selector("[role=alertdialog]", state="detached")
+
+    # 4. the other pages (+ details) in every theme
+    for theme in themes:
+        apply_theme(page, theme)
+        for name in PAGES:
+            if name == "chat":
+                continue
+            nav(name)
+            ready(name)
+            shot(f"{name}-{theme}.png")
+            if name == "home":
+                page.click("[data-testid=sidebar-toggle]")
+                settle(page)
+                shot(f"sidebar-collapsed-{theme}.png")
+                page.click("[data-testid=sidebar-toggle]")
+                settle(page)
+            elif name == "tasks":
+                detail(theme, "[data-testid=task-row]", "[data-testid=task-sheet]", "tasks")
+            elif name == "jobs":
+                detail(theme, "[data-testid=job-row]", "[data-testid=job-sheet]", "jobs")
+    return code
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("scenario", choices=["clear-input", "sessions", "formatting", *LONG_SCENARIOS])
+    ap.add_argument("scenario", choices=["dashboard", *SHORT_SCENARIOS, *LONG_SCENARIOS])
     ap.add_argument("--out", required=True)
     ap.add_argument("--prefix", required=True)
     ap.add_argument("--base-url", default="http://127.0.0.1:8181")
     ap.add_argument("--timeout", type=int, default=None,
-                    help="seconds; default 240 (short scenarios) / 10800 (long scenarios)")
+                    help="seconds; default 240 (dashboard/short scenarios) / 10800 (long scenarios)")
+    ap.add_argument("--auth", choices=["auto", "password", "api-key"], default="auto",
+                    help="login method (long scenarios also need BOB_HARNESS_API_KEY)")
+    ap.add_argument("--themes", default=",".join(THEMES), help="dashboard: comma list of dark,light")
+    ap.add_argument("--prompt", default=DEFAULT_PROMPT, help="dashboard: the short chat prompt")
     ap.add_argument("--session-file", help="long-coding/long-research: write the SID; followup: read it")
     ap.add_argument("--shot-every", type=int, default=600, help="long scenarios: progress screenshot period (s)")
     args = ap.parse_args()
@@ -313,10 +537,18 @@ def main() -> int:
     if long_run and not args.session_file:
         print("--session-file is required for long scenarios", file=sys.stderr)
         return 2
+    if any(t not in THEMES for t in args.themes.split(",") if t) or not args.themes.strip(","):
+        print("--themes must be a comma list of dark,light", file=sys.stderr)
+        return 2
 
     key = os.environ.get("BOB_HARNESS_API_KEY")
-    if not key:
-        print("BOB_HARNESS_API_KEY is not set in this environment; cannot log in.", file=sys.stderr)
+    if long_run and not key:
+        print("BOB_HARNESS_API_KEY is not set in this environment; long scenarios need it.", file=sys.stderr)
+        return 2
+    try:
+        auth_mode, user, secret = resolve_auth(args.auth)
+    except SystemExit as exc:
+        print(exc, file=sys.stderr)
         return 2
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -326,62 +558,70 @@ def main() -> int:
         return str(out / f"{args.prefix}-{suffix}")
 
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(executable_path=CHROMIUM, args=["--no-sandbox"])
-        context = browser.new_context(viewport={"width": 1280, "height": 900})
+        exe = CHROMIUM if CHROMIUM and Path(CHROMIUM).is_file() else None
+        browser = pw.chromium.launch(executable_path=exe, args=["--no-sandbox"])
+        context = browser.new_context(viewport={"width": 1440, "height": 900})
         page = context.new_page()
 
         def login() -> None:
+            if auth_mode == "password":
+                page.goto(args.base_url + "/login")
+                page.wait_for_selector("#username")
+                page.fill("#username", user or "admin")
+                page.fill("#password", secret or "")
+                page.click("#login-submit")
+                try:
+                    page.wait_for_selector("[data-testid=home-page]", timeout=30000)
+                except PlaywrightTimeoutError:
+                    raise SystemExit("ui-capture: password login failed (check the username/password)") from None
+                return
             # API-key login: the response cookie lands in the shared context jar.
-            resp = context.request.post(args.base_url + "/api/login", data={"api_key": key})
+            resp = context.request.post(args.base_url + "/api/login", data={"api_key": secret})
             if not resp.ok:
                 raise SystemExit(f"ui-capture: login failed (HTTP {resp.status})")
-            page.goto(args.base_url + "/")
-            page.wait_for_selector("#chat-form", timeout=30000)
+
+        def open_chat() -> None:
+            page.goto(args.base_url + "/chat")
+            page.wait_for_selector(PROMPT, timeout=30000)
 
         def send(text: str) -> None:
-            page.fill("#chat-text", text)
-            page.click("#chat-form button[type=submit]")
+            page.fill(PROMPT, text)
+            page.press(PROMPT, "Enter")
 
-        def wait_reply() -> None:
-            page.wait_for_function(
-                "document.querySelector('#chatlog').innerText.includes('Messages:')",
-                timeout=timeout_ms,
-            )
+        def replies() -> int:
+            return count(page, REPLY_BLOCKS)
+
+        def wait_reply(before: int, soft_ms: int | None = None) -> None:
+            """Wait for a NEW [response]/[error] block; soft = time out quietly."""
+            try:
+                wait_more(page, REPLY_BLOCKS, before, soft_ms or timeout_ms)
+            except PlaywrightTimeoutError:
+                if soft_ms is None:
+                    raise
             page.wait_for_timeout(1000)
 
-        def footers() -> int:
-            return page.evaluate(
-                "document.querySelector('#chatlog').innerText.split('Messages:').length - 1"
-            )
-
-        def settle(before: int, soft_ms: int = 90000) -> None:
-            """Wait for a NEW agent reply (more footers) — soft: time out
-            quietly after soft_ms."""
-            try:
-                page.wait_for_function(
-                    "document.querySelector('#chatlog').innerText.split('Messages:').length - 1 > "
-                    + str(before),
-                    timeout=soft_ms,
-                )
-            except PlaywrightTimeoutError:
-                pass
-            page.wait_for_timeout(1500)
-
         def results() -> int:
-            return page.locator("#chatlog .command-result, #chatlog .msg-harness, #chatlog .msg-error").count()
+            return count(page, RESULT_BLOCKS)
 
         def wait_result(before: int) -> None:
-            page.wait_for_function(
-                "document.querySelectorAll('#chatlog .command-result, #chatlog .msg-harness, #chatlog .msg-error').length > "
-                + str(before),
-                timeout=30000,
-            )
+            wait_more(page, RESULT_BLOCKS, before, 30000)
             page.wait_for_timeout(500)
 
         def shot(suffix: str) -> None:
             page.screenshot(path=path(suffix), full_page=True)
 
-        login()
+        try:
+            if args.scenario == "dashboard":
+                code = run_dashboard(args, page, login, shot, path, timeout_ms)
+                context.close()
+                browser.close()
+                print(f"captured dashboard into {out} (exit {code})")
+                return code
+            login()
+            open_chat()
+        except SystemExit as exc:
+            print(exc, file=sys.stderr)
+            return 2
         if long_run:
             code = run_long(args, key, out, page, send, results, wait_result, shot, path)
             context.close()
@@ -389,41 +629,44 @@ def main() -> int:
             print(f"captured {args.scenario} into {out} (exit {code})")
             return code
         if args.scenario == "clear-input":
+            before = replies()
             send("hi bob")
             shot("1-just-sent.png")
-            wait_reply()
+            wait_reply(before)
             shot("2-replied.png")
         elif args.scenario == "sessions":
+            before = replies()
             send("hi bob")
-            wait_reply()
-            match = re.search(r"[A-Z2-7]{8}", page.inner_text("#session-label"))
+            wait_reply(before)
+            match = SID_RE.search(page.inner_text(SESSION_LABEL))
             sid = match.group(0) if match else "UNKNOWN0"
             page.reload()  # the session cookie survives: no redirect to /login
-            page.wait_for_selector("#chat-form")
+            page.wait_for_selector(PROMPT)
             page.wait_for_timeout(1000)
             shot("1-after-refresh.png")
             before = results()
-            send("/sessions")  # answered server-side: a .command-result (pre-ui3) or a [harness]/[error] block, no agent run
+            send("/sessions")  # answered server-side as a [harness]/[error] block, no agent run
             wait_result(before)
             shot("2-sessions.png")
             send(f'/session "{sid}"')
-            # a switch clears the log (ui3), so wait for the header text instead of a count
+            # a switch clears the log, so wait for the header text instead of a count
             page.wait_for_function(
                 "/resumed session|unknown session|is archived|busy \\(/"
-                ".test(document.querySelector('#chatlog').innerText)",
+                f".test(document.querySelector('{LOG}').innerText)",
                 timeout=30000,
             )
             page.wait_for_timeout(1500)  # let the history replay render
             shot("3-session-resume.png")
             send("what did I say first?")
-            settle(footers(), soft_ms=timeout_ms)
+            wait_reply(replies(), soft_ms=timeout_ms)
             shot("4-continued.png")
         else:  # formatting
+            before = replies()
             send("hi bob")
-            wait_reply()
-            page.locator(".pane").first.screenshot(path=path("1-chat.png"))
+            wait_reply(before)
+            page.locator(LOG).screenshot(path=path("1-chat.png"))
             shot("2-full.png")
-            Path(path("chatlog.txt")).write_text(page.inner_text("#chatlog"), encoding="utf-8")
+            Path(path("chatlog.txt")).write_text(page.inner_text(LOG), encoding="utf-8")
         context.close()
         browser.close()
     print(f"captured {args.scenario} into {out}")
