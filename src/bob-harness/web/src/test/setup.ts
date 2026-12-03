@@ -26,3 +26,13 @@ if (!('ResizeObserver' in globalThis)) {
 }
 
 afterEach(() => cleanup())
+
+// jsdom lacks the pointer-capture + scrollIntoView APIs Radix Select uses.
+if (!Element.prototype.hasPointerCapture) {
+  Element.prototype.hasPointerCapture = () => false
+  Element.prototype.setPointerCapture = () => {}
+  Element.prototype.releasePointerCapture = () => {}
+}
+if (!Element.prototype.scrollIntoView) {
+  Element.prototype.scrollIntoView = () => {}
+}
