@@ -1,0 +1,242 @@
+import { act, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { resetRedirectForTests } from '@/lib/api'
+import { mockFetch, OVERVIEW } from '@/test/fetchMock'
+import { ChatPage } from './ChatPage'
+
+class FakeEventSource {
+  static instances: FakeEventSource[] = []
+  static readonly CLOSED = 2
+  readyState = 0
+  onerror: (() => void) | null = null
+  private listeners = new Map<string, Array<(ev: MessageEvent) => void>>()
+  readonly url: string
+  constructor(url: string) {
+    this.url = url
+    FakeEventSource.instances.push(this)
+  }
+  addEventListener(name: string, fn: (ev: MessageEvent) => void) {
+    this.listeners.set(name, [...(this.listeners.get(name) ?? []), fn])
+  }
+  close() {}
+  emit(name: string, data: unknown) {
+    for (const fn of this.listeners.get(name) ?? []) {
+      fn(new MessageEvent(name, { data: JSON.stringify(data) }))
+    }
+  }
+}
+
+const OVERVIEW_WITH_AGENTS = {
+  ...OVERVIEW,
+  skills: { count: 3, names: ['a', 'b', 'c'] },
+  agents: [
+    { name: 'hermes', enabled: true, default_model: 'glm-5', default_profile: 'simple' },
+    { name: 'opencode', enabled: false, default_model: null },
+  ],
+}
+
+const ROUTE = {
+  session_id: 'AAAAAAAA',
+  state: 'agent_running',
+  route: { agent: 'hermes', task_title: 'Casual greeting' },
+  fallback: false,
+}
+
+const SESSIONS = [
+  { session_id: 'AAAAAAAA', state: 'idle', title: 'one', created: null, updated: null, archived: false },
+  { session_id: 'BBBBBBBB', state: 'idle', title: 'two', created: null, updated: null, archived: false },
+]
+
+function setup(chat: unknown = ROUTE) {
+  return mockFetch({
+    '/api/overview': OVERVIEW_WITH_AGENTS,
+    '/api/sessions': SESSIONS,
+    'POST /api/chat': chat,
+  })
+}
+
+const prompt = () => screen.getByRole('textbox') as HTMLInputElement
+
+async function send(text: string) {
+  const user = userEvent.setup()
+  await user.type(prompt(), `${text}{Enter}`)
+  return user
+}
+
+beforeEach(() => {
+  localStorage.clear()
+  FakeEventSource.instances = []
+  vi.stubGlobal('EventSource', FakeEventSource)
+  vi.stubGlobal('location', { ...window.location, assign: vi.fn() })
+  resetRedirectForTests()
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
+describe('ChatPage', () => {
+  it('shows the banner with agents, skills count and /help while the log is empty', async () => {
+    setup()
+    render(<ChatPage />)
+    const banner = screen.getByTestId('chat-banner')
+    expect(within(banner).getByLabelText('BOB-HARNESS')).toBeInTheDocument()
+    await waitFor(() => expect(banner).toHaveTextContent('hermes'))
+    expect(banner).toHaveTextContent('glm-5')
+    expect(banner).toHaveTextContent('3 skills')
+    expect(banner).toHaveTextContent('/help for commands')
+    await send('hi')
+    expect(screen.queryByTestId('chat-banner')).toBeNull()
+  })
+
+  it('the log is a monospace role=log with #chat-log', () => {
+    setup()
+    render(<ChatPage />)
+    const log = screen.getByRole('log')
+    expect(log.id).toBe('chat-log')
+    expect(log.className).toContain('font-mono')
+  })
+
+  it('renders typed blocks with .ts .tag .body as text only', async () => {
+    setup({ ...ROUTE, route: { agent: 'hermes', task_title: '<script>alert(1)</script>' } })
+    render(<ChatPage />)
+    await send('<b>hi</b>')
+    const blocks = await screen.findAllByTestId('msg')
+    expect(blocks).toHaveLength(2)
+    const [you, routed] = blocks
+    expect(you).toHaveClass('msg', 'msg-user')
+    expect(you.dataset.type).toBe('user')
+    expect(you.querySelector('.ts')?.textContent).toMatch(/^\d\d:\d\d:\d\d$/)
+    expect(you.querySelector('.tag')?.textContent).toBe('[you]')
+    expect(you.querySelector('.body')?.textContent).toBe('<b>hi</b>')
+    expect(you.querySelector('b')).toBeNull()
+    expect(routed.querySelector('.body')?.textContent).toBe('<script>alert(1)</script>')
+    expect(routed.querySelector('script')).toBeNull()
+  })
+
+  it('status line: ready, session label with state, stream state, session count', async () => {
+    setup()
+    render(<ChatPage />)
+    const status = screen.getByTestId('status-line')
+    expect(status).toHaveTextContent('ready')
+    expect(screen.getByTestId('session-label')).toHaveTextContent('no session yet')
+    expect(status).toHaveTextContent('stream: off')
+    await waitFor(() => expect(status).toHaveTextContent('2 sessions'))
+    await send('hi')
+    await waitFor(() =>
+      expect(screen.getByTestId('session-label')).toHaveTextContent('session AAAAAAAA (agent_running)'),
+    )
+    expect(status).toHaveTextContent('stream: connecting')
+    act(() => FakeEventSource.instances[0].emit('session.status', { new: 'idle' }))
+    expect(screen.getByTestId('session-label')).toHaveTextContent('session AAAAAAAA (idle)')
+  })
+
+  it('prompt: ❯ prefix, Enter sends and clears, empty is ignored, ↑ recalls', async () => {
+    const fetchFn = setup()
+    render(<ChatPage />)
+    expect(screen.getByTestId('prompt')).toHaveTextContent('❯')
+    expect(prompt().id).toBe('chat-text')
+    expect(prompt().placeholder).toMatch(/^Ask me anything/)
+    const user = await send('   ')
+    expect(fetchFn.mock.calls.filter(([u]) => u === '/api/chat')).toHaveLength(0)
+    await user.clear(prompt())
+    await send('first line')
+    expect(prompt().value).toBe('')
+    expect(fetchFn.mock.calls.filter(([u]) => u === '/api/chat')).toHaveLength(1)
+    await user.type(prompt(), '{ArrowUp}')
+    expect(prompt().value).toBe('first line')
+  })
+
+  it('fallback banner shows and its reset hides it', async () => {
+    setup({ ...ROUTE, fallback: true })
+    render(<ChatPage />)
+    expect(screen.queryByTestId('fallback-banner')).toBeNull()
+    const user = await send('hi')
+    const banner = await screen.findByTestId('fallback-banner')
+    expect(banner).toHaveTextContent('routed by fallback rules')
+    await user.click(screen.getByRole('button', { name: /route this session normally again/ }))
+    expect(screen.queryByTestId('fallback-banner')).toBeNull()
+  })
+
+  it('copy last response copies the newest [response] body', async () => {
+    setup()
+    const user = userEvent.setup()
+    const writeText = vi.fn(async () => {})
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    render(<ChatPage />)
+    const copy = screen.getByTestId('copy-last-response')
+    expect(copy).toBeDisabled()
+    await user.type(prompt(), 'hi{Enter}')
+    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
+    act(() => FakeEventSource.instances[0].emit('reply.final', { text: 'first', meta: {} }))
+    act(() => FakeEventSource.instances[0].emit('reply.final', { text: 'second', meta: { response: 'second', info: 'f' } }))
+    expect(copy).toBeEnabled()
+    await user.click(copy)
+    expect(writeText).toHaveBeenCalledWith('second')
+    expect(copy).toHaveTextContent('copied')
+  })
+
+  it('auto-scrolls the log to the bottom on new blocks', async () => {
+    setup()
+    render(<ChatPage />)
+    const log = screen.getByRole('log')
+    Object.defineProperty(log, 'scrollHeight', { value: 1234, configurable: true })
+    await send('hi')
+    await waitFor(() => expect(log.scrollTop).toBe(1234))
+  })
+
+  it('the prompt is read-only while a /session replay runs', async () => {
+    let release: () => void = () => {}
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url === '/api/chat') {
+          return Response.json({
+            command: 'session',
+            ok: true,
+            text: 'resumed session BBBBBBBB',
+            session_id: 'BBBBBBBB',
+            new_session: false,
+            data: {},
+          })
+        }
+        if (url.startsWith('/api/session/')) {
+          await new Promise<void>((r) => {
+            release = r
+          })
+          return Response.json({ events: [] })
+        }
+        if (url === '/api/sessions') return Response.json(SESSIONS)
+        return Response.json(OVERVIEW_WITH_AGENTS)
+      }),
+    )
+    render(<ChatPage />)
+    await send('/session BBBBBBBB')
+    await waitFor(() => expect(prompt()).toHaveAttribute('readonly'))
+    await act(async () => release())
+    await waitFor(() => expect(prompt()).not.toHaveAttribute('readonly'))
+  })
+
+  it('refreshes the sessions panel when the pinned session changes state', async () => {
+    const fetchFn = setup()
+    render(<ChatPage />)
+    const sessionCalls = () => fetchFn.mock.calls.filter(([u]) => u === '/api/sessions').length
+    await send('hi')
+    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
+    const before = sessionCalls()
+    act(() => FakeEventSource.instances[0].emit('session.status', { new: 'idle' }))
+    await waitFor(() => expect(sessionCalls()).toBe(before + 1))
+  })
+
+  it('has the chat column and the sessions panel side by side', () => {
+    setup()
+    render(<ChatPage />)
+    const column = screen.getByTestId('chat-column')
+    expect(column.className).toContain('flex-1')
+    expect(column.className).toContain('min-w-0')
+    expect(screen.getByTestId('sessions-panel')).toBeInTheDocument()
+    expect(screen.getByTestId('chat-page')).toContainElement(column)
+  })
+})

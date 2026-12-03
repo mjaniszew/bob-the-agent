@@ -91,6 +91,16 @@
     --status-ok: #15803d;
     --status-warn: #b45309;
     --status-error: #b91c1c;
+    /* chat block tags: distinct grays (colour only for errors) */
+    --chat-ts: #a1a1aa;
+    --chat-user: #09090b;
+    --chat-router: #71717a;
+    --chat-response: #27272a;
+    --chat-info: #52525b;
+    --chat-info-bg: #f4f4f5;
+    --chat-tool: #8b8b93;
+    --chat-harness: #5f5f68;
+    --chat-rule: #f0f0f2;
 }
 
 .dark {
@@ -130,6 +140,15 @@
     --status-ok: #7cbf95;
     --status-warn: #d9a464;
     --status-error: #e08585;
+    --chat-ts: #6f727a;
+    --chat-user: #f0f1f3;
+    --chat-router: #8b8e96;
+    --chat-response: #d6d7db;
+    --chat-info: #b0b3ba;
+    --chat-info-bg: #25272c;
+    --chat-tool: #7a7d85;
+    --chat-harness: #a8abb2;
+    --chat-rule: #2a2c31;
 }
 
 @layer base {
@@ -142,4 +161,24 @@
   html {
     @apply font-sans;
     }
+}
+
+/* Chat typed blocks (task 28 D6; ported from the htmx page). */
+@layer components {
+  .chat-log .msg { padding: 2px 0 4px; border-bottom: 1px solid var(--chat-rule); }
+  .chat-log .msg .ts { color: var(--chat-ts); font-size: 11px; margin-right: 2px; }
+  .chat-log .msg .tag { font-weight: 600; margin-right: 2px; }
+  .chat-log .msg .body { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .chat-log .msg pre.body { display: block; margin: 2px 0 0; font: inherit; font-size: 12px; }
+  .chat-log .msg-user .tag, .chat-log .msg-user .body { color: var(--chat-user); }
+  .chat-log .msg-router .tag, .chat-log .msg-router .body { color: var(--chat-router); }
+  .chat-log .msg-response .tag { color: var(--chat-response); }
+  .chat-log .msg-response .body { color: var(--chat-response); }
+  .chat-log .msg-info { background: var(--chat-info-bg); border-left: 3px solid var(--chat-router); padding-left: 6px; }
+  .chat-log .msg-info .tag, .chat-log .msg-info .body { color: var(--chat-info); }
+  .chat-log .msg-tool .tag, .chat-log .msg-tool .body { color: var(--chat-tool); font-size: 12px; }
+  .chat-log .msg-status .tag, .chat-log .msg-status .body { color: var(--chat-harness); font-style: italic; }
+  .chat-log .msg-streaming { color: var(--chat-tool); font-style: italic; }
+  .chat-log .msg-harness .tag, .chat-log .msg-harness .body { color: var(--chat-harness); }
+  .chat-log .msg-error .tag, .chat-log .msg-error .body { color: var(--status-error); }
 }

@@ -91,6 +91,7 @@ def test_continue_dialog_cancel_and_continue(page, ui_server, seeded_sessions) -
 
     row.click()
     dialog.wait_for()
+    page.wait_for_timeout(400)  # let the open animation finish
     shot(page, "sessions-dialog")
     page.click("[data-testid=continue-confirm]")
     page.wait_for_selector(f"{LOG} .msg-response")

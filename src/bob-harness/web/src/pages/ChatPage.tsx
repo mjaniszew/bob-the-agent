@@ -1,8 +1,123 @@
-/** Chat page — placeholder; filled in by a later task-28 chunk. */
+import { Copy } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { ChatBanner } from '@/chat/ChatBanner'
+import { ChatLog } from '@/chat/ChatLog'
+import { PromptInput } from '@/chat/PromptInput'
+import { type SessionRow, SessionsPanel } from '@/chat/SessionsPanel'
+import { StatusLine } from '@/chat/StatusLine'
+import { type InputIO, useChatSession } from '@/chat/useChatSession'
+import { apiGet } from '@/lib/api'
+import type { Overview } from '@/lib/overview'
+import { usePolling } from '@/lib/usePolling'
+
+const fetchSessions = () => apiGet<SessionRow[]>('/api/sessions')
+const fetchOverview = () => apiGet<Overview>('/api/overview')
+
+/**
+ * Chat = a web CLI (task 28 D6): a monospace terminal column that fills all
+ * free space (welcome banner while empty, typed blocks, status line, `❯`
+ * prompt) next to the collapsible sessions panel (D7).
+ */
 export function ChatPage() {
+  const chat = useChatSession()
+  const { state } = chat
+  const sessions = usePolling(fetchSessions, 5_000)
+  const overview = usePolling(fetchOverview, 30_000)
+  const logRef = useRef<HTMLDivElement>(null)
+  const [copied, setCopied] = useState(false)
+  const refreshSessions = sessions.refresh
+
+  // Auto-scroll to the newest block.
+  useEffect(() => {
+    const log = logRef.current
+    if (log) log.scrollTop = log.scrollHeight
+  }, [state.blocks])
+
+  // A new session / state change shows up in the panel without waiting for the poll.
+  useEffect(() => {
+    if (state.sessionId) void refreshSessions()
+  }, [state.sessionId, state.sessionState, refreshSessions])
+
+  const lastResponse = [...state.blocks].reverse().find((b) => b.type === 'response')
+
+  const copyLast = useCallback(async () => {
+    if (!lastResponse) return
+    try {
+      await navigator.clipboard.writeText(lastResponse.body)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1500)
+    } catch {
+      setCopied(false)
+    }
+  }, [lastResponse])
+
+  const onSend = useCallback(
+    (text: string, input: InputIO) => {
+      void chat.send(text, input)
+    },
+    [chat],
+  )
+
   return (
-    <div data-testid="chat-page" className="p-6 text-sm text-muted-foreground">
-      Chat — coming soon.
+    <div data-testid="chat-page" className="flex h-full min-h-0">
+      <div
+        data-testid="chat-column"
+        className="relative flex h-full min-w-0 flex-1 flex-col gap-2 px-5 pt-4 pb-3 font-mono"
+      >
+        {state.fallbackBanner && (
+          <div
+            data-testid="fallback-banner"
+            role="status"
+            className="flex items-center gap-3 rounded-sm border border-status-warn/60 px-3 py-1.5 text-xs text-status-warn"
+          >
+            <span className="flex-1">routed by fallback rules</span>
+            <button
+              type="button"
+              data-testid="fallback-reset"
+              className="rounded-sm border border-current px-2 py-0.5 hover:bg-accent"
+              onClick={chat.dismissBanner}
+            >
+              route this session normally again
+            </button>
+          </div>
+        )}
+        <div
+          id="chat-log"
+          ref={logRef}
+          role="log"
+          aria-live="polite"
+          className="chat-log min-h-0 flex-1 overflow-y-auto font-mono text-[13px] leading-relaxed"
+        >
+          {state.blocks.length === 0 && (
+            <ChatBanner overview={overview.data} sessionId={state.sessionId} />
+          )}
+          <ChatLog blocks={state.blocks} />
+        </div>
+        <StatusLine state={state} sessions={sessions.data?.length} />
+        <div className="flex items-center gap-3">
+          <div className="min-w-0 flex-1">
+            <PromptInput readOnly={state.replaying} onSend={onSend} />
+          </div>
+          <button
+            type="button"
+            data-testid="copy-last-response"
+            disabled={!lastResponse}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-sm border px-2 py-1 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40"
+            onClick={() => void copyLast()}
+          >
+            <Copy className="size-3" />
+            {copied ? 'copied' : 'copy last response'}
+          </button>
+        </div>
+      </div>
+      <SessionsPanel
+        rows={sessions.data}
+        error={sessions.error}
+        currentId={state.sessionId}
+        onRefresh={() => void sessions.refresh()}
+        onNewChat={() => void chat.newChat()}
+        onContinue={(id) => void chat.continueSession(id)}
+      />
     </div>
   )
 }
