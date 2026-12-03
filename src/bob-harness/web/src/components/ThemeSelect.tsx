@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { SunMoon } from 'lucide-react'
 import { cn } from 'cn'
 import { getThemeMode, setThemeMode, type ThemeMode } from '@/lib/theme'
@@ -8,6 +8,13 @@ const LABELS: Record<ThemeMode, string> = { system: 'System', light: 'Light', da
 /** Dark / light / system switch over the cookie-backed head script. */
 export function ThemeSelect({ className }: { className?: string }) {
   const [mode, setMode] = useState<ThemeMode>(getThemeMode)
+  // bfcache restore / another tab may have changed the cookie: the head
+  // script re-reads it on pageshow; follow it here too.
+  useEffect(() => {
+    const sync = () => setMode(getThemeMode())
+    window.addEventListener('pageshow', sync)
+    return () => window.removeEventListener('pageshow', sync)
+  }, [])
   return (
     <label className={cn('flex items-center gap-2 text-xs', className)}>
       <SunMoon aria-hidden className="size-4 shrink-0" />

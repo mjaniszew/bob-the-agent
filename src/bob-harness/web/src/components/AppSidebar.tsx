@@ -12,8 +12,10 @@ import {
   SidebarMenuItem,
   SidebarSeparator,
   SidebarTrigger,
+  useSidebar,
 } from '@/components/ui/sidebar'
 import { ThemeSelect } from '@/components/ThemeSelect'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { apiPost } from '@/lib/api'
 import { NAV_ITEMS, navItemFor } from '@/lib/nav'
 import type { Overview } from '@/lib/overview'
@@ -50,6 +52,7 @@ function GatewayStatus({ overview, error }: { overview?: Overview; error?: Error
 export function AppSidebar({ overview, overviewError }: AppSidebarProps) {
   const { pathname } = useLocation()
   const active = navItemFor(pathname)
+  const { state, isMobile } = useSidebar()
 
   return (
     <Sidebar collapsible="icon" data-testid="sidebar">
@@ -130,16 +133,22 @@ export function AppSidebar({ overview, overviewError }: AppSidebarProps) {
             </div>
             <div className="text-[11px] text-muted-foreground">via password</div>
           </div>
-          <button
-            type="button"
-            data-testid="logout"
-            aria-label="Log out"
-            title="Log out"
-            onClick={() => void logout()}
-            className="grid size-7 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none"
-          >
-            <LogOut className="size-4" aria-hidden />
-          </button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                data-testid="logout"
+                aria-label="Log out"
+                onClick={() => void logout()}
+                className="grid size-7 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none"
+              >
+                <LogOut className="size-4" aria-hidden />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="right" align="center" hidden={state !== 'collapsed' || isMobile}>
+              Log out
+            </TooltipContent>
+          </Tooltip>
         </div>
         <div
           className={cn(

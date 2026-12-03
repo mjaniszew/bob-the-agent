@@ -29,6 +29,15 @@ export interface ApiOptions {
   signal?: AbortSignal
 }
 
+// One redirect per page: parallel polls that all get 401 must not call
+// location.assign('/login') repeatedly.
+let redirecting = false
+
+/** Test hook: forget a previous redirect. */
+export function resetRedirectForTests(): void {
+  redirecting = false
+}
+
 async function errorDetail(response: Response): Promise<string> {
   const text = await response.text().catch(() => '')
   if (text) {
@@ -49,7 +58,10 @@ async function request<T>(url: string, init: RequestInit, options: ApiOptions = 
   if (!response.ok) {
     const detail = await errorDetail(response)
     if (response.status === 401) {
-      if (options.redirectOn401 !== false) location.assign('/login')
+      if (options.redirectOn401 !== false && !redirecting) {
+        redirecting = true
+        location.assign('/login')
+      }
       throw new UnauthorizedError(detail)
     }
     throw new ApiError(response.status, detail)

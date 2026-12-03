@@ -128,7 +128,60 @@ describe('AppLayout', () => {
     const call = fetchMock.mock.calls.find(([url]) => url === '/api/logout')!
     expect(call[1]!.method).toBe('POST')
     expect(new Headers(call[1]!.headers).get('Content-Type')).toBe('application/json')
+    expect(call[1]!.body).toBe('{}')
     await waitFor(() => expect(assign).toHaveBeenCalledWith('/login'))
+  })
+
+  it('toggling never writes a sidebar_state cookie (prefs live in localStorage)', async () => {
+    renderAt('/')
+    await userEvent.click(screen.getByTestId('sidebar-toggle'))
+    await userEvent.click(screen.getByTestId('sidebar-toggle'))
+    expect(document.cookie).not.toContain('sidebar_state')
+    await screen.findByText('Running')
+  })
+
+  it('the toggle reports aria-expanded', async () => {
+    renderAt('/')
+    const toggle = screen.getByTestId('sidebar-toggle')
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    await userEvent.click(toggle)
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    await screen.findByText('Running')
+  })
+
+  it('Ctrl/Cmd+B toggles, but not while typing in a field', async () => {
+    renderAt('/')
+    const sidebar = () => document.querySelector('[data-slot=sidebar]')!
+    await userEvent.keyboard('{Control>}b{/Control}')
+    expect(sidebar()).toHaveAttribute('data-state', 'collapsed')
+    await userEvent.keyboard('{Meta>}b{/Meta}')
+    expect(sidebar()).toHaveAttribute('data-state', 'expanded')
+    for (const make of [
+      () => document.createElement('input'),
+      () => document.createElement('textarea'),
+      () => {
+        const div = document.createElement('div')
+        div.setAttribute('contenteditable', 'true') // jsdom lacks the contentEditable IDL property
+        div.tabIndex = 0
+        return div
+      },
+    ]) {
+      const field = make()
+      document.body.appendChild(field)
+      field.focus()
+      await userEvent.keyboard('{Control>}b{/Control}')
+      expect(sidebar()).toHaveAttribute('data-state', 'expanded')
+      field.remove()
+    }
+    await screen.findByText('Running')
+  })
+
+  it('collapsed logout button shows a tooltip on hover', async () => {
+    localStorage.setItem('bob.sidebar', 'false')
+    renderAt('/')
+    await userEvent.hover(screen.getByTestId('logout'))
+    const tip = await screen.findByRole('tooltip')
+    expect(tip).toHaveTextContent('Log out')
   })
 
   it('brand shows BOB / HARNESS', async () => {

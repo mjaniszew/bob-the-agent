@@ -24,8 +24,6 @@ import {
 } from "@/components/ui/tooltip"
 import { PanelLeftIcon } from "lucide-react"
 
-const SIDEBAR_COOKIE_NAME = "sidebar_state"
-const SIDEBAR_COOKIE_MAX_AGE = 60 * 60 * 24 * 7
 const SIDEBAR_WIDTH = "16rem"
 const SIDEBAR_WIDTH_MOBILE = "18rem"
 const SIDEBAR_WIDTH_ICON = "3rem"
@@ -80,9 +78,8 @@ function SidebarProvider({
       } else {
         _setOpen(openState)
       }
-
-      // This sets the cookie to keep the sidebar state.
-      document.cookie = `${SIDEBAR_COOKIE_NAME}=${openState}; path=/; max-age=${SIDEBAR_COOKIE_MAX_AGE}`
+      // bob-harness: no sidebar_state cookie — the open state is persisted
+      // by the caller in localStorage (task 28 D7).
     },
     [setOpenProp, open]
   )
@@ -95,6 +92,15 @@ function SidebarProvider({
   // Adds a keyboard shortcut to toggle the sidebar.
   React.useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      // bob-harness: never steal Ctrl/Cmd+B while the user is typing.
+      const target = event.target as HTMLElement | null
+      if (
+        target &&
+        (target.closest?.("input, textarea, select, [contenteditable]:not([contenteditable=false])") ||
+          target.isContentEditable)
+      ) {
+        return
+      }
       if (
         event.key === SIDEBAR_KEYBOARD_SHORTCUT &&
         (event.metaKey || event.ctrlKey)
@@ -255,10 +261,11 @@ function SidebarTrigger({
   onClick,
   ...props
 }: React.ComponentProps<typeof Button>) {
-  const { toggleSidebar } = useSidebar()
+  const { toggleSidebar, open } = useSidebar()
 
   return (
     <Button
+      aria-expanded={open}
       data-sidebar="trigger"
       data-slot="sidebar-trigger"
       variant="ghost"

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, UnauthorizedError, apiGet, apiPost } from './api'
+import { ApiError, UnauthorizedError, apiGet, apiPost, resetRedirectForTests } from './api'
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -13,6 +13,7 @@ describe('api client', () => {
   beforeEach(() => {
     assign = vi.fn()
     vi.stubGlobal('location', { ...window.location, assign })
+    resetRedirectForTests()
   })
   afterEach(() => {
     vi.unstubAllGlobals()
@@ -33,6 +34,13 @@ describe('api client', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(401, { detail: 'nope' })))
     await expect(apiGet('/api/x')).rejects.toBeInstanceOf(UnauthorizedError)
     expect(assign).toHaveBeenCalledWith('/login')
+  })
+
+  it('repeated 401s redirect only once', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => jsonResponse(401, { detail: 'x' })))
+    await Promise.allSettled([apiGet('/api/a'), apiGet('/api/b'), apiGet('/api/c')])
+    await apiGet('/api/d').catch(() => undefined)
+    expect(assign).toHaveBeenCalledTimes(1)
   })
 
   it('401 can skip the redirect (login form)', async () => {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { act, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ThemeSelect } from './ThemeSelect'
 
@@ -24,5 +24,17 @@ describe('ThemeSelect', () => {
     await userEvent.selectOptions(screen.getByTestId('theme-select'), 'light')
     expect(set).toHaveBeenCalledWith('light')
     expect((screen.getByTestId('theme-select') as HTMLSelectElement).value).toBe('light')
+  })
+
+  it('re-syncs from the theme mode on pageshow', () => {
+    let mode = 'light'
+    window.bobTheme = { mode: () => mode, set: vi.fn() }
+    render(<ThemeSelect />)
+    expect((screen.getByTestId('theme-select') as HTMLSelectElement).value).toBe('light')
+    mode = 'dark'
+    act(() => {
+      window.dispatchEvent(new Event('pageshow'))
+    })
+    expect((screen.getByTestId('theme-select') as HTMLSelectElement).value).toBe('dark')
   })
 })
