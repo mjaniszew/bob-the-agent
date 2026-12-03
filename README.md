@@ -120,7 +120,9 @@ See [Discord Setup](docs/DISCORD_SETUP.md) for detailed instructions.
 
 Open `http://127.0.0.1:8181` — you are sent to the login page; sign in with `BOB_HARNESS_UI_USERNAME` / `BOB_HARNESS_UI_PASSWORD`. A 30-day session cookie keeps you signed in; **log out** in the header ends the session. Then type a message. The input field clears on every send and your message is echoed in the chat log as `[you] ...`. If a send fails, the text is put back so nothing is lost.
 
-Every chat entry is a block with an `HH:MM:SS` timestamp, a type tag and a color:
+**Theme:** the selector next to **log out** switches the colours between **system** (the default; follows your OS light/dark setting, live), **light** and **dark** (dark-gray background, soft off-white text, toned colours). The choice is stored per browser in the `bob_harness_theme` cookie for 1 year, survives reloads and logout, and the login page follows it too.
+
+Every chat entry is a block with an `HH:MM:SS` timestamp, a type tag and a color (light theme shown; the dark theme uses lighter tones of the same hues):
 
 | Tag | Meaning | Color |
 |-----|---------|-------|

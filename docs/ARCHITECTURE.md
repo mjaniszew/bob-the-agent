@@ -23,6 +23,7 @@ The system runs as a single container managed by Docker Compose. The orchestrato
 │  │  Python bob-harness (the orchestrator; task 22 replaces the old │         │
 │  │  gateway; replaces the old "main"-profile orchestration):  │         │
 │  │  ├─ gateway (:8181, htmx UI, login page + X-API-Key auth)   │         │
+│  │  │   └─ UI theme switch (system/light/dark, cookie)          │         │
 │  │  ├─ pydantic-AI router brain (hermes vs opencode + profile)  │        │
 │  │  ├─ Discord bot (single identity, bob-harness-owned)            │         │
 │  │  └─ taskloop + scheduler (inbox queue, cron jobs)           │         │
@@ -105,6 +106,7 @@ The hermes one-shot CLI appends a session footer (and may print progress lines) 
 - The same `meta` is persisted in `agent_final` transcript events, for web and Discord runs alike.
 - `GET /api/session/{id}` enriches older transcripts that lack the split, read-side, with the same function.
 - The web UI renders `response` / `info` / `activity` as separate typed blocks (an empty reply shows `[response] (empty reply)`); `/session` history text (`commands/builtin.py`, Discord and terminal) shows only the response part and skips empty replies.
+- Web UI theme (task 27): `bob_harness/gateway/theme.py` owns the colours of the gateway page and the login page as CSS custom properties (`:root` = light, unchanged pre-task-27 colours; `:root[data-theme="dark"]` = dark palette, plus `color-scheme`). A synchronous inline `<head>` script runs before first paint (no flash), reads the `bob_harness_theme` cookie (`system|light|dark`, anything else = `system`), resolves `system` via `prefers-color-scheme` (re-resolved live on OS change) and sets `<html data-theme data-theme-mode>`; the header `<select id="theme-select">` calls `window.bobTheme.set`. Purely client-side: no route, the server never reads the cookie.
 - The web route line and the fallback notice come from the `POST /api/chat` answer (htmx fragment `data-fallback`, JSON `fallback`), not from the SSE stream; a web `/session` switch clears the chat log and replays only the target session.
 
 ### Services
