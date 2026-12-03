@@ -72,7 +72,7 @@ from bob_harness.adapters.base import RunSpec, build_child_env, kill_process_gro
 from bob_harness.bus import Bus
 from bob_harness.errors import SessionFSMError
 from bob_harness.router import lookup_agent_ref, resolve_run_profile
-from bob_harness.persist import JsonlWriter
+from bob_harness.persist import JsonlWriter, read_jsonl
 from bob_harness.tasks import DEFAULT_MAX_DESC_CHARS, TaskStore
 
 __all__ = ["SCHEDULER_LEDGER_FILENAME", "SchedulerEngine", "SchedulerError", "validate_job_spec"]
@@ -104,6 +104,10 @@ CRON_SHORTHANDS: dict[str, str] = {
 _AT_RELATIVE_PATTERN = re.compile(r"\+[0-9]+(\.[0-9]+)?s")
 
 SCHEDULER_LEDGER_FILENAME = Path("state") / "scheduler_runs_ledger.jsonl"
+
+# job_detail(): ledger rows shown per job, and the prompt/description cap.
+_DETAIL_RUNS = 10
+_DETAIL_TEXT_CAP = 300
 
 
 def _now_utc(clock: Any | None = None) -> datetime:
@@ -678,6 +682,81 @@ class SchedulerEngine:
             }
             for job_id, record in sorted(self._jobs.items())
         ]
+
+    def job_detail(self, job_id: str) -> dict:
+        """One job's detail view for the web dashboard (``GET
+        /api/schedule/{id}``); unknown ids raise ``KeyError``.
+
+        Unlike :meth:`list_jobs` this exposes the schedule expression
+        (``expr`` / ``seconds`` / ``at``), the next run time (ISO, ``None``
+        while the job is pending or has no further fire), a payload SUMMARY
+        and the last ``_DETAIL_RUNS`` ledger rows for this job as ``{ts,
+        outcome}`` only (never ``detail``/``channel``). Payload summaries:
+        spawn_agent -> agent + ``prompt[:300]``; drop_task ->
+        ``description[:300]``; run_script -> ``argv[0]`` basename + argument
+        COUNT + ``timeout_s`` — script arguments may carry secrets, so they
+        never leave the process.
+        """
+        record = self._jobs[job_id]
+        schedule = record.get("schedule") or {}
+        stype = schedule.get("type")
+        shown: dict = {"type": stype}
+        if stype == "cron":
+            shown["expr"] = schedule.get("expr")
+        elif stype == "interval":
+            shown["seconds"] = schedule.get("seconds")
+        elif stype == "at":
+            shown["at"] = schedule.get("iso")
+
+        # A pending APScheduler job (scheduler not started) has no
+        # next_run_time attribute; a finished one-shot has None.
+        job = self._sched.get_job(job_id) if self._sched is not None else None
+        next_run_time = getattr(job, "next_run_time", None)
+        next_run = next_run_time.isoformat() if isinstance(next_run_time, datetime) else None
+
+        kind = record.get("kind")
+        if kind == "spawn_agent":
+            prompt = record.get("prompt")
+            payload: dict = {
+                "agent": record.get("agent"),
+                "prompt": prompt[:_DETAIL_TEXT_CAP] if isinstance(prompt, str) else None,
+            }
+        elif kind == "drop_task":
+            description = record.get("description")
+            payload = {
+                "description": description[:_DETAIL_TEXT_CAP]
+                if isinstance(description, str)
+                else None
+            }
+        elif kind == "run_script":
+            argv = record.get("argv") or []
+            payload = {
+                "script": Path(str(argv[0])).name if argv else None,
+                "args": max(len(argv) - 1, 0),
+                "timeout_s": record.get("timeout_s"),
+            }
+        else:  # pragma: no cover — validate_job_spec keeps kinds closed
+            payload = {}
+
+        try:
+            ledger = read_jsonl(self._ledger_path)
+        except (OSError, ValueError):
+            ledger = []
+        runs = [
+            {"ts": row.get("ts"), "outcome": row.get("outcome")}
+            for row in ledger
+            if row.get("job_id") == job_id
+        ][-_DETAIL_RUNS:]
+
+        return {
+            "id": record["id"],
+            "kind": kind,
+            "created_ts": record.get("created_ts"),
+            "schedule": shown,
+            "next_run": next_run,
+            "payload": payload,
+            "runs": runs,
+        }
 
     # ------------------------------------------------------------------
     # Dispatch (the ONLY callable registered with APScheduler)

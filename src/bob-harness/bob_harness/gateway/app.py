@@ -1094,11 +1094,31 @@ def create_app(
     async def list_schedule() -> Response:
         """R11 safe job listing: ``{"jobs": [id, kind, created_ts,
         schedule.type]}`` — the engine projection ONLY (never cron exprs,
-        payloads, trigger internals or raw records). 503 when the scheduler
-        is not wired."""
+        payloads, trigger internals or raw records). The per-job detail
+        route ``GET /api/schedule/{job_id}`` (task 28) deliberately shows
+        more: the schedule expression, next run, a payload summary and the
+        last runs (``{ts, outcome}``) — never script arguments. 503 when the
+        scheduler is not wired."""
         if scheduler_ is None:
             raise HTTPException(status_code=503, detail="scheduler not wired")
         return JSONResponse({"jobs": scheduler_.list_jobs()})
+
+    @app.get("/api/schedule/{job_id}", dependencies=[Depends(require_auth)])
+    async def schedule_detail(job_id: str) -> Response:
+        """Task 28 job detail (``SchedulerEngine.job_detail``): schedule
+        expression, next run, payload summary (run_script: script basename +
+        argument count only) and the last 10 runs as ``{ts, outcome}``. The
+        GENERIC id guard (config-seeded ids such as ``daily-report`` are not
+        base32); guard misses and unknown ids are 404; 503 when not wired."""
+        if scheduler_ is None:
+            raise HTTPException(status_code=503, detail="scheduler not wired")
+        if _ID_GUARD.fullmatch(job_id) is None:
+            raise _not_found()
+        try:
+            detail = scheduler_.job_detail(job_id)
+        except KeyError as exc:
+            raise _not_found("unknown job id") from exc
+        return JSONResponse(detail)
 
     @app.post("/api/schedule", dependencies=[Depends(require_auth)])
     @limiter.limit(lambda: f"{cfg.rate_limit.per_minute}/minute")
