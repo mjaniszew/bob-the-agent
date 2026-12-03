@@ -1,0 +1,343 @@
+/**
+ * Pure chat-log state machine (task 28 D6): a port of the typed-block logic
+ * of the removed htmx page (gateway/ui.py renderMsg / renderFinal /
+ * renderRoute / replayEvent / retireStreaming). No DOM, no fetch.
+ *
+ * - The route line is single-sourced from the `POST /api/chat` answer and
+ *   goes right after its turn's `[you]` block (SSE blocks may already be
+ *   showing); the SSE `router` chunk is ignored.
+ * - A fallback answer shows the banner and ONE `[harness] routed by fallback
+ *   rules` block right after the route line; an SSE `system` chunk only
+ *   (re)shows the banner.
+ * - Agent text feeds ONE transient `[…]` streaming block that the final
+ *   replaces; a leftover one is retired (non-empty → `[harness]` "stream
+ *   interrupted" notice, empty → removed) when a new turn starts or the
+ *   stream is replaced.
+ * - A successful `/session` switch clears the log, shows the command's first
+ *   line and replays the history right after it (`replayLoaded`); live
+ *   blocks that arrived meanwhile stay after the history.
+ */
+
+export type BlockType =
+  | 'user'
+  | 'router'
+  | 'response'
+  | 'info'
+  | 'tool'
+  | 'status'
+  | 'harness'
+  | 'error'
+  | 'streaming'
+
+export interface Block {
+  id: number
+  type: BlockType
+  tag: string
+  body: string
+  /** ISO time (browser arrival time live, transcript `ts` on replay). */
+  ts: string
+}
+
+export type StreamStatus = 'off' | 'connecting' | 'live' | 'alive' | 'interrupted' | 'closed'
+
+export interface ChatState {
+  blocks: Block[]
+  sessionId: string | null
+  streamStatus: StreamStatus
+  sessionState: string | null
+  fallbackBanner: boolean
+  replaying: boolean
+  /** The live turn's `[you]` block: its route line goes right after it. */
+  pendingUserId: number | null
+  /** The `/session` header the history replay is inserted after. */
+  replayAnchorId: number | null
+  nextId: number
+}
+
+export interface StreamPayload {
+  text?: string | null
+  source?: string | null
+  meta?: Record<string, unknown> | null
+}
+
+export interface TranscriptEvent {
+  kind: string
+  ts?: string
+  data?: Record<string, unknown> | null
+}
+
+/** `POST /api/chat` JSON: a route answer or a harness command answer. */
+export type ChatAnswer = Record<string, unknown>
+
+export type ChatAction =
+  | { type: 'userSent'; text: string; ts?: string }
+  | { type: 'chatAnswered'; json: ChatAnswer; ts?: string }
+  | { type: 'chunk'; payload: StreamPayload; ts?: string }
+  | { type: 'final'; payload: StreamPayload; ts?: string }
+  | { type: 'sessionStatus'; state: string }
+  | { type: 'streamState'; status: StreamStatus }
+  | { type: 'replayStarted' }
+  | { type: 'replayLoaded'; events: TranscriptEvent[] }
+  | { type: 'replayFailed'; message: string; ts?: string }
+  | { type: 'requestFailed'; status: number | string; ts?: string }
+  | { type: 'reset' }
+  | { type: 'bannerDismissed' }
+
+export const STREAM_INTERRUPTED =
+  '(stream interrupted — reply not received; see /session history)'
+
+export const initialChatState: ChatState = {
+  blocks: [],
+  sessionId: null,
+  streamStatus: 'off',
+  sessionState: null,
+  fallbackBanner: false,
+  replaying: false,
+  pendingUserId: null,
+  replayAnchorId: null,
+  nextId: 1,
+}
+
+type Draft = Omit<Block, 'id'>
+
+const now = () => new Date().toISOString()
+
+function str(value: unknown): string {
+  return value === undefined || value === null ? '' : String(value)
+}
+
+/** Insert `draft` at `index` (end when null); returns the new state + id. */
+function insert(state: ChatState, draft: Draft, index: number | null = null): [ChatState, number] {
+  const block: Block = { ...draft, id: state.nextId }
+  const blocks = [...state.blocks]
+  blocks.splice(index === null ? blocks.length : index, 0, block)
+  return [{ ...state, blocks, nextId: state.nextId + 1 }, block.id]
+}
+
+function append(state: ChatState, draft: Draft): ChatState {
+  return insert(state, draft)[0]
+}
+
+function indexOf(state: ChatState, id: number | null): number {
+  return id === null ? -1 : state.blocks.findIndex((b) => b.id === id)
+}
+
+function retireStreaming(state: ChatState): ChatState {
+  const index = state.blocks.findIndex((b) => b.type === 'streaming')
+  if (index < 0) return state
+  const streaming = state.blocks[index]
+  const blocks = [...state.blocks]
+  if (streaming.body) {
+    blocks[index] = { ...streaming, type: 'harness', tag: '[harness]', body: STREAM_INTERRUPTED }
+  } else {
+    blocks.splice(index, 1)
+  }
+  return { ...state, blocks }
+}
+
+function statusBody(text: unknown): string {
+  const value = str(text)
+  return value.startsWith('[status] ') ? value.slice(9) : value
+}
+
+function pipelineTag(pipeline: unknown): string {
+  return pipeline ? ` [pipeline ${str(pipeline)}]` : ''
+}
+
+function routeDraft(route: Record<string, unknown>, ts: string): Draft {
+  return {
+    type: 'router',
+    tag: `[routed to ${str(route.agent) || '?'}]`,
+    body: str(route.task_title) + pipelineTag(route.pipeline),
+    ts,
+  }
+}
+
+/** An agent final: [tool] activity, then [response] and [info] (or [error]). */
+function finalDrafts(payload: StreamPayload, ts: string): Draft[] {
+  const meta = (payload.meta ?? {}) as Record<string, unknown>
+  if (meta.failed) return [{ type: 'error', tag: '[error]', body: str(payload.text), ts }]
+  const drafts: Draft[] = []
+  const activity = Array.isArray(meta.activity) ? meta.activity : []
+  for (const line of activity) drafts.push({ type: 'tool', tag: '[tool]', body: str(line), ts })
+  const response =
+    meta.response !== undefined && meta.response !== null ? str(meta.response) : str(payload.text)
+  const info = str(meta.info)
+  if (response) drafts.push({ type: 'response', tag: '[response]', body: response, ts })
+  else if (!info) drafts.push({ type: 'response', tag: '[response]', body: '(empty reply)', ts })
+  if (info) drafts.push({ type: 'info', tag: '[info]', body: info, ts })
+  return drafts
+}
+
+/** A transcript event in the live format, stamped with its recorded time. */
+function replayDrafts(event: TranscriptEvent): Draft[] {
+  const data = (event.data ?? {}) as Record<string, unknown>
+  const ts = str(event.ts) || now()
+  switch (event.kind) {
+    case 'user':
+      return [{ type: 'user', tag: '[you]', body: str(data.text), ts }]
+    case 'router':
+      return [routeDraft(data, ts)]
+    case 'agent_final':
+      return finalDrafts({ text: str(data.text), meta: data.meta as StreamPayload['meta'] }, ts)
+    case 'system':
+      return data.source === 'status'
+        ? [{ type: 'status', tag: '[status]', body: statusBody(data.note), ts }]
+        : []
+    default:
+      return []
+  }
+}
+
+/** Pin a (new) session: the previous stream's leftover block is retired. */
+function pin(state: ChatState, sessionId: string, sessionState: string | null): ChatState {
+  if (sessionId === state.sessionId) {
+    return sessionState ? { ...state, sessionState } : state
+  }
+  return {
+    ...retireStreaming(state),
+    sessionId,
+    sessionState,
+    streamStatus: 'connecting',
+  }
+}
+
+function answerCommand(state: ChatState, json: ChatAnswer, ts: string): ChatState {
+  const ok = json.ok === true
+  const text = str(json.text)
+  const target = typeof json.session_id === 'string' && json.session_id ? json.session_id : null
+  let next = state
+  if (ok && json.command === 'session' && target) {
+    // The log shows only the target session: cleared, the header, then the
+    // replayed history (replayLoaded) right after it.
+    const cleared: ChatState = { ...state, blocks: [], pendingUserId: null }
+    const [withHeader, headerId] = insert(cleared, {
+      type: 'harness',
+      tag: '[harness]',
+      body: text.split('\n')[0],
+      ts,
+    })
+    next = { ...withHeader, replaying: true, replayAnchorId: headerId }
+  } else {
+    next = append(state, {
+      type: ok ? 'harness' : 'error',
+      tag: ok ? '[harness]' : '[error]',
+      body: text,
+      ts,
+    })
+  }
+  if (json.new_session === true) {
+    return {
+      ...retireStreaming(next),
+      sessionId: null,
+      sessionState: null,
+      streamStatus: 'off',
+      pendingUserId: null,
+    }
+  }
+  if (target) {
+    const data = (json.data ?? {}) as Record<string, unknown>
+    return pin(next, target, typeof data.state === 'string' ? data.state : next.sessionState)
+  }
+  return next
+}
+
+function answerRoute(state: ChatState, json: ChatAnswer, ts: string): ChatState {
+  const route = (json.route ?? {}) as Record<string, unknown>
+  const after = indexOf(state, state.pendingUserId)
+  let [next, routeId] = insert(state, routeDraft(route, ts), after >= 0 ? after + 1 : null)
+  if (json.fallback === true) {
+    next = insert(
+      { ...next, fallbackBanner: true },
+      { type: 'harness', tag: '[harness]', body: 'routed by fallback rules', ts },
+      indexOf(next, routeId) + 1,
+    )[0]
+  }
+  next = { ...next, pendingUserId: null }
+  const sid = typeof json.session_id === 'string' && json.session_id ? json.session_id : null
+  return sid ? pin(next, sid, typeof json.state === 'string' ? json.state : null) : next
+}
+
+function onChunk(state: ChatState, payload: StreamPayload, ts: string): ChatState {
+  const live: ChatState = { ...state, streamStatus: 'live' }
+  const text = str(payload.text)
+  if (payload.source === 'status') {
+    return append(live, { type: 'status', tag: '[status]', body: statusBody(text), ts })
+  }
+  if (payload.source === 'system') return { ...live, fallbackBanner: true }
+  if (payload.source === 'router') return live
+  if (text.startsWith('[tool] ')) {
+    return append(live, { type: 'tool', tag: '[tool]', body: text.slice(7), ts })
+  }
+  const index = live.blocks.findIndex((b) => b.type === 'streaming')
+  if (index < 0) return append(live, { type: 'streaming', tag: '[…]', body: `${text}\n`, ts })
+  const blocks = [...live.blocks]
+  blocks[index] = { ...blocks[index], body: `${blocks[index].body}${text}\n` }
+  return { ...live, blocks }
+}
+
+function onFinal(state: ChatState, payload: StreamPayload, ts: string): ChatState {
+  let next: ChatState = { ...state, blocks: state.blocks.filter((b) => b.type !== 'streaming') }
+  for (const draft of finalDrafts(payload, ts)) next = append(next, draft)
+  return next
+}
+
+function onReplay(state: ChatState, events: TranscriptEvent[]): ChatState {
+  let next = state
+  let at = indexOf(state, state.replayAnchorId)
+  at = at < 0 ? 0 : at + 1
+  for (const event of events) {
+    for (const draft of replayDrafts(event)) {
+      next = insert(next, draft, at)[0]
+      at += 1
+    }
+  }
+  return { ...next, replaying: false, replayAnchorId: null }
+}
+
+export function chatReducer(state: ChatState, action: ChatAction): ChatState {
+  switch (action.type) {
+    case 'userSent': {
+      const base = action.text.startsWith('/') ? state : retireStreaming(state)
+      const [next, id] = insert(base, {
+        type: 'user',
+        tag: '[you]',
+        body: action.text,
+        ts: action.ts ?? now(),
+      })
+      return { ...next, pendingUserId: id }
+    }
+    case 'chatAnswered': {
+      const ts = action.ts ?? now()
+      return 'command' in action.json
+        ? answerCommand(state, action.json, ts)
+        : answerRoute(state, action.json, ts)
+    }
+    case 'chunk':
+      return onChunk(state, action.payload, action.ts ?? now())
+    case 'final':
+      return onFinal(state, action.payload, action.ts ?? now())
+    case 'sessionStatus':
+      return { ...state, sessionState: action.state }
+    case 'streamState':
+      return { ...state, streamStatus: action.status }
+    case 'replayStarted':
+      return { ...state, replaying: true }
+    case 'replayLoaded':
+      return onReplay(state, action.events)
+    case 'replayFailed':
+      return append(
+        { ...state, replaying: false, replayAnchorId: null },
+        { type: 'error', tag: '[error]', body: `history unavailable: ${action.message}`, ts: action.ts ?? now() },
+      )
+    case 'requestFailed':
+      return append(
+        { ...state, pendingUserId: null },
+        { type: 'error', tag: '[error]', body: `request failed: ${action.status}`, ts: action.ts ?? now() },
+      )
+    case 'reset':
+      return initialChatState
+    case 'bannerDismissed':
+      return { ...state, fallbackBanner: false }
+  }
+}
