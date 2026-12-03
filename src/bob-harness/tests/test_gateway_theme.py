@@ -1,0 +1,91 @@
+"""Task 27: web UI theme switch (system / light / dark, cookie-persisted)."""
+
+from __future__ import annotations
+
+import re
+
+from bob_harness.gateway.theme import (
+    THEME_COOKIE,
+    THEME_CSS,
+    THEME_HEAD_JS,
+    THEME_MODES,
+    THEME_SWITCH_HTML,
+)
+
+PALETTE_VARS = (
+    "--bg", "--fg", "--header-rule", "--border", "--pane-bg", "--muted", "--ts",
+    "--rule", "--router", "--response", "--info-bg", "--info-edge", "--info-fg",
+    "--tool", "--streaming", "--link", "--link-visited", "--error", "--harness",
+    "--banner-bg", "--banner-edge", "--banner-fg", "--notice-bg", "--notice-edge",
+    "--notice-fg", "--input-bg", "--input-fg",
+)
+
+# Today's light colours (pre-task-27 literals) — light must stay identical.
+LIGHT_VALUES = {
+    "--fg": "#1b1b1f", "--header-rule": "#333", "--border": "#bbb",
+    "--pane-bg": "#fafafa", "--muted": "#666", "--ts": "#888", "--rule": "#e5e7eb",
+    "--router": "#0b57a4", "--response": "#11693e", "--info-bg": "#f3f4f6",
+    "--info-edge": "#9ca3af", "--info-fg": "#555", "--tool": "#6b21a8",
+    "--streaming": "#888", "--error": "#b91c1c", "--harness": "#b45309",
+    "--banner-bg": "#fde68a", "--banner-edge": "#b45309",
+    "--notice-bg": "#fde68a", "--notice-edge": "#b45309",
+}
+
+
+def _block(css: str, selector: str) -> str:
+    start = css.index(selector + " {")
+    return css[start:css.index("}", start)]
+
+
+def _vars(block: str) -> dict[str, str]:
+    return {m.group(1): m.group(2).strip()
+            for m in re.finditer(r"(--[\w-]+)\s*:\s*([^;]+);", block)}
+
+
+def test_cookie_name_and_modes() -> None:
+    assert THEME_COOKIE == "bob_harness_theme"
+    assert THEME_MODES == ("system", "light", "dark")
+
+
+def test_css_blocks_and_color_scheme() -> None:
+    assert ":root {" in THEME_CSS
+    assert ':root[data-theme="dark"]' in THEME_CSS
+    assert "color-scheme: light" in _block(THEME_CSS, ":root")
+    assert "color-scheme: dark" in _block(THEME_CSS, ':root[data-theme="dark"]')
+
+
+def test_every_palette_var_in_both_blocks() -> None:
+    light = _vars(_block(THEME_CSS, ":root"))
+    dark = _vars(_block(THEME_CSS, ':root[data-theme="dark"]'))
+    for name in PALETTE_VARS:
+        assert name in light, f"light misses {name}"
+        assert name in dark, f"dark misses {name}"
+
+
+def test_light_values_unchanged() -> None:
+    light = _vars(_block(THEME_CSS, ":root"))
+    for name, value in LIGHT_VALUES.items():
+        assert light[name] == value, name
+
+
+def test_dark_is_not_pure_black_or_white() -> None:
+    dark = _vars(_block(THEME_CSS, ':root[data-theme="dark"]'))
+    assert dark["--bg"].lower() not in ("#000", "#000000")
+    assert dark["--fg"].lower() not in ("#fff", "#ffffff")
+
+
+def test_head_js_contract() -> None:
+    for needle in ("prefers-color-scheme: dark", "bob_harness_theme", "Max-Age=31536000",
+                   "SameSite=Lax", 'addEventListener("change"', "addListener",
+                   "window.bobTheme"):
+        assert needle in THEME_HEAD_JS, needle
+    for banned in ("localStorage", "sessionStorage", "innerHTML", "://"):
+        assert banned not in THEME_HEAD_JS, banned
+
+
+def test_switch_html() -> None:
+    assert 'id="theme-select"' in THEME_SWITCH_HTML
+    assert 'aria-label="colour theme"' in THEME_SWITCH_HTML
+    assert 'autocomplete="off"' in THEME_SWITCH_HTML
+    for mode in THEME_MODES:
+        assert f'<option value="{mode}">{mode}</option>' in THEME_SWITCH_HTML
