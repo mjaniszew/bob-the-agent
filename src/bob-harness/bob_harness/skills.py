@@ -39,7 +39,7 @@ import asyncio
 import logging
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +70,8 @@ _INDEX_HEADER = "# Skill index (generated)"
 
 # Longest skill description excerpt kept in an index entry.
 _INDEX_DESCRIPTION_CAP = 57
+# Description bound for the dashboard listing (list_skills).
+_LIST_DESCRIPTION_CAP = 500
 
 # Slug rule (breakdown section 5): lowercase, [^a-z0-9]+ -> "-", strip dashes.
 _SLUG_RE = re.compile(r"[^a-z0-9-]+")
@@ -188,31 +190,20 @@ class SkillsEngine:
         # harness ``Skills`` capability mount).
         self._root = skills_root(cfg)
 
-    # ------------------------------------------------------------------
-    # Level 1: the generated INDEX.md
-    # ------------------------------------------------------------------
-    def build_index(self) -> str:
-        """Scan ``<skills_dir>/*/SKILL.md`` (one level, folder-name order)
-        and regenerate ``INDEX.md``; return the generated index text.
+    def _iter_valid_skills(self) -> Iterator[tuple[Path, dict]]:
+        """Yield ``(folder, frontmatter)`` for every valid skill under the
+        root, one level deep, in folder-name order.
 
-        Each kept skill contributes one ``"- <slug>: <description[:57]>"``
-        entry (the slug is the folder name, i.e. exactly what
-        :meth:`get_skill_body` resolves) under the fixed header. A folder
-        without SKILL.md, with unparseable frontmatter, or missing
-        ``name``/``description`` is skipped with a logged warning (deterministic; never a crash). A
-        generated index longer than ``index_chars`` raises an HONEST
-        :class:`ValueError` naming the skill count and size — the list is
-        never truncated. The file is rewritten (atomic tmp + fsync +
-        ``os.replace`` + dir-fd fsync) ONLY when the on-disk bytes differ,
-        so repeated rebuilds are no-ops.
+        THE shared skip rules for :meth:`build_index` and :meth:`list_skills`:
+        a folder without SKILL.md, with unparseable frontmatter, or missing
+        ``name``/``description`` is skipped with a logged warning.
         """
-        folders: list[Path] = []
-        if self._root.is_dir():
-            folders = sorted(
-                (entry for entry in self._root.iterdir() if entry.is_dir()),
-                key=lambda entry: entry.name,
-            )
-        entries: list[str] = []
+        if not self._root.is_dir():
+            return
+        folders = sorted(
+            (entry for entry in self._root.iterdir() if entry.is_dir()),
+            key=lambda entry: entry.name,
+        )
         for folder in folders:
             skill_md = folder / "SKILL.md"
             try:
@@ -231,10 +222,49 @@ class SkillsEngine:
             if not isinstance(description, str):
                 _LOG.warning("skill '%s' skipped: frontmatter missing description", folder.name)
                 continue
-            # Entries carry the folder slug (what get_skill_body resolves), so a
-            # draft named "ship containers" lands as "- ship-containers: ..." —
-            # level-1 lines always map 1:1 onto a body lookup.
-            entries.append(f"- {folder.name}: {description[:_INDEX_DESCRIPTION_CAP]}")
+            yield folder, fields
+
+    def list_skills(self) -> list[dict]:
+        """Read-only listing for the web dashboard (``GET /api/skills``):
+        ``[{slug, name, description}]`` for every valid skill (same skip rules
+        as :meth:`build_index`, folder-name order). The description is NOT
+        cut to the index cap, only bounded at
+        ``_LIST_DESCRIPTION_CAP`` chars. Never writes ``INDEX.md``.
+        """
+        return [
+            {
+                "slug": folder.name,
+                "name": fields["name"].strip(),
+                "description": fields["description"][:_LIST_DESCRIPTION_CAP],
+            }
+            for folder, fields in self._iter_valid_skills()
+        ]
+
+    # ------------------------------------------------------------------
+    # Level 1: the generated INDEX.md
+    # ------------------------------------------------------------------
+    def build_index(self) -> str:
+        """Scan ``<skills_dir>/*/SKILL.md`` (one level, folder-name order)
+        and regenerate ``INDEX.md``; return the generated index text.
+
+        Each kept skill contributes one ``"- <slug>: <description[:57]>"``
+        entry (the slug is the folder name, i.e. exactly what
+        :meth:`get_skill_body` resolves) under the fixed header. A folder
+        without SKILL.md, with unparseable frontmatter, or missing
+        ``name``/``description`` is skipped with a logged warning (deterministic; never a crash). A
+        generated index longer than ``index_chars`` raises an HONEST
+        :class:`ValueError` naming the skill count and size — the list is
+        never truncated. The file is rewritten (atomic tmp + fsync +
+        ``os.replace`` + dir-fd fsync) ONLY when the on-disk bytes differ,
+        so repeated rebuilds are no-ops.
+        """
+        # Entries carry the folder slug (what get_skill_body resolves), so a
+        # draft named "ship containers" lands as "- ship-containers: ..." —
+        # level-1 lines always map 1:1 onto a body lookup.
+        entries = [
+            f"- {folder.name}: {fields['description'][:_INDEX_DESCRIPTION_CAP]}"
+            for folder, fields in self._iter_valid_skills()
+        ]
         content = "\n".join([_INDEX_HEADER, *entries]) + "\n"
         budget = int(self._cfg.memory.budgets.index_chars)
         if len(content) > budget:

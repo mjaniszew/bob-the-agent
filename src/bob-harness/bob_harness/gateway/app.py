@@ -1146,6 +1146,17 @@ def create_app(
         return JSONResponse({"ok": True, "job_id": job_id})
 
     # ------------------------------------------------------------------
+    # Skills listing (task 28 dashboard)
+    # ------------------------------------------------------------------
+    @app.get("/api/skills", dependencies=[Depends(require_auth)])
+    async def list_skills() -> Response:
+        """Read-only skill listing for the web dashboard: ``{"skills":
+        [{slug, name, description}], "count": n}``. Same skip rules as the
+        index build; never rebuilds or writes ``INDEX.md``."""
+        skills = SkillsEngine(cfg).list_skills()
+        return JSONResponse({"skills": skills, "count": len(skills)})
+
+    # ------------------------------------------------------------------
     # Handoff proxy
     # ------------------------------------------------------------------
     @app.post("/api/handoff", dependencies=[Depends(require_auth)])
