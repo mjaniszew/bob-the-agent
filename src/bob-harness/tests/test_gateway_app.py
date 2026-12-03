@@ -66,6 +66,7 @@ class _FakeScheduler:
         self.jobs: list[dict] = []
         self.added: list[dict] = []
         self.removed: list[str] = []
+        self.details: dict[str, dict] = {}
 
     def list_jobs(self) -> list[dict]:
         return sorted(self.jobs, key=lambda job: job["id"])
@@ -85,6 +86,10 @@ class _FakeScheduler:
         self.added.append(spec)
         return dict(row)
 
+    def job_detail(self, job_id: str) -> dict:
+        """``details[job_id]`` (``KeyError`` on unknown ids, mapped to 404)."""
+        return dict(self.details[job_id])
+
     async def remove_job(self, job_id: str) -> None:
         if job_id not in [job["id"] for job in self.jobs]:
             raise KeyError(job_id)
@@ -101,11 +106,13 @@ def make_app(
     rate_limit: RateLimitConfig | None = None,
     delay_s: float = 0.15,
     scheduler_: object | None = None,
+    taskloop_: object | None = None,
     spa_dir: Path | None = FAKE_SPA_DIR,
 ) -> tuple:
     """Fresh app per test: fake router model + a scripted adapter behind the
     R-3 seams (never a real provider/model call); ``scheduler_`` wires the
-    R11 schedule routes when given. ``spa_dir`` defaults to the committed
+    R11 schedule routes when given, ``taskloop_`` the task-answer route.
+    ``spa_dir`` defaults to the committed
     fake SPA bundle; ``None`` serves the real build dir."""
     if rate_limit is not None:
         cfg = cfg.model_copy(update={"rate_limit": rate_limit})
@@ -129,7 +136,7 @@ def make_app(
         adapters = {"opencode": adapter, "hermes": adapter}
     app = create_app(
         cfg, bus, manager, router_brain=brain, adapters=adapters, scheduler_=scheduler_,
-        spa_dir=spa_dir,
+        taskloop_=taskloop_, spa_dir=spa_dir,
     )
     return app, adapter, bus, manager
 
@@ -747,6 +754,27 @@ def test_schedule_get_lists_jobs(tmp_volume: Path, cfg: HarnessConfig) -> None:
         for job in jobs:
             # the safe projection rows ONLY: no schedule payloads, no raw specs
             assert set(job) == {"id", "kind", "created_ts"}
+
+
+def test_fake_scheduler_job_detail_via_route(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    """The e2e fixture seam: ``_FakeScheduler.details`` feeds the detail route."""
+    fake = _FakeScheduler()
+    fake.jobs = [{"id": "daily-report", "kind": "spawn_agent", "created_ts": "2026-11-13T00:00:00+00:00"}]
+    fake.details = {"daily-report": {"id": "daily-report", "schedule": {"type": "cron", "expr": "0 0 9 * * *"}}}
+    app, *_ = make_app(cfg, scheduler_=fake)
+    with TestClient(app) as client:
+        assert client.get("/api/schedule/daily-report", headers=HEADERS).json()["schedule"]["expr"] == "0 0 9 * * *"
+        assert client.get("/api/schedule/nope", headers=HEADERS).status_code == 404
+
+
+def test_make_app_taskloop_seam(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    """``make_app(taskloop_=...)`` wires ``POST /api/tasks/answer`` (no 503)."""
+    unwired, *_ = make_app(cfg)
+    wired, *_ = make_app(cfg, taskloop_=object())
+    with TestClient(unwired) as client:
+        assert client.post("/api/tasks/answer/AAAAAAAA", json={"text": "x"}, headers=HEADERS).status_code == 503
+    with TestClient(wired) as client:
+        assert client.post("/api/tasks/answer/AAAAAAAA", json={"text": "x"}, headers=HEADERS).status_code == 404
 
 
 def test_schedule_create_roundtrip(tmp_volume: Path, cfg: HarnessConfig) -> None:

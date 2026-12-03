@@ -1,10 +1,12 @@
-"""Browser (Playwright) fixtures for the gateway page.
+"""Browser (Playwright) fixtures for the React web dashboard (task 28).
 
 A real uvicorn server runs the gateway app in a background thread with the
 same R-3 seams as tests/test_gateway_app.py (fake router model + a scripted
-adapter) — zero network, zero secrets. The scripted hermes run replays the
-recorded live stdout (tests/fixtures/hermes-resume-probe.out shape) so the
-browser sees the real chunk/final/footer structure.
+adapter + a fake scheduler) — zero network, zero secrets. The gateway serves
+the REAL Vite build (``spa_dir=None``): run ``scripts/web.sh build`` first; a
+missing bundle FAILS the suite (never a silent skip). The scripted hermes run
+replays the recorded live stdout (tests/fixtures/hermes-resume-probe.out
+shape) so the browser sees the real chunk/final/footer structure.
 """
 from __future__ import annotations
 
@@ -25,8 +27,9 @@ except ImportError:  # pragma: no cover - dev dependency missing
 import uvicorn
 
 from bob_harness.adapters.base import StreamEvent
+from bob_harness.gateway.spa import SPA_DIR
 from tests.conftest import UI_PASSWORD, UI_USER
-from tests.test_gateway_app import API_KEY, make_app
+from tests.test_gateway_app import API_KEY, _FakeScheduler, make_app
 
 CHROMIUM = os.environ.get("BOB_UI_CHROMIUM", "/usr/bin/chromium")
 HERMES_REPLY = "Yo! 👋 What can I help you with — web search, browsing, document tasks, quick summaries? Just say the word."
@@ -50,6 +53,43 @@ def hermes_events() -> list[StreamEvent]:
         *[StreamEvent(kind="chunk", text=line) for line in lines],
         StreamEvent(kind="final", final_text="\n".join(lines), session_ref=HERMES_SESSION_REF),
     ]
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _require_web_build() -> None:
+    """The e2e suite drives the REAL bundle: fail (not skip) when missing."""
+    if not (SPA_DIR / "index.html").is_file():
+        pytest.fail(f"{SPA_DIR / 'index.html'} missing — run scripts/web.sh build first")
+
+
+def seeded_scheduler() -> _FakeScheduler:
+    """A cron + an interval job (list + detail) for the Home/Jobs pages."""
+    fake = _FakeScheduler()
+    fake.jobs = [
+        {"id": "daily-report", "kind": "spawn_agent", "created_ts": "2026-11-13T00:00:00+00:00"},
+        {"id": "AAAAAAAA", "kind": "drop_task", "created_ts": "2026-11-14T00:00:00+00:00"},
+    ]
+    fake.details = {
+        "daily-report": {
+            "id": "daily-report",
+            "kind": "spawn_agent",
+            "created_ts": "2026-11-13T00:00:00+00:00",
+            "schedule": {"type": "cron", "expr": "0 0 9 * * *"},
+            "next_run": None,
+            "payload": {"agent": "hermes", "prompt": "write the daily report"},
+            "runs": [],
+        },
+        "AAAAAAAA": {
+            "id": "AAAAAAAA",
+            "kind": "drop_task",
+            "created_ts": "2026-11-14T00:00:00+00:00",
+            "schedule": {"type": "interval", "seconds": 3600},
+            "next_run": None,
+            "payload": {"description": "hourly tick"},
+            "runs": [],
+        },
+    }
+    return fake
 
 
 def _free_port() -> int:
@@ -96,6 +136,8 @@ def ui_server(cfg, ui_events, ui_delay, ui_outputs) -> Iterator[dict]:
         # not replay: the first event must come well after the subscribe
         # (default 0.25 s; ui_delay overrides it for race tests).
         delay_s=ui_delay,
+        scheduler_=seeded_scheduler(),
+        spa_dir=None,  # the REAL build (scripts/web.sh build)
     )
     port = _free_port()
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", timeout_graceful_shutdown=2))
@@ -120,10 +162,10 @@ def login_through_form(pg, base_url: str) -> None:
     """Sign in via the real login form (no dialogs, no API key)."""
     pg.goto(base_url + "/")
     pg.wait_for_url("**/login")
-    pg.fill("input[name=username]", UI_USER)
-    pg.fill("input[type=password]", UI_PASSWORD)
+    pg.fill("#username", UI_USER)
+    pg.fill("#password", UI_PASSWORD)
     pg.click("#login-submit")
-    pg.wait_for_selector("#chat-form")
+    pg.wait_for_selector("[data-testid=home-page]")
 
 
 @pytest.fixture
@@ -182,11 +224,13 @@ def themed_page(ui_server):
 
 
 def shot(page, name: str) -> None:
-    """Save a proof screenshot when BOB_UI_SHOTS is set (no-op otherwise)."""
+    """Save ``$BOB_UI_SHOTS/28-<name>-<theme>.png`` (theme = the applied
+    ``html[data-theme]``) when BOB_UI_SHOTS is set (no-op otherwise)."""
     target = os.environ.get("BOB_UI_SHOTS")
     if target:
+        theme = page.evaluate("document.documentElement.dataset.theme") or "light"
         Path(target).mkdir(parents=True, exist_ok=True)
-        page.screenshot(path=str(Path(target) / f"{name}.png"), full_page=True)
+        page.screenshot(path=str(Path(target) / f"28-{name}-{theme}.png"), full_page=True)
 
 
 def delay_chat_answers(page, seconds: float) -> None:
@@ -206,8 +250,9 @@ def delay_chat_answers(page, seconds: float) -> None:
 
 
 def block_types(page) -> list[str]:
-    """The chatlog block types in DOM order (``msg-user`` -> ``user`` ...)."""
+    """The chat log block types in DOM order (``data-type`` of each
+    ``[data-testid=msg]``)."""
     return page.eval_on_selector_all(
-        "#chatlog .msg",
-        "els => els.map(e => (e.className.match(/msg-(\\w+)/) || [])[1])",
+        "#chat-log [data-testid=msg]",
+        "els => els.map(e => e.dataset.type)",
     )
