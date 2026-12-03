@@ -372,9 +372,15 @@ def settle(page, timeout_ms: int = 5000) -> None:
 
 
 def apply_theme(page, theme: str) -> None:
-    """Switch through the task-27 contract (window.bobTheme writes the
-    bob_harness_theme cookie) and wait until <html data-theme> follows."""
-    page.evaluate("t => window.bobTheme.set(t)", theme)
+    """Switch through the sidebar theme select when the page has one (so the
+    select shows the captured theme), else through the task-27 contract
+    (window.bobTheme writes the bob_harness_theme cookie, e.g. on /login);
+    then wait until <html data-theme> follows."""
+    select = page.locator("[data-testid=theme-select]")
+    if select.count() and select.first.is_visible():
+        select.first.select_option(theme)
+    else:
+        page.evaluate("t => window.bobTheme.set(t)", theme)
     page.wait_for_function("t => document.documentElement.dataset.theme === t", arg=theme)
 
 
