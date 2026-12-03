@@ -3,6 +3,7 @@ import { AppLayout } from '@/components/AppLayout'
 import { ChatPage } from '@/pages/ChatPage'
 import { HomePage } from '@/pages/HomePage'
 import { JobsPage } from '@/pages/JobsPage'
+import { LoginPage } from '@/pages/LoginPage'
 import { SkillsPage } from '@/pages/SkillsPage'
 import { TasksPage } from '@/pages/TasksPage'
 
@@ -10,6 +11,7 @@ import { TasksPage } from '@/pages/TasksPage'
 export function AppRoutes() {
   return (
     <Routes>
+      <Route path="login" element={<LoginPage />} />
       <Route element={<AppLayout />}>
         <Route index element={<HomePage />} />
         <Route path="chat" element={<ChatPage />} />
