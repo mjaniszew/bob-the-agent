@@ -11,7 +11,7 @@ SHEET = "[data-testid=job-sheet]"
 
 def _open_jobs(page, base_url: str) -> None:
     page.goto(base_url + "/jobs")
-    page.wait_for_function(f"document.querySelectorAll('{ROWS}').length === 2")
+    page.wait_for_function(f"document.querySelectorAll('{ROWS}').length === 3")
 
 
 def test_rows(page, ui_server) -> None:
@@ -35,6 +35,18 @@ def test_open_detail_shows_cron_and_payload(page, ui_server) -> None:
     assert page.locator(f"{SHEET} [data-testid=job-runs] tbody tr").count() == 2
     settle_animations(page, SHEET)
     shot(page, "jobs-detail")
+
+
+def test_run_script_detail_hides_arguments(page, ui_server) -> None:
+    _open_jobs(page, ui_server["base_url"])
+    page.locator(ROWS, has_text="BBBBBBBB").click()
+    page.wait_for_selector(f"{SHEET} [data-testid=job-payload]")
+    payload = page.inner_text(f"{SHEET} [data-testid=job-payload]")
+    assert "backup.sh" in payload
+    assert "600 s" in payload
+    text = page.inner_text(SHEET)
+    for secret in ("/opt/data/scripts", "--token", "s3cr3t", "argv"):
+        assert secret not in text
 
 
 def test_interval_job_detail(page, ui_server) -> None:

@@ -147,6 +147,33 @@ describe('HomePage', () => {
     expect(screen.queryByTestId('home-error')).toBeNull()
   })
 
+  it('a failed poll after good data keeps the data and shows a stale note', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    let fail = false
+    mockFetch({
+      '/api/overview': () => (fail ? { status: 500, body: { detail: 'boom' } } : { body: FULL }),
+    })
+    renderHome()
+    await screen.findByTestId('stat-sessions')
+    expect(screen.queryByTestId('home-stale')).toBeNull()
+    fail = true
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000)
+    })
+    expect(await screen.findByTestId('home-stale')).toHaveTextContent('stale — last refresh failed')
+    expect(screen.getByTestId('stat-sessions')).toBeInTheDocument()
+  })
+
+  it('duplicate skill names render without key collisions', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    mockFetch({ '/api/overview': { ...FULL, skills: { count: 2, names: ['Same', 'Same'] } } })
+    renderHome()
+    const card = await screen.findByTestId('skills-card')
+    expect(within(card).getAllByText('Same')).toHaveLength(2)
+    expect(errors.mock.calls.flat().join(' ')).not.toMatch(/same key/i)
+    errors.mockRestore()
+  })
+
   it('polls /api/overview every 10 s', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     const fetchMock = mockFetch({ '/api/overview': FULL })

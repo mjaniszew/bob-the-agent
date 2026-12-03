@@ -1,4 +1,4 @@
-import { type FormEvent, useCallback, useEffect, useState } from 'react'
+import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react'
 import { DetailField, SheetSection } from '@/components/DetailField'
 import { StateBadge } from '@/components/StateBadge'
 import { Button } from '@/components/ui/button'
@@ -11,7 +11,8 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet'
 import { apiGet, apiPost } from '@/lib/api'
-import { formatBytes } from '@/lib/format'
+import { formatBytes, na } from '@/lib/format'
+import { useLastNonNull } from '@/lib/useLastNonNull'
 import type { AnswerResult, TaskDetail, TaskEvent } from './tasks'
 
 const NA = 'n/a'
@@ -29,9 +30,8 @@ function eventSummary(event: TaskEvent): string {
 }
 
 function timeOf(ts: string | null | undefined): string {
-  if (!ts) return '--:--:--'
-  const parsed = Date.parse(ts)
-  return Number.isNaN(parsed) ? ts : new Date(parsed).toISOString().slice(11, 19)
+  const parsed = ts ? Date.parse(ts) : Number.NaN
+  return Number.isNaN(parsed) ? NA : new Date(parsed).toISOString().slice(11, 19)
 }
 
 interface AnswerStatus {
@@ -111,13 +111,21 @@ function AnswerForm({
  * WAITING_INPUT task gets an answer form. */
 export function TaskDetailSheet({
   taskId,
+  refreshKey,
   onClose,
   onAnswered,
 }: {
   taskId: string | null
+  /** A new value reloads the open task (the list poll passes its data). */
+  refreshKey?: unknown
   onClose(): void
   onAnswered(): void
 }) {
+  // Only the CURRENT id may write state: a slower answer for a previously
+  // opened task (or its post-answer reload) is dropped.
+  const currentId = useRef<string | null>(taskId)
+  currentId.current = taskId
+  const title = useLastNonNull(taskId)
   const [detail, setDetail] = useState<TaskDetail | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [status, setStatus] = useState<AnswerStatus | null>(null)
@@ -125,9 +133,11 @@ export function TaskDetailSheet({
   const load = useCallback(async (id: string) => {
     try {
       const value = await apiGet<TaskDetail>(`/api/task/${encodeURIComponent(id)}`)
+      if (currentId.current !== id) return
       setDetail(value)
       setError(null)
     } catch (err) {
+      if (currentId.current !== id) return
       setError(err instanceof Error ? err.message : String(err))
     }
   }, [])
@@ -139,6 +149,15 @@ export function TaskDetailSheet({
     if (taskId) void load(taskId)
   }, [taskId, load])
 
+  const firstKey = useRef(true)
+  useEffect(() => {
+    if (firstKey.current) {
+      firstKey.current = false
+      return
+    }
+    if (currentId.current) void load(currentId.current)
+  }, [refreshKey, load])
+
   const shown = detail && detail.task_id === taskId ? detail : null
   const task = shown?.task
 
@@ -147,7 +166,7 @@ export function TaskDetailSheet({
       <SheetContent data-testid="task-sheet" className="w-full gap-0 sm:max-w-xl">
         <SheetHeader className="border-b">
           <SheetTitle className="flex items-center gap-2 font-mono text-sm">
-            {taskId}
+            {title}
             {shown && <StateBadge state={shown.state} />}
           </SheetTitle>
           <SheetDescription className="text-xs">Task detail</SheetDescription>
@@ -185,7 +204,7 @@ export function TaskDetailSheet({
                   </DetailField>
                   <DetailField label="Result" testId="task-field-result">
                     <span className="font-mono">
-                      {shown.result_md ? `result.md · ${formatBytes(shown.result_md_bytes)}` : 'none'}
+                      {shown.result_md ? `result.md · ${na(shown.result_md_bytes, formatBytes)}` : 'none'}
                     </span>
                   </DetailField>
                 </dl>

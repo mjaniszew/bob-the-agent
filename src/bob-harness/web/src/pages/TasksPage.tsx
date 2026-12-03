@@ -10,7 +10,7 @@ import {
 import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { apiGet } from '@/lib/api'
-import { relativeTime } from '@/lib/format'
+import { na, relativeTime } from '@/lib/format'
 import { usePolling } from '@/lib/usePolling'
 import { TaskDetailSheet } from './TaskDetailSheet'
 import type { TaskRow } from './tasks'
@@ -25,9 +25,11 @@ export function TasksPage({ now }: { now?: number } = {}) {
   const [filter, setFilter] = useState(ALL)
   const [selected, setSelected] = useState<string | null>(null)
   const rows = useMemo(() => data ?? [], [data])
+  // The active filter always stays an option, even once no row has it.
   const states = useMemo(
-    () => [...new Set(rows.map((row) => row.state ?? 'n/a'))].sort(),
-    [rows],
+    () =>
+      [...new Set([...rows.map((row) => row.state ?? 'n/a'), ...(filter === ALL ? [] : [filter])])].sort(),
+    [rows, filter],
   )
   const shown = filter === ALL ? rows : rows.filter((row) => (row.state ?? 'n/a') === filter)
 
@@ -85,10 +87,18 @@ export function TasksPage({ now }: { now?: number } = {}) {
                 </TableCell>
               </TableRow>
             )}
+            {data && rows.length > 0 && shown.length === 0 && (
+              <TableRow>
+                <TableCell colSpan={5} className="py-8 text-center text-muted-foreground">
+                  no tasks in state {filter}
+                </TableCell>
+              </TableRow>
+            )}
             {shown.map((row) => (
               <TableRow
                 key={row.id}
                 data-testid="task-row"
+                aria-label={`Open task ${row.id}`}
                 tabIndex={0}
                 className="cursor-pointer"
                 onClick={() => setSelected(row.id)}
@@ -111,7 +121,7 @@ export function TasksPage({ now }: { now?: number } = {}) {
                   {row.parent ? ` · ${row.parent}` : ''}
                 </TableCell>
                 <TableCell className="font-mono text-muted-foreground">
-                  {row.updated ? relativeTime(row.updated, now) : 'n/a'}
+                  {na(row.updated, (value) => relativeTime(value, now))}
                 </TableCell>
               </TableRow>
             ))}
@@ -121,6 +131,7 @@ export function TasksPage({ now }: { now?: number } = {}) {
 
       <TaskDetailSheet
         taskId={selected}
+        refreshKey={data}
         onClose={() => setSelected(null)}
         onAnswered={() => void refresh()}
       />

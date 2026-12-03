@@ -156,8 +156,8 @@ function Dashboard({ data }: { data: Overview }) {
             <p className="text-xs text-muted-foreground">no skills yet</p>
           ) : (
             <ul className="space-y-1 font-mono text-xs">
-              {data.skills.names.map((name) => (
-                <li key={name} className="truncate">
+              {data.skills.names.map((name, index) => (
+                <li key={`${index}-${name}`} className="truncate">
                   <span className="text-muted-foreground">▸ </span>
                   {name}
                 </li>
@@ -242,6 +242,11 @@ export function HomePage() {
             <RefreshCw /> Retry
           </Button>
         </div>
+      )}
+      {error && data && (
+        <p data-testid="home-stale" role="status" className="font-mono text-[11px] text-amber-700 dark:text-amber-400">
+          stale — last refresh failed ({error.message})
+        </p>
       )}
       {data ? <Dashboard data={data} /> : !error && <Loading />}
     </div>

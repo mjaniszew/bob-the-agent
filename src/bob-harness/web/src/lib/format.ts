@@ -93,3 +93,12 @@ export function formatTimestamp(value: number | string | null | undefined): stri
   if (ms === null) return 'n/a'
   return `${new Date(ms).toISOString().slice(0, 19).replace('T', ' ')} UTC`
 }
+
+/** Shared "n/a" rule: null/undefined/non-finite/empty values (and a
+ * formatter's dash fallback) render as "n/a"; `fmt` formats present values. */
+export function na<T>(value: T | null | undefined, fmt?: (value: T) => string): string {
+  if (value === null || value === undefined || value === '') return 'n/a'
+  if (typeof value === 'number' && !Number.isFinite(value)) return 'n/a'
+  const out = fmt ? fmt(value) : String(value)
+  return out === DASH || out === '' ? 'n/a' : out
+}

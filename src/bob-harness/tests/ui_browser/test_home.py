@@ -1,5 +1,5 @@
 """Task 28 e2e: the Home dashboard (``GET /api/overview``) — stat cards show
-the seeded counts (3 sessions, 3 tasks, 2 jobs, 3 skills); the system card
+the seeded counts (3 sessions, 3 tasks, 3 jobs, 3 skills); the system card
 renders real numbers or "n/a", never NaN."""
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ def test_home_cards_show_seeded_counts(page, ui_server, seeded_sessions, seeded_
     )
     assert _value(page, "sessions") == "3"
     assert _value(page, "tasks") == "3"
-    assert _value(page, "jobs") == "2"
+    assert _value(page, "jobs") == "3"
     assert _value(page, "skills") == "3"
     chips = page.inner_text("[data-testid=stat-tasks]")
     for state in ("DONE", "WAITING_INPUT", "FAILED"):

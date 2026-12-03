@@ -97,6 +97,55 @@ describe('TasksPage', () => {
     })
   })
 
+  it('keeps the active filter as an option and says when it matches nothing', async () => {
+    let list: TaskRow[] = ROWS
+    mockFetch({ '/api/tasks': () => ({ body: list }) })
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+    render(<TasksPage now={NOW} />)
+    await waitFor(() => expect(rows()).toHaveLength(4))
+    await user.click(screen.getByTestId('task-filter'))
+    await user.click(await screen.findByRole('option', { name: 'FAILED' }))
+    await waitFor(() => expect(rows()).toHaveLength(1))
+    list = ROWS.filter((row) => row.state !== 'FAILED')
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000)
+    })
+    await waitFor(() => expect(screen.queryAllByTestId('task-row')).toHaveLength(0))
+    expect(screen.getByText('no tasks in state FAILED')).toBeInTheDocument()
+    expect(screen.getByTestId('task-filter')).toHaveTextContent('FAILED')
+    await user.click(screen.getByTestId('task-filter'))
+    expect(await screen.findByRole('option', { name: 'FAILED' })).toBeInTheDocument()
+  })
+
+  it('rows are labelled and open on Enter', async () => {
+    routes()
+    const user = userEvent.setup()
+    render(<TasksPage now={NOW} />)
+    await waitFor(() => expect(rows()).toHaveLength(4))
+    const row = screen.getByRole('row', { name: 'Open task TASKDONE' })
+    row.focus()
+    await user.keyboard('{Enter}')
+    const sheet = await screen.findByTestId('task-sheet')
+    await within(sheet).findByText('full description of TASKDONE')
+  })
+
+  it('refreshes the open task sheet on each list poll', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const fetchMock = routes()
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+    render(<TasksPage now={NOW} />)
+    await waitFor(() => expect(rows()).toHaveLength(4))
+    await user.click(rowFor('TASKDONE'))
+    await within(await screen.findByTestId('task-sheet')).findByText('full description of TASKDONE')
+    const detailCalls = () => fetchMock.mock.calls.filter(([url]) => url === '/api/task/TASKDONE').length
+    const before = detailCalls()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000)
+    })
+    await waitFor(() => expect(detailCalls()).toBe(before + 1))
+  })
+
   it('shows "no tasks yet" for an empty list', async () => {
     mockFetch({ '/api/tasks': [] })
     render(<TasksPage now={NOW} />)

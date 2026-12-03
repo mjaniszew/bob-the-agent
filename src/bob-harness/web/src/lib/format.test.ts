@@ -1,4 +1,4 @@
-import { formatBytes, formatDuration, formatTimestamp, percent, relativeTime, untilTime } from './format'
+import { formatBytes, formatDuration, formatTimestamp, na, percent, relativeTime, untilTime } from './format'
 
 describe('relativeTime', () => {
   const now = Date.parse('2026-12-03T12:00:00Z')
@@ -84,5 +84,22 @@ describe('formatTimestamp', () => {
   it('returns n/a for missing or invalid input', () => {
     expect(formatTimestamp(null)).toBe('n/a')
     expect(formatTimestamp('nope')).toBe('n/a')
+  })
+})
+
+describe('na', () => {
+  it('maps null/undefined/non-finite/empty and the dash fallback to n/a', () => {
+    expect(na(null)).toBe('n/a')
+    expect(na(undefined)).toBe('n/a')
+    expect(na(Number.NaN)).toBe('n/a')
+    expect(na('')).toBe('n/a')
+    expect(na('—')).toBe('n/a')
+    expect(na(0)).toBe('0')
+    expect(na('x')).toBe('x')
+  })
+  it('applies a formatter to present values only', () => {
+    expect(na(2048, formatBytes)).toBe('2.0 KB')
+    expect(na(null, formatBytes)).toBe('n/a')
+    expect(na('garbage', (v) => relativeTime(v))).toBe('n/a')
   })
 })

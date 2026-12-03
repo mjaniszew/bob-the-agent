@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { ApiError, apiGet } from '@/lib/api'
-import { relativeTime } from '@/lib/format'
+import { na, relativeTime } from '@/lib/format'
 import { usePolling } from '@/lib/usePolling'
 import { JobDetailSheet } from './JobDetailSheet'
 import type { JobRow } from './jobs'
@@ -64,6 +64,7 @@ export function JobsPage({ now }: { now?: number } = {}) {
               <TableRow
                 key={row.id}
                 data-testid="job-row"
+                aria-label={`Open job ${row.id}`}
                 tabIndex={0}
                 className="cursor-pointer"
                 onClick={() => setSelected(row.id)}
@@ -78,7 +79,7 @@ export function JobsPage({ now }: { now?: number } = {}) {
                 <TableCell className="font-mono text-muted-foreground">{row.kind}</TableCell>
                 <TableCell className="font-mono">{row.schedule?.type ?? 'n/a'}</TableCell>
                 <TableCell className="font-mono whitespace-nowrap text-muted-foreground">
-                  {row.created_ts ? relativeTime(row.created_ts, now) : 'n/a'}
+                  {na(row.created_ts, (value) => relativeTime(value, now))}
                 </TableCell>
               </TableRow>
             ))}

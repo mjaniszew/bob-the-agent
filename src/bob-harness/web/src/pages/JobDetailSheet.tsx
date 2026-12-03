@@ -11,6 +11,7 @@ import {
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { apiGet } from '@/lib/api'
 import { formatTimestamp, untilTime } from '@/lib/format'
+import { useLastNonNull } from '@/lib/useLastNonNull'
 import type { JobDetail } from './jobs'
 
 const NA = 'n/a'
@@ -57,7 +58,7 @@ function Payload({ kind, payload }: { kind: string; payload: Record<string, unkn
         : kind === 'run_script'
           ? [
               ['Script', text(payload.script)],
-              ['Arguments', text(payload.args)],
+              ['Arg count', text(payload.args)],
               ['Timeout', typeof payload.timeout_s === 'number' ? `${payload.timeout_s} s` : NA],
             ]
           : []
@@ -83,6 +84,7 @@ export function JobDetailSheet({
   onClose(): void
   now?: number
 }) {
+  const title = useLastNonNull(jobId)
   const [detail, setDetail] = useState<JobDetail | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -108,7 +110,7 @@ export function JobDetailSheet({
     <Sheet open={jobId !== null} onOpenChange={(open) => !open && onClose()}>
       <SheetContent data-testid="job-sheet" className="w-full gap-0 sm:max-w-xl">
         <SheetHeader className="border-b">
-          <SheetTitle className="font-mono text-sm">{jobId}</SheetTitle>
+          <SheetTitle className="font-mono text-sm">{title}</SheetTitle>
           <SheetDescription className="text-xs">
             Scheduled job{shown ? ` · ${shown.kind}` : ''}
           </SheetDescription>

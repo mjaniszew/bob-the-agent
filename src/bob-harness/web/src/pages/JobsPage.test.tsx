@@ -146,6 +146,18 @@ describe('JobsPage', () => {
     expect(payload).toHaveTextContent('backup.sh')
     expect(payload).toHaveTextContent('2')
     expect(payload).toHaveTextContent('600 s')
+    expect(within(payload).getByText('Arg count')).toBeInTheDocument()
+  })
+
+  it('rows are labelled and open on Enter', async () => {
+    routes()
+    const user = userEvent.setup()
+    render(<JobsPage now={NOW} />)
+    await waitFor(() => expect(rows()).toHaveLength(3))
+    screen.getByRole('row', { name: 'Open job daily-report' }).focus()
+    await user.keyboard('{Enter}')
+    const sheet = await screen.findByTestId('job-sheet')
+    await within(sheet).findByTestId('job-field-schedule')
   })
 
   it('polls /api/schedule every 10 s', async () => {

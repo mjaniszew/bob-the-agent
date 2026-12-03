@@ -68,13 +68,16 @@ def _require_web_build() -> None:
 
 
 def seeded_scheduler() -> _FakeScheduler:
-    """A cron + an interval job (list + detail) for the Home/Jobs pages."""
+    """Two cron jobs (spawn_agent, run_script) + an interval job (list +
+    detail) for the Home/Jobs pages."""
     fake = _FakeScheduler()
     fake.jobs = [
         {"id": "daily-report", "kind": "spawn_agent", "created_ts": "2026-11-13T00:00:00+00:00",
          "schedule": {"type": "cron"}},
         {"id": "AAAAAAAA", "kind": "drop_task", "created_ts": "2026-11-14T00:00:00+00:00",
          "schedule": {"type": "interval"}},
+        {"id": "BBBBBBBB", "kind": "run_script", "created_ts": "2026-11-15T00:00:00+00:00",
+         "schedule": {"type": "cron"}},
     ]
     next_run = (datetime.now(timezone.utc) + timedelta(hours=3)).isoformat()
     fake.details = {
@@ -97,6 +100,17 @@ def seeded_scheduler() -> _FakeScheduler:
             "schedule": {"type": "interval", "seconds": 3600},
             "next_run": None,
             "payload": {"description": "hourly tick"},
+            "runs": [],
+        },
+        # The engine projection of argv ["/opt/data/scripts/backup.sh",
+        # "--token", "s3cr3t"]: basename + argument COUNT only.
+        "BBBBBBBB": {
+            "id": "BBBBBBBB",
+            "kind": "run_script",
+            "created_ts": "2026-11-15T00:00:00+00:00",
+            "schedule": {"type": "cron", "expr": "0 30 2 * * *"},
+            "next_run": None,
+            "payload": {"script": "backup.sh", "args": 2, "timeout_s": 600},
             "runs": [],
         },
     }
