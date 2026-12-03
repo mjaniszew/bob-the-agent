@@ -89,3 +89,51 @@ def test_switch_html() -> None:
     assert 'autocomplete="off"' in THEME_SWITCH_HTML
     for mode in THEME_MODES:
         assert f'<option value="{mode}">{mode}</option>' in THEME_SWITCH_HTML
+
+
+# --- Task 2: wiring into the gateway page and the login page ----------------
+
+_HEX = re.compile(r"#[0-9a-fA-F]{3,6}\b(?![-\w])")
+
+
+def _pages() -> dict[str, str]:
+    from bob_harness.gateway.login_page import LOGIN_PAGE
+    from bob_harness.gateway.ui import PAGE
+
+    return {"PAGE": PAGE, "LOGIN_PAGE": LOGIN_PAGE}
+
+
+def _own_style(page: str) -> str:
+    style = page[page.index("<style>") + len("<style>"):page.index("</style>")]
+    assert THEME_CSS in style
+    return style.replace(THEME_CSS, "")
+
+
+def test_pages_embed_theme_constants_in_order() -> None:
+    for name, page in _pages().items():
+        assert THEME_CSS in page, name
+        assert THEME_HEAD_JS in page, name
+        head_js = page.index(THEME_HEAD_JS)
+        assert head_js < page.index("<style>") < page.index("<body"), name
+        assert head_js > page.index("<head>"), name
+
+
+def test_switch_only_on_gateway_page_header() -> None:
+    pages = _pages()
+    page = pages["PAGE"]
+    header = page[page.index("<header>"):page.index("</header>")]
+    assert 'id="theme-select"' in header
+    for mode in THEME_MODES:
+        assert f'<option value="{mode}">{mode}</option>' in header
+    assert "bobTheme.set" in page and "bobTheme.mode()" in page
+    assert "theme-select" not in pages["LOGIN_PAGE"]
+
+
+def test_page_styles_use_variables_only() -> None:
+    for name, page in _pages().items():
+        own = _own_style(page)
+        values = re.findall(r":\s*([^;{}]+);", own)
+        hits = [v for v in values if _HEX.search(v)]
+        assert not hits, (name, hits)
+        assert "var(--" in own, name
+        assert "background: var(--bg)" in own and "color: var(--fg)" in own, name

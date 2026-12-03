@@ -63,6 +63,14 @@ Design notes (bounded polish per D8):
   ``GET /api/session/{id}?tail=500`` as typed blocks (``replayEvent``) right
   after that header; sending is locked until the replay settles.
   No command logic lives in the page.
+- Theme (task 27): every colour is a CSS variable from
+  :mod:`bob_harness.gateway.theme` (``THEME_CSS``; light = the pre-task-27
+  colours unchanged). ``THEME_HEAD_JS`` runs in ``<head>`` before the
+  ``<style>`` (no flash) and applies the ``bob_harness_theme`` cookie
+  (``system`` default follows ``prefers-color-scheme`` live); the header
+  ``#theme-select`` calls ``bobTheme.set``. Pure client-side; the server
+  never reads the cookie. Constants are spliced with ``+`` (no f-strings:
+  CSS/JS braces).
 - Session/materials panes poll through htmx and insert the raw JSON/text
   response bodies (plain, bounded polish).
 
@@ -74,46 +82,50 @@ from __future__ import annotations
 
 from starlette.responses import Response
 
+from bob_harness.gateway.theme import THEME_CSS, THEME_HEAD_JS, THEME_SWITCH_HTML
+
 __all__ = ["PAGE", "render_page"]
 
-PAGE: str = """<!DOCTYPE html>
+PAGE: str = (
+    """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>bob-harness</title>
-<script src="/static/htmx.min.js"></script>
+""" + THEME_HEAD_JS + """<script src="/static/htmx.min.js"></script>
 <style>
-  body { font-family: sans-serif; margin: 0 8px 24px; color: #1b1b1f; }
+""" + THEME_CSS + """  body { font-family: sans-serif; margin: 0 8px 24px;
+         background: var(--bg); color: var(--fg); }
   header { display: flex; justify-content: space-between; align-items: baseline;
-           border-bottom: 2px solid #333; margin-bottom: 10px; }
+           border-bottom: 2px solid var(--header-rule); margin-bottom: 10px; }
   .grid { display: grid; grid-template-columns: 2fr 1fr; gap: 12px; }
-  .pane { border: 1px solid #bbb; border-radius: 6px; padding: 8px; min-height: 40px; }
+  .pane { border: 1px solid var(--border); border-radius: 6px; padding: 8px; min-height: 40px; }
   .pane h2 { margin: 2px 0 8px; font-size: 14px; letter-spacing: 1px; }
   .panecols { font-size: 12px; white-space: pre-wrap; word-break: break-word;
-              max-height: 420px; overflow: auto; background: #fafafa; padding: 6px; }
+              max-height: 420px; overflow: auto; background: var(--pane-bg); padding: 6px; }
   #chatlog { height: 420px; white-space: normal; font-size: 13px; }
-  .banner { display: none; background: #fde68a; border: 1px solid #b45309;
-            padding: 8px; margin: 8px 0; border-radius: 4px; }
+  .banner { display: none; background: var(--banner-bg); border: 1px solid var(--banner-edge);
+            color: var(--banner-fg); padding: 8px; margin: 8px 0; border-radius: 4px; }
   .banner button { margin-left: 8px; }
   form#chat-form { display: flex; gap: 6px; margin-top: 8px; }
   form#chat-form input[type=text] { flex: 1; }
-  .muted { color: #666; font-size: 12px; }
-  .msg { margin: 0 0 6px; padding: 4px 6px 6px; border-bottom: 1px solid #e5e7eb; }
-  .msg .ts { color: #888; font-family: monospace; font-size: 11px; margin-right: 6px; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .msg { margin: 0 0 6px; padding: 4px 6px 6px; border-bottom: 1px solid var(--rule); }
+  .msg .ts { color: var(--ts); font-family: monospace; font-size: 11px; margin-right: 6px; }
   .msg .tag { font-weight: 600; margin-right: 6px; }
   .msg .body { white-space: pre-wrap; word-break: break-word; }
   .msg pre.body { display: block; margin: 4px 0 0; font-size: 12px; }
-  .msg-user .tag { color: #1b1b1f; }
-  .msg-router .tag, .msg-router .body { color: #0b57a4; }
-  .msg-response .tag { color: #11693e; }
-  .msg-info { background: #f3f4f6; border-left: 3px solid #9ca3af; }
-  .msg-info .tag { color: #555; }
-  .msg-info pre.body { color: #555; }
-  .msg-tool .tag, .msg-tool .body { color: #6b21a8; font-size: 12px; }
-  .msg-streaming { color: #888; font-style: italic; }
-  .msg-error .tag, .msg-error .body { color: #b91c1c; }
-  .msg-harness .tag, .msg-harness .body { color: #b45309; }
+  .msg-user .tag { color: var(--fg); }
+  .msg-router .tag, .msg-router .body { color: var(--router); }
+  .msg-response .tag { color: var(--response); }
+  .msg-info { background: var(--info-bg); border-left: 3px solid var(--info-edge); }
+  .msg-info .tag { color: var(--info-fg); }
+  .msg-info pre.body { color: var(--info-fg); }
+  .msg-tool .tag, .msg-tool .body { color: var(--tool); font-size: 12px; }
+  .msg-streaming { color: var(--streaming); font-style: italic; }
+  .msg-error .tag, .msg-error .body { color: var(--error); }
+  .msg-harness .tag, .msg-harness .body { color: var(--harness); }
 </style>
 </head>
 <body>
@@ -122,6 +134,7 @@ PAGE: str = """<!DOCTYPE html>
   <div>
     <span class="muted" id="session-label">no session yet</span>
     <span class="muted" id="stream-status">stream: off</span>
+    """ + THEME_SWITCH_HTML + """
     <button id="logout" type="button">log out</button>
   </div>
 </header>
@@ -399,6 +412,13 @@ PAGE: str = """<!DOCTYPE html>
     if (evt.detail.xhr && evt.detail.xhr.status === 401) { window.location.assign("/login"); }
   });
 
+  // Theme switch (task 27): the head script already applied the stored mode.
+  var themeSelect = el("theme-select");
+  themeSelect.value = window.bobTheme.mode();
+  themeSelect.addEventListener("change", function () {
+    window.bobTheme.set(themeSelect.value);
+  });
+
   el("logout").addEventListener("click", function () {
     fetch("/api/logout", {
       method: "POST",
@@ -493,6 +513,7 @@ PAGE: str = """<!DOCTYPE html>
 </body>
 </html>
 """
+)
 
 
 def render_page() -> Response:

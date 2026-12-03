@@ -6,7 +6,8 @@ style (inline CSS, inline JS, ZERO external URLs). The inline JS posts
 replaces the location with ``/``; the HttpOnly session cookie is set by the
 server. Every message is written with ``textContent``; the password is never
 stored client-side (no ``localStorage`` / ``sessionStorage``) and the page
-never embeds any configured credential value.
+never embeds any configured credential value. Theme (task 27): colours come
+from :mod:`bob_harness.gateway.theme` (stored cookie mode applied; no switch).
 
 :func:`render_login_page` swaps the ``<!--NOT_CONFIGURED-->`` placeholder for
 a notice (and disables the form) when ``BOB_HARNESS_UI_PASSWORD`` is unset.
@@ -15,6 +16,8 @@ a notice (and disables the form) when ``BOB_HARNESS_UI_PASSWORD`` is unset.
 from __future__ import annotations
 
 from starlette.responses import Response
+
+from bob_harness.gateway.theme import THEME_CSS, THEME_HEAD_JS
 
 __all__ = ["LOGIN_PAGE", "render_login_page"]
 
@@ -25,24 +28,27 @@ _NOT_CONFIGURED_NOTICE = (
     "and restart.</p>"
 )
 
-LOGIN_PAGE: str = """<!DOCTYPE html>
+LOGIN_PAGE: str = (
+    """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>bob-harness - sign in</title>
-<style>
-  body { font-family: sans-serif; margin: 0 8px 24px; color: #1b1b1f; }
+""" + THEME_HEAD_JS + """<style>
+""" + THEME_CSS + """  body { font-family: sans-serif; margin: 0 8px 24px;
+         background: var(--bg); color: var(--fg); }
   header { display: flex; justify-content: space-between; align-items: baseline;
-           border-bottom: 2px solid #333; margin-bottom: 10px; }
-  .card { max-width: 340px; margin: 48px auto 0; border: 1px solid #bbb;
+           border-bottom: 2px solid var(--header-rule); margin-bottom: 10px; }
+  .card { max-width: 340px; margin: 48px auto 0; border: 1px solid var(--border);
           border-radius: 6px; padding: 16px; }
   .card h2 { margin: 2px 0 12px; font-size: 14px; letter-spacing: 1px; }
   label { display: block; font-size: 13px; margin: 8px 0 4px; }
   input { width: 100%; box-sizing: border-box; padding: 6px; font-size: 14px; }
   button { margin-top: 14px; padding: 6px 14px; }
-  #login-error { color: #b91c1c; font-size: 13px; margin: 10px 0 0; }
-  .notice { background: #fde68a; border: 1px solid #b45309; padding: 8px;
+  #login-error { color: var(--error); font-size: 13px; margin: 10px 0 0; }
+  .notice { background: var(--notice-bg); border: 1px solid var(--notice-edge);
+            color: var(--notice-fg); padding: 8px;
             border-radius: 4px; font-size: 13px; }
 </style>
 </head>
@@ -107,6 +113,7 @@ LOGIN_PAGE: str = """<!DOCTYPE html>
 </body>
 </html>
 """
+)
 
 _DISABLED_PAGE: str = (
     LOGIN_PAGE.replace(_NOT_CONFIGURED_MARKER, _NOT_CONFIGURED_NOTICE)
