@@ -19,5 +19,5 @@
     "erasableSyntaxOnly": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["vite.config.ts", "vitest.setup.ts"]
+  "include": ["vite.config.ts", "vitest.setup.ts", "src/lib/themeHeadPlugin.ts", "src/lib/themeHeadScript.ts"]
 }

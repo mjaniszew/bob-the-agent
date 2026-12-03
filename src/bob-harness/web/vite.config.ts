@@ -3,11 +3,12 @@ import path from 'node:path'
 import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vite'
+import { themeHeadPlugin } from './src/lib/themeHeadPlugin.ts'
 
 // Build output goes straight into the gateway package; the folder is
 // gitignored and is (re)built by scripts/web.sh build or the Dockerfile.
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [themeHeadPlugin(), react(), tailwindcss()],
   base: '/',
   publicDir: false,
   resolve: {
