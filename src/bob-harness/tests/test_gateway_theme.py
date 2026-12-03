@@ -22,7 +22,7 @@ PALETTE_VARS = (
 
 # Today's light colours (pre-task-27 literals) — light must stay identical.
 LIGHT_VALUES = {
-    "--fg": "#1b1b1f", "--header-rule": "#333", "--border": "#bbb",
+    "--bg": "#ffffff", "--fg": "#1b1b1f", "--header-rule": "#333", "--border": "#bbb",
     "--pane-bg": "#fafafa", "--muted": "#666", "--ts": "#888", "--rule": "#e5e7eb",
     "--router": "#0b57a4", "--response": "#11693e", "--info-bg": "#f3f4f6",
     "--info-edge": "#9ca3af", "--info-fg": "#555", "--tool": "#6b21a8",
@@ -66,6 +66,26 @@ def test_light_values_unchanged() -> None:
     light = _vars(_block(THEME_CSS, ":root"))
     for name, value in LIGHT_VALUES.items():
         assert light[name] == value, name
+    # Banner / notice text inherited the body colour before task 27.
+    assert light["--banner-fg"] == "var(--fg)"
+    assert light["--notice-fg"] == "var(--fg)"
+
+
+def test_control_and_link_rules_scoped_to_dark() -> None:
+    # Light keeps browser-default controls and links: every rule that styles
+    # a/input/button/select must sit under :root[data-theme="dark"].
+    for selectors, _body in re.findall(r"([^{}]+)\{([^{}]*)\}", THEME_CSS):
+        for sel in re.split(r",(?![^()]*\))", selectors):  # top-level commas only
+            sel = sel.strip()
+            if re.search(r"(^|[\s(,])(a|input|button|select)\b", sel):
+                assert sel.startswith(':root[data-theme="dark"]'), sel
+
+
+def test_dark_disabled_controls_are_dimmed() -> None:
+    m = re.search(r':root\[data-theme="dark"\] :is\(input, button, select\):disabled'
+                  r"\s*\{([^}]*)\}", THEME_CSS)
+    assert m, "dark :disabled rule missing"
+    assert "opacity" in m.group(1) and "var(--muted)" in m.group(1)
 
 
 def test_dark_is_not_pure_black_or_white() -> None:
@@ -133,7 +153,7 @@ def test_page_styles_use_variables_only() -> None:
     for name, page in _pages().items():
         own = _own_style(page)
         values = re.findall(r":\s*([^;{}]+);", own)
-        hits = [v for v in values if _HEX.search(v)]
+        hits = [v for v in values if _HEX.search(v) or re.search(r"\b(rgba?|hsla?)\(", v)]
         assert not hits, (name, hits)
         assert "var(--" in own, name
         assert "background: var(--bg)" in own and "color: var(--fg)" in own, name

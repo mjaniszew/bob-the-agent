@@ -8,7 +8,9 @@ Shared by the gateway page (:mod:`bob_harness.gateway.ui`) and the login page
   holds today's light values unchanged; ``:root[data-theme="dark"]`` holds the
   toned dark palette. ``color-scheme`` is set per theme so native inputs,
   buttons, selects and scrollbars follow. Dark-only rules restyle links and
-  form controls (light keeps the browser defaults = the pre-task-27 look).
+  form controls (light keeps the browser defaults = the pre-task-27 look);
+  disabled controls are dimmed in dark since the author background hides
+  the native disabled look.
 - :data:`THEME_HEAD_JS` — a tiny synchronous inline script for ``<head>``
   (before the ``<style>`` and the body, so the theme is applied before the
   first paint: no light flash). It reads the :data:`THEME_COOKIE` cookie
@@ -107,6 +109,8 @@ THEME_CSS: str = """  :root {
   :root[data-theme="dark"] button,
   :root[data-theme="dark"] select { background: var(--input-bg); color: var(--input-fg);
                                     border: 1px solid var(--border); }
+  :root[data-theme="dark"] :is(input, button, select):disabled { color: var(--muted);
+                                                                 opacity: .6; }
 """
 
 THEME_HEAD_JS: str = """<script>

@@ -412,7 +412,9 @@ PAGE: str = (
     if (evt.detail.xhr && evt.detail.xhr.status === 401) { window.location.assign("/login"); }
   });
 
-  // Theme switch (task 27): the head script already applied the stored mode.
+  // Theme switch (task 27): THEME_HEAD_JS is a synchronous inline <head>
+  // script, so window.bobTheme exists (and the stored mode is applied)
+  // before this end-of-body IIFE runs.
   var themeSelect = el("theme-select");
   themeSelect.value = window.bobTheme.mode();
   themeSelect.addEventListener("change", function () {
