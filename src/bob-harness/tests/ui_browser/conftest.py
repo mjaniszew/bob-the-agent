@@ -10,12 +10,16 @@ shape) so the browser sees the real chunk/final/footer structure.
 """
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import shutil
 import socket
 import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -28,6 +32,7 @@ import uvicorn
 
 from bob_harness.adapters.base import StreamEvent
 from bob_harness.gateway.spa import SPA_DIR
+from bob_harness.session_manager import SessionManager
 from tests.conftest import UI_PASSWORD, UI_USER
 from tests.test_gateway_app import API_KEY, _FakeScheduler, make_app
 
@@ -90,6 +95,55 @@ def seeded_scheduler() -> _FakeScheduler:
         },
     }
     return fake
+
+
+# (title, age) newest first: the sessions panel sorts by ``updated`` desc.
+SEEDED_SESSIONS = [("Seeded alpha", timedelta(minutes=10)), ("Seeded beta", timedelta(hours=5)),
+                   ("Seeded gamma", timedelta(days=2))]
+
+
+def seed_sessions(cfg) -> list[str]:
+    """Three idle web sessions with a one-turn transcript each (user, router,
+    agent_final with a hermes-style footer), written straight to disk by a
+    second manager (like the terminal CLI would); ``updated`` is back-dated
+    per :data:`SEEDED_SESSIONS`. Returns the ids in that (newest-first) order."""
+
+    async def _build() -> list[str]:
+        manager = SessionManager(cfg)
+        ids = []
+        for title, _age in SEEDED_SESSIONS:
+            session = await manager.get_or_create(title=title)
+            await session.append_event("user", {"text": f"question for {title}", "source": "web"})
+            await manager.move(session, "routing")
+            await session.append_event("router", {"agent": "hermes", "task_title": title})
+            await manager.move(session, "agent_running")
+            await session.append_event(
+                "agent_final",
+                {"text": f"answer for {title}", "meta": {"response": f"answer for {title}",
+                                                          "info": "Messages:       2"}},
+            )
+            for state in ("relaying", "idle"):
+                await manager.move(session, state)
+            ids.append(session.id)
+        return ids
+
+    # sync Playwright owns this thread's event loop: build on a worker thread
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        ids = pool.submit(asyncio.run, _build()).result()
+    root = SessionManager(cfg).sessions_root
+    now = datetime.now(timezone.utc)
+    for sid, (_title, age) in zip(ids, SEEDED_SESSIONS):
+        meta_path = root / sid / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["updated"] = (now - age).strftime("%Y-%m-%dT%H:%M:%SZ")
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    return ids
+
+
+@pytest.fixture
+def seeded_sessions(cfg) -> list[str]:
+    """Opt-in: the 3 seeded sessions (newest first)."""
+    return seed_sessions(cfg)
 
 
 def _free_port() -> int:
@@ -247,6 +301,18 @@ def delay_chat_answers(page, seconds: float) -> None:
         route.fulfill(response=response)
 
     page.route("**/api/chat", _handler)
+
+
+def open_chat(page, base_url: str) -> None:
+    """Navigate to the chat page and wait for the prompt."""
+    page.goto(base_url + "/chat")
+    page.wait_for_selector("#chat-text")
+
+
+def send(page, text: str) -> None:
+    """Type into the ``❯`` prompt and press Enter."""
+    page.fill("#chat-text", text)
+    page.press("#chat-text", "Enter")
 
 
 def block_types(page) -> list[str]:
