@@ -12,7 +12,8 @@
 # static/app, i.e. /w/bob_harness/gateway/static/app here. .dockerignore keeps
 # the host's node_modules and any local bundle out of the context, so the
 # image always carries a fresh build.
-FROM node:24-alpine AS web
+# Pinned node image: keep in sync with BOB_WEB_NODE_IMAGE's default in scripts/web.sh.
+FROM node:24.23.0-alpine AS web
 WORKDIR /w/web
 COPY src/bob-harness/web/package.json src/bob-harness/web/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm \

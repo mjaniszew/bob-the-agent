@@ -62,7 +62,9 @@ describe('Dockerfile.hermes', () => {
 
   test('builds the web UI in a node stage and ships only the bundle', () => {
     const d = dockerfileText();
-    expect(d).toMatch(/^FROM node:24-alpine AS web$/m);
+    expect(d).toMatch(/^FROM node:24\.\d+\.\d+-alpine AS web$/m); // pinned, same as scripts/web.sh
+    const pin = d.match(/^FROM (node:\S+) AS web$/m)?.[1];
+    expect(read('scripts/web.sh')).toContain(`BOB_WEB_NODE_IMAGE:-${pin}`);
     expect(d).toMatch(/npm ci/);
     expect(d).toMatch(/RUN npm run build/);
     expect(runtimeStage()).toMatch(/FROM nousresearch\/hermes-agent:/);
@@ -79,6 +81,7 @@ describe('Dockerfile.hermes', () => {
     const di = read('.dockerignore');
     expect(di).toMatch(/^\*\*\/node_modules\/$/m);
     expect(di).toMatch(/^src\/bob-harness\/bob_harness\/gateway\/static\/app\/$/m);
+    expect(di).toMatch(/^\*\*\/\.ui-shots\/$/m);
   });
 
   test('pre-creates workspace dirs chowned to hermes (CMD drops to hermes user)', () => {

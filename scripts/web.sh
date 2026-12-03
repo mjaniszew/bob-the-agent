@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # web.sh — build/test the React web dashboard (src/bob-harness/web) without
-# Node on the host. Runs node:24-alpine in Docker; node_modules lives in the
+# Node on the host. Runs node:24.23.0-alpine in Docker (keep in sync with the
+# web stage pin in dockerfiles/Dockerfile.hermes); node_modules lives in the
 # named volume bob-web-node-modules so the bind mount stays clean.
 #
 # Usage:
@@ -14,7 +15,7 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-IMAGE="${BOB_WEB_NODE_IMAGE:-node:24-alpine}"
+IMAGE="${BOB_WEB_NODE_IMAGE:-node:24.23.0-alpine}"
 NM_VOLUME="${BOB_WEB_NODE_MODULES_VOLUME:-bob-web-node-modules}"
 
 run_node() {

@@ -19,3 +19,5 @@
 # bundle is rebuilt by the Dockerfile web stage.
 **/node_modules/
 src/bob-harness/bob_harness/gateway/static/app/
+# Local e2e screenshots (BOB_UI_SHOTS) never enter the image.
+**/.ui-shots/

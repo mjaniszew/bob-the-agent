@@ -51,12 +51,27 @@ _DARK_DEFECTS_JS = """
   };
   const lin = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
   const lum = ([r, g, b]) => 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+  const PAGE = [31, 33, 37];
+  const blend = (top, alpha, under) => top.map((v, i) => v * alpha + under[i] * (1 - alpha));
+  // effective background: composite the ancestor background layers bottom-up
+  // (stop at the first opaque one; the page colour beneath them all)
   const bgOf = (el) => {
+    const layers = [];
     for (let e = el; e; e = e.parentElement) {
       const c = parse(getComputedStyle(e).backgroundColor);
-      if (c && c[3] > 0.5) return c;
+      if (!c) continue;
+      layers.push(c);
+      if (c[3] >= 1) break;
     }
-    return [31, 33, 37, 1];
+    let rgb = PAGE;
+    for (const c of layers.reverse()) rgb = blend(c.slice(0, 3), c[3], rgb);
+    return rgb;
+  };
+  // inherited opacity of the element and its ancestors
+  const opacityOf = (el) => {
+    let o = 1;
+    for (let e = el; e; e = e.parentElement) o *= +getComputedStyle(e).opacity;
+    return o;
   };
   const out = [];
   for (const el of document.querySelectorAll('body *')) {
@@ -70,9 +85,15 @@ _DARK_DEFECTS_JS = """
     if (own && own[3] > 0.5 && lum(own) > 0.8) out.push(`white surface ${label} ${cs.backgroundColor}`);
     const text = [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim());
     if (!text) continue;
+    // disabled controls and aria-hidden decoration (e.g. the status line's
+    // dim separators) are exempt from contrast rules (WCAG 1.4.3)
+    if (el.closest(':disabled, [aria-disabled=true], [data-disabled], [aria-hidden=true]')) continue;
     const fg = parse(cs.color);
     if (!fg) continue;
-    const a = lum(fg), b = lum(bgOf(el));
+    const bg = bgOf(el);
+    // composite the text colour (its own alpha x inherited opacity) over the background
+    const ink = blend(fg.slice(0, 3), fg[3] * opacityOf(el), bg);
+    const a = lum(ink), b = lum(bg);
     const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
     if (ratio < 3) out.push(`low contrast ${ratio.toFixed(2)} ${label} ${cs.color} "${el.textContent.trim().slice(0, 30)}"`);
   }
@@ -82,11 +103,17 @@ _DARK_DEFECTS_JS = """
 
 
 def _settle(pg) -> None:
-    pg.wait_for_function("document.getAnimations().every(a => a.playState !== 'running')")
+    """Wait for finite animations (sheet/dialog slide-ins) to finish;
+    infinite ones (pulse skeletons, spinners) are ignored so this can't hang."""
+    pg.wait_for_function(
+        "document.getAnimations().every(a => a.playState !== 'running'"
+        " || a.effect?.getComputedTiming().iterations === Infinity)"
+    )
 
 
 def _capture(pg, name: str, scheme: str) -> None:
     assert pg.evaluate("document.documentElement.dataset.theme") == scheme
+    _settle(pg)  # inspect the final colours, not a mid-transition frame
     if scheme == "dark":
         defects = pg.evaluate(_DARK_DEFECTS_JS)
         assert defects == [], f"dark-mode defects on {name}: {defects}"
@@ -94,7 +121,6 @@ def _capture(pg, name: str, scheme: str) -> None:
         found = pg.evaluate(_DARK_DEFECTS_JS)
         assert any(d.startswith("white surface") for d in found), name
         assert not [d for d in found if d.startswith("low contrast")], (name, found)
-    _settle(pg)
     shot(pg, name)
     target = os.environ.get("BOB_UI_SHOTS")
     if target:

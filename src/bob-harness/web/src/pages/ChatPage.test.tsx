@@ -120,6 +120,10 @@ describe('ChatPage', () => {
     render(<ChatPage />)
     const status = screen.getByTestId('status-line')
     expect(status).toHaveTextContent('ready')
+    // the dim │ separators are decoration: hidden from assistive tech
+    const seps = [...status.querySelectorAll('span')].filter((s) => s.textContent === '│')
+    expect(seps.length).toBeGreaterThan(0)
+    for (const sep of seps) expect(sep).toHaveAttribute('aria-hidden', 'true')
     expect(screen.getByTestId('session-label')).toHaveTextContent('no session yet')
     expect(status).toHaveTextContent('stream: off')
     await waitFor(() => expect(status).toHaveTextContent('2 sessions'))
