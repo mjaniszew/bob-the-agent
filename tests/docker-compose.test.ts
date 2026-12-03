@@ -5,6 +5,13 @@ const ROOT = path.join(__dirname, '..');
 const read = (rel: string) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 const composeText = () => read('compose.yaml');
 const dockerfileText = () => read('dockerfiles/Dockerfile.hermes');
+// The runtime (final) stage = everything from the last FROM line. Earlier
+// stages (the node web build) may run npm builds; the runtime stage may not.
+const runtimeStage = () => {
+  const d = dockerfileText();
+  const idx = [...d.matchAll(/^FROM\s/gm)].pop()?.index ?? 0;
+  return d.slice(idx);
+};
 const dockerAvailable = process.env.DOCKER_TESTS === '1';
 // Tests that drive REAL model inference (minutes of runtime on CPU-only
 // ollama) are additionally gated behind OLLAMA_LIVE_TESTS=1. User decision
@@ -48,9 +55,30 @@ describe('Dockerfile.hermes', () => {
     expect(dockerfileText()).toMatch(/npm ci --omit=dev/);
     expect(dockerfileText()).toMatch(/RUN --mount=type=cache,target=\/root\/\.npm/);
     expect(dockerfileText()).not.toMatch(/WORKDIR \/app\/skills/);
-    expect(dockerfileText()).not.toMatch(/npm run build/);
+    expect(runtimeStage()).not.toMatch(/npm run build/);
     expect(dockerfileText()).toMatch(/chmod -R \+x \/app\/skills\/\*\/scripts\//);
     expect(dockerfileText()).not.toMatch(/\/app\/scripts\/skill-runner\.mjs/);
+  });
+
+  test('builds the web UI in a node stage and ships only the bundle', () => {
+    const d = dockerfileText();
+    expect(d).toMatch(/^FROM node:24-alpine AS web$/m);
+    expect(d).toMatch(/npm ci/);
+    expect(d).toMatch(/RUN npm run build/);
+    expect(runtimeStage()).toMatch(/FROM nousresearch\/hermes-agent:/);
+    const rt = runtimeStage();
+    const copyHarness = rt.indexOf('COPY ./src/bob-harness/ /app/bob-harness/');
+    const copyWeb = rt.indexOf(
+      'COPY --from=web /w/bob_harness/gateway/static/app/ /app/bob-harness/bob_harness/gateway/static/app/',
+    );
+    expect(copyHarness).toBeGreaterThan(-1);
+    expect(copyWeb).toBeGreaterThan(copyHarness);
+  });
+
+  test('.dockerignore keeps node_modules and the local bundle out of the context', () => {
+    const di = read('.dockerignore');
+    expect(di).toMatch(/^\*\*\/node_modules\/$/m);
+    expect(di).toMatch(/^src\/bob-harness\/bob_harness\/gateway\/static\/app\/$/m);
   });
 
   test('pre-creates workspace dirs chowned to hermes (CMD drops to hermes user)', () => {
