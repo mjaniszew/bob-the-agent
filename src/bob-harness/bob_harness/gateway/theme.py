@@ -29,6 +29,8 @@ Shared by the gateway page (:mod:`bob_harness.gateway.ui`) and the login page
 
 from __future__ import annotations
 
+import json
+
 __all__ = [
     "THEME_COOKIE",
     "THEME_CSS",
@@ -113,13 +115,16 @@ THEME_CSS: str = """  :root {
                                                                  opacity: .6; }
 """
 
+# NAME / MODES are spliced from the Python constants (``+``, never f-strings:
+# JS braces) so the cookie name and mode list cannot drift.
 THEME_HEAD_JS: str = """<script>
 (function () {
   "use strict";
-  var NAME = "bob_harness_theme", MODES = ["system", "light", "dark"];
+  var NAME = """ + json.dumps(THEME_COOKIE) + """;
+  var MODES = """ + json.dumps(list(THEME_MODES)) + """;
   var mq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
   function readMode() {
-    var m = document.cookie.match(/(?:^|;\\s*)bob_harness_theme=([^;]*)/);
+    var m = document.cookie.match(new RegExp("(?:^|;\\\\s*)" + NAME + "=([^;]*)"));
     var v = "system";
     if (m) { try { v = decodeURIComponent(m[1]); } catch (e) { v = "system"; } }
     return MODES.indexOf(v) >= 0 ? v : "system";
@@ -145,6 +150,8 @@ THEME_HEAD_JS: str = """<script>
       apply();
     }
   };
+  // bfcache restore / back-forward: another tab may have changed the cookie.
+  window.addEventListener("pageshow", function () { mode = readMode(); apply(); });
   apply();
 }());
 </script>

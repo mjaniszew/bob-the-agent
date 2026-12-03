@@ -168,3 +168,22 @@ def test_page_controls_keep_browser_colours() -> None:
             if re.search(r"(^|[\s,>+~])(input|button|select)\b", selectors):
                 assert not re.search(r"(^|[\s;])(color|background(-color)?)\s*:", body), (
                     name, selectors.strip(), body)
+
+
+def test_head_js_built_from_constants() -> None:
+    import json
+
+    assert "var NAME = " + json.dumps(THEME_COOKIE) in THEME_HEAD_JS
+    assert "var MODES = " + json.dumps(list(THEME_MODES)) in THEME_HEAD_JS
+
+
+def test_head_js_reapplies_on_pageshow() -> None:
+    # bfcache restore / back-forward after another tab changed the cookie.
+    assert 'addEventListener("pageshow"' in THEME_HEAD_JS
+
+
+def test_page_switch_wiring_is_guarded_and_synced_on_pageshow() -> None:
+    from bob_harness.gateway.ui import PAGE
+
+    assert "if (window.bobTheme && themeSelect)" in PAGE
+    assert 'window.addEventListener("pageshow"' in PAGE

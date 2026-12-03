@@ -219,3 +219,13 @@ def test_logout_keeps_theme_cookie(themed_page) -> None:
     pg.wait_for_url("**/login")
     assert _cookie(pg)["value"] == "dark"
     assert _theme(pg) == "dark"
+
+
+def test_pageshow_reapplies_cookie(themed_page, ui_server) -> None:
+    # Another tab picked dark while this page (light) sat in the bfcache.
+    pg = themed_page("light")
+    assert _theme(pg) == "light"
+    pg.context.add_cookies([{"name": COOKIE, "value": "dark", "url": ui_server["base_url"]}])
+    pg.evaluate("window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}))")
+    assert _theme(pg) == "dark" and _mode(pg) == "dark"
+    assert pg.input_value("#theme-select") == "dark"

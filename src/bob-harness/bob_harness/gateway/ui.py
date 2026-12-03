@@ -415,11 +415,19 @@ PAGE: str = (
   // Theme switch (task 27): THEME_HEAD_JS is a synchronous inline <head>
   // script, so window.bobTheme exists (and the stored mode is applied)
   // before this end-of-body IIFE runs.
+  // Guarded so a missing head script can never break the wiring below
+  // (logout). The head script's pageshow listener re-reads the cookie first;
+  // this one then syncs the select.
   var themeSelect = el("theme-select");
-  themeSelect.value = window.bobTheme.mode();
-  themeSelect.addEventListener("change", function () {
-    window.bobTheme.set(themeSelect.value);
-  });
+  if (window.bobTheme && themeSelect) {
+    themeSelect.value = window.bobTheme.mode();
+    themeSelect.addEventListener("change", function () {
+      window.bobTheme.set(themeSelect.value);
+    });
+    window.addEventListener("pageshow", function () {
+      themeSelect.value = window.bobTheme.mode();
+    });
+  }
 
   el("logout").addEventListener("click", function () {
     fetch("/api/logout", {
