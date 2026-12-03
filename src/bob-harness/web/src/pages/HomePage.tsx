@@ -6,12 +6,9 @@ import { StateBadge } from '@/components/StateBadge'
 import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
 import { Skeleton } from '@/components/ui/skeleton'
-import { apiGet } from '@/lib/api'
 import { formatBytes, formatDuration, percent } from '@/lib/format'
 import type { Overview, SystemInfo } from '@/lib/overview'
-import { usePolling } from '@/lib/usePolling'
-
-const fetchOverview = () => apiGet<Overview>('/api/overview')
+import { useOverview } from '@/lib/OverviewContext'
 
 const NA = 'n/a'
 const isNum = (value: unknown): value is number =>
@@ -223,9 +220,9 @@ function Loading() {
 }
 
 /** Home dashboard (task 28): counts, system usage, skills, agents, router —
- * `GET /api/overview` polled every 10 s. */
+ * the shared `GET /api/overview` poll (every 10 s) from `OverviewProvider`. */
 export function HomePage() {
-  const { data, error, refresh } = usePolling(fetchOverview, 10_000)
+  const { data, error, refresh } = useOverview()
   return (
     <div data-testid="home-page" className="space-y-3 p-5">
       {error && !data && (

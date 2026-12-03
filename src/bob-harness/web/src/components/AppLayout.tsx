@@ -2,20 +2,25 @@ import { Outlet, useLocation } from 'react-router'
 import { SidebarInset, SidebarProvider } from '@/components/ui/sidebar'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { AppSidebar } from '@/components/AppSidebar'
-import { apiGet } from '@/lib/api'
 import { navItemFor } from '@/lib/nav'
-import type { Overview } from '@/lib/overview'
+import { OverviewProvider, useOverview } from '@/lib/OverviewContext'
 import { useLocalStorageBool } from '@/lib/useLocalStorageBool'
-import { usePolling } from '@/lib/usePolling'
-
-const fetchOverview = () => apiGet<Overview>('/api/overview')
 
 /** App shell: collapsible left menu (persisted in localStorage `bob.sidebar`),
- * a header with the page title, and the routed page. */
+ * a header with the page title, and the routed page. One shared
+ * `/api/overview` poll feeds both the sidebar and the Home dashboard. */
 export function AppLayout() {
+  return (
+    <OverviewProvider>
+      <Shell />
+    </OverviewProvider>
+  )
+}
+
+function Shell() {
   const [open, setOpen] = useLocalStorageBool('bob.sidebar', true)
   const { pathname } = useLocation()
-  const overview = usePolling(fetchOverview, 10_000)
+  const overview = useOverview()
   const title = navItemFor(pathname).title
 
   return (

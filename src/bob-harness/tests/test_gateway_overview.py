@@ -118,8 +118,8 @@ def test_load_and_disk_readers(tmp_path: Path) -> None:
 
     assert overview.read_load(_boom) is None
     disk = overview.read_disk(tmp_path)
-    assert set(disk) == {"used", "total", "path"}
-    assert disk["path"] == str(tmp_path) and disk["total"] >= disk["used"] > 0
+    assert set(disk) == {"used", "total"}  # never the data dir path
+    assert disk["total"] >= disk["used"] > 0
     assert overview.read_disk(tmp_path / "no" / "such" / "dir") is None
 
 
@@ -254,3 +254,39 @@ def test_overview_unreadable_system_never_500(tmp_volume: Path, cfg, monkeypatch
     system = resp.json()["system"]
     assert system["load"] is None and system["disk"] is None
     assert system["memory"] is None and system["process_rss"] is None
+
+
+def test_overview_never_exposes_the_data_dir(tmp_volume: Path, cfg) -> None:
+    """Final review: ``system.disk`` is ``{used, total}`` only — the data dir
+    path never reaches the browser."""
+    tmp_volume.mkdir(parents=True, exist_ok=True)
+    app, *_ = make_app(cfg)
+    with TestClient(app) as client:
+        body = client.get("/api/overview", headers=HEADERS).json()
+    disk = body["system"]["disk"]
+    assert disk is not None and set(disk) == {"used", "total"}
+    assert "path" not in disk
+    assert str(cfg.storage.data_dir) not in json.dumps(body)
+
+
+def test_overview_builds_off_the_event_loop(tmp_volume: Path, cfg, monkeypatch) -> None:
+    """Final review: the file-reading ``build_overview`` runs in a worker
+    thread, never blocking the gateway's event loop."""
+    from bob_harness.gateway import app as app_module
+
+    seen: list[bool] = []
+    real = app_module.build_overview
+
+    def _spy(*args, **kwargs):
+        try:
+            asyncio.get_running_loop()
+            seen.append(True)
+        except RuntimeError:
+            seen.append(False)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(app_module, "build_overview", _spy)
+    app, *_ = make_app(cfg)
+    with TestClient(app) as client:
+        assert client.get("/api/overview", headers=HEADERS).status_code == 200
+    assert seen == [False]

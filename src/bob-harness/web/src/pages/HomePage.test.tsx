@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Overview } from '@/lib/overview'
+import { OverviewProvider } from '@/lib/OverviewContext'
 import { mockFetch, OVERVIEW } from '@/test/fetchMock'
 import { HomePage } from './HomePage'
 
@@ -25,7 +26,7 @@ const FULL: Overview = {
     cpus: 4,
     memory: { used: 1 * GB, limit: 4 * GB },
     process_rss: 150 * 1024 ** 2,
-    disk: { used: 20 * GB, total: 80 * GB, path: '/opt/data' },
+    disk: { used: 20 * GB, total: 80 * GB },
   },
 }
 
@@ -38,7 +39,9 @@ const NULLS: Overview = {
 function renderHome() {
   return render(
     <MemoryRouter>
-      <HomePage />
+      <OverviewProvider>
+        <HomePage />
+      </OverviewProvider>
     </MemoryRouter>,
   )
 }

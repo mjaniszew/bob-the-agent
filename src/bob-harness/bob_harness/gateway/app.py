@@ -89,6 +89,7 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 from slowapi.util import get_remote_address
 from sse_starlette.sse import EventSourceResponse
+from starlette.concurrency import run_in_threadpool
 from yaml import safe_load as yaml_safe_load
 
 from bob_harness.adapters import get as registry_get
@@ -1207,14 +1208,20 @@ def create_app(
         usage); see :mod:`bob_harness.gateway.overview`. Names, counts and
         non-secret settings only; unreadable system readings are ``null``.
         ``user`` is the configured web UI username (single-user login) for
-        the sidebar user row — never the password."""
-        body = build_overview(
-            cfg,
-            session_rows=_all_session_rows(),
-            task_store=task_store,
-            scheduler_=scheduler_,
-            started_at=started_at,
-        )
+        the sidebar user row — never the password. The session/task/skill
+        scans and system readings are blocking file I/O, so they run in a
+        worker thread, off the event loop."""
+
+        def _build() -> dict:
+            return build_overview(
+                cfg,
+                session_rows=_all_session_rows(),
+                task_store=task_store,
+                scheduler_=scheduler_,
+                started_at=started_at,
+            )
+
+        body = await run_in_threadpool(_build)
         body["user"] = ui_user
         return JSONResponse(body)
 

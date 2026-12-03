@@ -138,12 +138,13 @@ def read_load(
 
 
 def read_disk(path: Path) -> dict | None:
-    """``{"used", "total", "path"}`` for the filesystem holding ``path``."""
+    """``{"used", "total"}`` for the filesystem holding ``path`` (the path
+    itself is never returned: it must not reach the browser)."""
     try:
         usage = shutil.disk_usage(path)
     except (OSError, ValueError):
         return None
-    return {"used": usage.used, "total": usage.total, "path": str(path)}
+    return {"used": usage.used, "total": usage.total}
 
 
 def build_system(data_dir: Path, *, root: Path | None = None) -> dict:

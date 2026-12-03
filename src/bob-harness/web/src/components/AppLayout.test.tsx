@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -30,7 +30,30 @@ describe('AppLayout', () => {
     mockFetch({ '/api/overview': OVERVIEW, 'POST /api/logout': { ok: true } })
   })
   afterEach(() => {
+    vi.useRealTimers()
     vi.unstubAllGlobals()
+  })
+
+  it('on Home, one poll feeds both the sidebar and the dashboard', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const fetchMock = mockFetch({ '/api/overview': OVERVIEW })
+    const overviewCalls = () =>
+      fetchMock.mock.calls.filter(([url]) => url === '/api/overview').length
+    renderAt('/')
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    await screen.findByTestId('stat-sessions')
+    expect(screen.getByTestId('gateway-status')).toHaveTextContent('Running')
+    expect(overviewCalls()).toBe(1)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000)
+    })
+    expect(overviewCalls()).toBe(2)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000)
+    })
+    expect(overviewCalls()).toBe(3)
   })
 
   it('shows every nav link with an icon and its name', async () => {

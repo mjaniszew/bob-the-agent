@@ -14,7 +14,7 @@ export interface SystemInfo {
   cpus: number | null
   memory: { used: number | null; limit: number | null } | null
   process_rss: number | null
-  disk: { used: number; total: number; path: string } | null
+  disk: { used: number; total: number } | null
 }
 
 export interface Overview {
