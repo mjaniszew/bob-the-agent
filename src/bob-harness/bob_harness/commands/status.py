@@ -111,13 +111,20 @@ def run_line(snapshot: dict[str, Any]) -> str:
     """One line describing a live run snapshot (``RunRegistry.snapshot`` or
     ``run.json``): ``agent running: <agent>[ (pipeline <p>)] for <elapsed>``
     plus `` · last: <status>`` and `` · <n> queued`` when present. A
-    placeholder entry (no agent yet) renders as ``routing…``."""
+    placeholder entry (no agent yet) renders as ``routing…``; a run owned by
+    the task loop / scheduler (``owned: false``) as ``agent running (task
+    loop/scheduler)``, and a snapshot without ``elapsed_s`` has no duration."""
+    if snapshot.get("owned") is False:  # task loop / scheduler: no details
+        return "agent running (task loop/scheduler)"
     agent = snapshot.get("agent")
     pipeline = snapshot.get("pipeline")
     what = str(agent) if agent else "routing…"
     if agent and pipeline:
         what += f" (pipeline {pipeline})"
-    line = f"agent running: {what} for {_human(snapshot.get('elapsed_s'))}"
+    line = f"agent running: {what}"
+    elapsed = snapshot.get("elapsed_s")
+    if elapsed is not None:  # unknown start time: no duration
+        line += f" for {_human(elapsed)}"
     last = snapshot.get("last_status")
     if last:
         line += f" · last: {last}"

@@ -47,6 +47,7 @@ __all__ = [
     "RunRegistry",
     "STALE_PENDING_S",
     "read_run_snapshot",
+    "unowned_run_snapshot",
 ]
 
 _LOG = logging.getLogger("bob_harness.runs")
@@ -59,6 +60,11 @@ CANCEL_TIMEOUT_S = 15.0
 # Backstop: a task-less entry (placeholder / continuation) older than this is
 # presumed orphaned (its turn starter died without finishing it); cancel()
 # drops it instead of only recording the reason.
+# Limitation: age is the only signal. A starter that is merely slow (e.g. a
+# router call stuck for > STALE_PENDING_S) is still alive when its entry is
+# dropped; when it later reaches attach() there is no entry, so its run is
+# untracked (no Stop, no queue, no run.json) — attach() logs a warning and the
+# run still settles the session normally.
 STALE_PENDING_S = 600.0
 
 
@@ -139,7 +145,10 @@ class RunRegistry:
         pipeline: str | None,
     ) -> RunInfo | None:
         """Give a placeholder/continuation entry its task; ``None`` (and nothing
-        tracked) when the session has no entry."""
+        tracked) when the session has no entry — the stale-entry backstop of
+        :meth:`cancel` may have dropped the placeholder of a starter that was
+        still running (see :data:`STALE_PENDING_S`); that run stays untracked
+        and only the warning below records it."""
         info = self._runs.get(session_id)
         if info is None:
             _LOG.warning("runs: attach for %s without an entry (ignored)", session_id)
@@ -293,6 +302,22 @@ class RunRegistry:
                 continue
             removed += 1
         return removed
+
+
+def unowned_run_snapshot() -> dict[str, Any]:
+    """Read-only stand-in for a busy session without a registry entry or
+    ``run.json`` — its run belongs to the task loop / scheduler (not
+    stoppable, not queueable, start time unknown)."""
+    return {
+        "agent": None,
+        "pipeline": None,
+        "surface": None,
+        "started_at": None,
+        "elapsed_s": None,
+        "last_status": None,
+        "queued": 0,
+        "owned": False,
+    }
 
 
 def read_run_snapshot(

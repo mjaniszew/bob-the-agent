@@ -385,11 +385,11 @@ describe('ChatPage', () => {
   })
 
   it('a 409 shows the server detail', async () => {
-    setup(() => ({ status: 409, body: { detail: 'session busy: agent_running (run owned by the task loop)' } }))
+    setup(() => ({ status: 409, body: { detail: 'session busy: agent_running (run owned by the task loop/scheduler)' } }))
     render(<ChatPage />, { wrapper: OverviewProvider })
     await send('hi')
     await waitFor(() =>
-      expect(screen.getByRole('log')).toHaveTextContent('session busy: agent_running (run owned by the task loop)'),
+      expect(screen.getByRole('log')).toHaveTextContent('session busy: agent_running (run owned by the task loop/scheduler)'),
     )
     expect(screen.getByRole('log')).not.toHaveTextContent('request failed')
   })

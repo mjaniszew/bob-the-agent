@@ -24,8 +24,9 @@ export interface RunBannerProps {
 
 const defaultClock = () => performance.now()
 
-/** `agent running: <agent> (pipeline <p>)` */
+/** `agent running: <agent> (pipeline <p>)`; a task-loop/scheduler run has no details. */
 function agentText(run: RunSnapshot): string {
+  if (run.owned === false) return 'agent running (task loop/scheduler)'
   let what = `agent running: ${run.agent ?? 'routing…'}`
   if (run.agent && run.pipeline) what += ` (pipeline ${run.pipeline})`
   return what
@@ -35,7 +36,9 @@ function agentText(run: RunSnapshot): string {
  * The pinned session's live agent run (fix-blocked-sessions R12): the
  * elapsed time is the snapshot's `elapsed_s` plus the local monotonic time
  * since it arrived, re-rendered every second. Stop (confirmed) interrupts the
- * run; a run owned by the task loop has no Stop.
+ * run. A run owned by the task loop/scheduler is read-only (no Stop, no
+ * elapsed time — its start is unknown); so is any snapshot without
+ * `elapsed_s`.
  */
 export function RunBanner({ run, receivedAt, onStop, clock = defaultClock }: RunBannerProps) {
   const [now, setNow] = useState(clock)
@@ -54,7 +57,9 @@ export function RunBanner({ run, receivedAt, onStop, clock = defaultClock }: Run
   }, [live, clock])
 
   if (!run) return null
-  const elapsed = run.elapsed_s + Math.max(0, now - receivedAt) / 1000
+  const owned = run.owned !== false
+  const elapsed =
+    owned && run.elapsed_s !== null ? run.elapsed_s + Math.max(0, now - receivedAt) / 1000 : null
   return (
     <div
       data-testid="run-banner"
@@ -65,13 +70,18 @@ export function RunBanner({ run, receivedAt, onStop, clock = defaultClock }: Run
       </span>
       {/* Announced: agent + last status; the ticking elapsed time is not live. */}
       <span data-testid="run-banner-text" role="status" className="min-w-0 flex-1 truncate">
-        {agentText(run)} ·{' '}
-        <span data-testid="run-elapsed" aria-live="off">
-          {formatDuration(elapsed)}
-        </span>
-        {run.last_status ? ` · last: ${run.last_status}` : ''}
+        {agentText(run)}
+        {elapsed !== null && (
+          <>
+            {' · '}
+            <span data-testid="run-elapsed" aria-live="off">
+              {formatDuration(elapsed)}
+            </span>
+          </>
+        )}
+        {owned && run.last_status ? ` · last: ${run.last_status}` : ''}
       </span>
-      {run.owned !== false && (
+      {owned && (
         <button
           type="button"
           data-testid="run-stop"

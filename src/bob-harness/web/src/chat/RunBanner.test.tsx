@@ -64,10 +64,21 @@ describe('RunBanner', () => {
     expect(onStop).toHaveBeenCalledOnce()
   })
 
-  it('a run owned by the task loop has no Stop button', () => {
-    render(<RunBanner run={{ ...RUN, owned: false }} receivedAt={0} clock={() => 0} onStop={vi.fn()} />)
-    expect(screen.getByTestId('run-banner')).toHaveTextContent('agent running: opencode')
+  it('a run owned by the task loop/scheduler is read-only: no Stop, no elapsed', () => {
+    const synthetic: RunSnapshot = {
+      agent: null, pipeline: null, surface: null, started_at: null,
+      elapsed_s: null, last_status: null, queued: 0, owned: false,
+    }
+    render(<RunBanner run={synthetic} receivedAt={0} clock={() => 0} onStop={vi.fn()} />)
+    expect(screen.getByTestId('run-banner').textContent?.trim()).toBe('●agent running (task loop/scheduler)')
     expect(screen.queryByTestId('run-stop')).toBeNull()
+    expect(screen.queryByTestId('run-elapsed')).toBeNull()
+  })
+
+  it('an owned run without elapsed_s shows no elapsed time', () => {
+    render(<RunBanner run={{ ...RUN, elapsed_s: null, last_status: null }} receivedAt={0} clock={() => 0} onStop={vi.fn()} />)
+    expect(screen.queryByTestId('run-elapsed')).toBeNull()
+    expect(screen.getByTestId('run-banner-text')).toHaveTextContent(/^agent running: opencode \(pipeline coding\)$/)
   })
 
   it('renders nothing without a run', () => {

@@ -1142,6 +1142,36 @@ def test_session_run_falls_back_to_run_json_when_unowned(
         assert rows[sid]["running"] is True and rows[sid]["stoppable"] is False
 
 
+def test_session_run_synthetic_when_busy_without_entry_or_run_json(
+    tmp_volume: Path, cfg: HarnessConfig
+) -> None:
+    """Final review 3: a busy session run by the task loop / scheduler (no
+    registry entry, no run.json) reports a read-only synthetic run."""
+    del tmp_volume
+    app, _adapter, _bus, manager = make_app(cfg, delay_s=0)
+    with TestClient(app) as client:
+        sid = client.post("/api/chat", json={"text": "hello"}, headers=HEADERS).json()[
+            "session_id"
+        ]
+        assert wait_idle(client, sid) == "idle"
+        directory = manager.sessions_root / sid
+        meta = json.loads((directory / "meta.json").read_text())
+        meta["state"] = "agent_running"
+        (directory / "meta.json").write_text(json.dumps(meta))
+        (directory / "run.json").unlink(missing_ok=True)
+        detail = client.get(f"/api/session/{sid}", headers=HEADERS).json()
+        assert detail["run"] == {
+            "agent": None,
+            "pipeline": None,
+            "surface": None,
+            "started_at": None,
+            "elapsed_s": None,
+            "last_status": None,
+            "queued": 0,
+            "owned": False,
+        }
+
+
 # ----------------------------------------------------------------------
 # fix-blocked-sessions Task 7: live run registry, /stop
 # ----------------------------------------------------------------------
@@ -1447,6 +1477,45 @@ def test_chat_busy_session_queues_message(tmp_volume: Path, cfg: HarnessConfig) 
     assert "too soon" in adapter.specs[1].prompt
     assert [f["text"] for f in _finals(cfg, sid)] == ["done", "done"]
 
+def test_chat_queued_transcript_write_failure_is_honest(
+    tmp_volume: Path, cfg: HarnessConfig, monkeypatch, caplog
+) -> None:
+    """Final review 2: the message is queued before the transcript line is
+    written; a failing write keeps it queued and says so (no 500)."""
+    from bob_harness.session import Session
+
+    del tmp_volume
+    app, adapter, _bus, manager = _gated_app(cfg)
+    original = Session.append_event
+
+    async def flaky(self, kind, data=None, *args, **kwargs):
+        if kind == "user" and isinstance(data, dict) and data.get("queued"):
+            raise OSError("disk full")
+        return await original(self, kind, data, *args, **kwargs)
+
+    monkeypatch.setattr(Session, "append_event", flaky)
+    with TestClient(app) as client:
+        sid = _start_running(client, "first")
+        with caplog.at_level("WARNING"):
+            busy = client.post(
+                "/api/chat", json={"text": "too soon", "session_id": sid}, headers=HEADERS
+            )
+        assert busy.status_code == 200
+        assert busy.json() == {
+            "queued": True,
+            "position": 1,
+            "session_id": sid,
+            "warning": "transcript write failed",
+        }
+        assert any("transcript" in r.getMessage() for r in caplog.records)
+        adapter.release(0)
+        assert _wait_for(lambda: len(adapter.specs) == 2, timeout_s=5)
+        adapter.release(1)
+        assert _wait_for(lambda: manager.runs.snapshot(sid) is None, timeout_s=5)
+        assert wait_idle(client, sid) == "idle"
+    assert "too soon" in adapter.specs[1].prompt
+
+
 def test_chat_two_queued_messages_run_as_one_turn(tmp_volume: Path, cfg: HarnessConfig) -> None:
     del tmp_volume
     app, adapter, _bus, manager = _gated_app(cfg)
@@ -1496,7 +1565,9 @@ def test_busy_unowned_session_still_409(tmp_volume: Path, cfg: HarnessConfig) ->
     with TestClient(app2) as client:
         busy = client.post("/api/chat", json={"text": "hey", "session_id": sid}, headers=HEADERS)
         assert busy.status_code == 409
-        assert busy.json()["detail"] == "session busy: agent_running (run owned by the task loop)"
+        assert busy.json()["detail"] == (
+            "session busy: agent_running (run owned by the task loop/scheduler)"
+        )
     assert _users(cfg, sid) == [{"text": "first"}]
     assert adapter2.specs == []
 
@@ -2039,3 +2110,6 @@ def test_handoff_registers_child_before_routing(
         d.name for d in manager.sessions_root.iterdir() if d.is_dir() and d.name != parent
     ]
     assert len(children) == 1 and not manager.runs.active(children[0])
+    # Final review 6: the early exit never leaves the child stuck mid-turn.
+    child_meta = json.loads((manager.sessions_root / children[0] / "meta.json").read_text())
+    assert child_meta["state"] == "failed"

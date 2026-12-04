@@ -130,7 +130,7 @@ from bob_harness.router import (
     resolve_run_profile,
     validate_handoff_block,
 )
-from bob_harness.runs import read_run_snapshot
+from bob_harness.runs import read_run_snapshot, unowned_run_snapshot
 from bob_harness.session import ACCEPTS_USER_MESSAGE, BUSY_STATES, Session
 from bob_harness.session_manager import SessionManager
 from bob_harness.skills import SkillsEngine
@@ -839,7 +839,7 @@ def create_app(
             )
         except BaseException as exc:
             # Early exit: never leave the session stuck mid-turn (a busy state
-            # without an entry reads as "owned by the task loop") — except at
+            # without an entry reads as "owned by the task loop/scheduler") — except at
             # shutdown (a cancel without a stop reason), where it propagates
             # untouched. Then drop the entry.
             try:
@@ -906,8 +906,10 @@ def create_app(
         streams via ``GET /api/chat/stream``. A message to a session with a
         live gateway run is queued (``{"queued": true, "position": n}``) and
         runs as the next turn when the run ends (D1); a busy session owned by
-        the task loop answers 409 (D6). Answers JSON (form-encoded bodies are
-        still accepted)."""
+        the task loop/scheduler answers 409 (D6). A queued message whose
+        transcript line cannot be written stays queued and the answer carries
+        ``"warning": "transcript write failed"``. Answers JSON (form-encoded
+        bodies are still accepted)."""
         if brain is None:  # pragma: no cover — constructor always provides one
             raise HTTPException(status_code=503, detail="router unavailable")
 
@@ -951,18 +953,32 @@ def create_app(
         runs = manager.runs
         # R2: an entry (live run, routing placeholder or flush continuation)
         # means busy -> queue; a busy state without one is owned by the task
-        # loop (D6). No await between this check and the register below.
+        # loop / scheduler (D6). No await between this check and the register
+        # below.
+        # Known limitation (pre-existing): the scheduler routes a session's
+        # turn without a registry entry and without holding a busy state for
+        # the whole routing window, so a chat message landing while it routes
+        # can pass this check and start a second turn on the same session.
         if runs.active(session.id) or session.state not in ACCEPTS_USER_MESSAGE:
             position = runs.enqueue(session.id, text)
             if position is None:
                 raise HTTPException(
                     status_code=409,
-                    detail=f"session busy: {session.state} (run owned by the task loop)",
+                    detail=(
+                        f"session busy: {session.state}"
+                        " (run owned by the task loop/scheduler)"
+                    ),
                 )
+            queued_body: dict = {"queued": True, "position": position, "session_id": session.id}
             try:
                 await session.append_event("user", {"text": text, "queued": True})
             except OSError as exc:
-                raise _storage_failure() from exc
+                # Already queued (it will run): say so honestly, no 500.
+                _LOG.warning(
+                    "session %s: queued message kept, transcript write failed: %s",
+                    session.id, exc,
+                )
+                queued_body["warning"] = "transcript write failed"
             await bus.publish(
                 "reply.chunk",
                 {
@@ -975,7 +991,7 @@ def create_app(
                     "source": "system",
                 },
             )
-            return JSONResponse({"queued": True, "position": position, "session_id": session.id})
+            return JSONResponse(queued_body)
         # R3: the placeholder covers the routing window (a /stop sets its reason).
         runs.register_pending(session.id, surface="web")
         try:
@@ -1140,7 +1156,13 @@ def create_app(
                 )
         run = None
         if meta["running"]:
-            run = manager.runs.snapshot(session_id) or read_run_snapshot(directory)
+            # Busy without an entry or run.json: the task loop / scheduler
+            # runs it (read-only stand-in, no Stop).
+            run = (
+                manager.runs.snapshot(session_id)
+                or read_run_snapshot(directory)
+                or unowned_run_snapshot()
+            )
         return JSONResponse(
             {
                 "session_id": session_id,
@@ -1449,8 +1471,25 @@ def create_app(
                 await _stop_before_spawn(child, route.agent, reason)
             else:
                 _spawn(child, adapter, spec, route, ref_key(cfg, route))
-        except BaseException:
-            manager.runs.finish(child.id, None)
+        except BaseException as exc:
+            # Like _start_turn: a non-shutdown early exit never leaves the
+            # child stuck mid-turn (busy without an entry reads as owned by
+            # the task loop / scheduler); a shutdown cancel propagates as is.
+            try:
+                shutdown = (
+                    isinstance(exc, asyncio.CancelledError)
+                    and manager.runs.cancel_reason(child.id) is None
+                )
+                if not shutdown and child.state in ("routing", "agent_running"):
+                    try:
+                        await manager.move(child, "failed")
+                    except Exception as move_exc:  # noqa: BLE001 — best effort
+                        _LOG.warning(
+                            "handoff child %s not moved to failed after %r: %s",
+                            child.id, exc, move_exc,
+                        )
+            finally:
+                manager.runs.finish(child.id, None)
             raise
         return JSONResponse(
             {

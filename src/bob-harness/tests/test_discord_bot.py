@@ -2002,13 +2002,13 @@ async def test_discord_busy_unowned_session_reply(
     before = len(transcript_records(cfg, session.id))
     await _send(bot, client, "how is it going?")
     assert client.sent_to[5100][-1] == (
-        "session busy: agent_running (run owned by the task loop)"
+        "session busy: agent_running (run owned by the task loop/scheduler)"
         " — /new to start a fresh conversation"
     )
     assert len(transcript_records(cfg, session.id)) == before
     await _send(bot, client, "/stop")
     assert client.sent_to[5100][-1] == (
-        "this run is owned by the task loop — not stoppable from chat"
+        "this run is owned by the task loop/scheduler — not stoppable from chat"
     )
     assert gated.specs == [] and bot.turn_tasks == ()
 

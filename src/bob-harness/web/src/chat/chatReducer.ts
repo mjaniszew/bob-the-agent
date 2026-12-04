@@ -53,10 +53,11 @@ export interface RunSnapshot {
   pipeline: string | null
   surface?: string | null
   started_at?: string | null
-  elapsed_s: number
+  /** null: start time unknown (a task-loop/scheduler run). */
+  elapsed_s: number | null
   last_status: string | null
   queued?: number
-  /** false: owned by the task loop (not stoppable, not queueable). */
+  /** false: owned by the task loop/scheduler (not stoppable, not queueable). */
   owned?: boolean
 }
 
@@ -145,7 +146,7 @@ function asRun(value: unknown): RunSnapshot | null {
     ...(raw as Partial<RunSnapshot>),
     agent: typeof raw.agent === 'string' ? raw.agent : null,
     pipeline: typeof raw.pipeline === 'string' ? raw.pipeline : null,
-    elapsed_s: typeof raw.elapsed_s === 'number' ? raw.elapsed_s : 0,
+    elapsed_s: typeof raw.elapsed_s === 'number' ? raw.elapsed_s : raw.elapsed_s === null ? null : 0,
     last_status: typeof raw.last_status === 'string' ? raw.last_status : null,
   }
 }

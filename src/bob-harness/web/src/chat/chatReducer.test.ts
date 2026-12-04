@@ -513,6 +513,16 @@ describe('chatReducer — running sessions', () => {
     expect(idle.sessionState).toBe('idle')
   })
 
+  it('a task-loop/scheduler run (owned false, no start time) keeps elapsed_s null', () => {
+    const base = run([resumed()])
+    const synthetic = {
+      agent: null, pipeline: null, surface: null, started_at: null,
+      elapsed_s: null, last_status: null, queued: 0, owned: false,
+    }
+    const s = chatReducer(base, { type: 'runRefreshed', sessionId: 'BBBBBBBB', sessionState: 'agent_running', run: synthetic, at: 3 })
+    expect(s.run).toEqual(synthetic)
+  })
+
   it('restored carries the run snapshot', () => {
     const s = chatReducer(initialChatState, {
       type: 'restored',
@@ -534,8 +544,8 @@ describe('chatReducer — running sessions', () => {
 
   it('requestFailed shows the server detail when there is one', () => {
     const s = run([
-      { type: 'requestFailed', status: 409, detail: 'session busy: agent_running (run owned by the task loop)' },
+      { type: 'requestFailed', status: 409, detail: 'session busy: agent_running (run owned by the task loop/scheduler)' },
     ])
-    expect(lines(s)).toEqual(['[error] session busy: agent_running (run owned by the task loop)'])
+    expect(lines(s)).toEqual(['[error] session busy: agent_running (run owned by the task loop/scheduler)'])
   })
 })

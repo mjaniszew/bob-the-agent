@@ -29,7 +29,7 @@ from bob_harness.errors import SessionBusyError
 from bob_harness.gateway.reply_format import split_reply
 from bob_harness.persist import read_jsonl
 from bob_harness.pipelines import is_status_tick
-from bob_harness.runs import read_run_snapshot
+from bob_harness.runs import read_run_snapshot, unowned_run_snapshot
 from bob_harness.session import BUSY_STATES, STATES
 
 __all__ = ["default_registry"]
@@ -130,7 +130,8 @@ def _history_event(event: dict) -> bool:
 def _run_snapshot(ctx: CommandContext, session_id: str, meta: dict | None = None) -> dict | None:
     """Live run of a session: the in-process registry, else the ``run.json``
     snapshot (the terminal CLI is another process) — the latter only while
-    the session's meta state is busy (a leftover file is ignored). ``meta``
+    the session's meta state is busy (a leftover file is ignored), else a
+    read-only ``owned: false`` stand-in (task loop / scheduler). ``meta``
     is read from disk when not given."""
     snapshot = ctx.run_registry().snapshot(session_id)
     if snapshot is not None:
@@ -140,7 +141,8 @@ def _run_snapshot(ctx: CommandContext, session_id: str, meta: dict | None = None
         meta = _read_meta(directory / "meta.json")
     if meta is None or meta.get("state") not in BUSY_STATES:
         return None
-    return read_run_snapshot(directory)
+    # Busy without an entry or run.json: the task loop / scheduler runs it.
+    return read_run_snapshot(directory) or unowned_run_snapshot()
 
 
 def _render_event(event: dict) -> str:
@@ -389,7 +391,8 @@ async def _stop(ctx: CommandContext, args: str) -> CommandResult:
         meta = _read_meta(ctx.manager.sessions_root / session_id / "meta.json")
         if meta is not None and meta.get("state") in BUSY_STATES:
             return CommandResult(
-                text="this run is owned by the task loop — not stoppable from chat", ok=False
+                text="this run is owned by the task loop/scheduler — not stoppable from chat",
+                ok=False,
             )
         return CommandResult(text=f"nothing running in session {session_id}", ok=False)
     dropped = await runs.cancel(session_id, reason=_STOP_REASON)

@@ -22,7 +22,8 @@ Parity notes (deliberate, documented):
 - Live runs (fix-blocked-sessions) mirror the gateway: each turn is tracked
   in the shared ``manager.runs`` registry; a message to a running session is
   queued and flushed as the next turn; ``/stop`` cancels the run; a busy
-  session without an entry is owned by the task loop (refused honestly).
+  session without an entry is owned by the task loop/scheduler (refused
+  honestly).
 - ``_assemble_prompt`` duplicates the gateway helper (memory digests when
   ``route.need_context``, skill bodies for ``route.skill_hints``, input last);
   R12 may extract a shared builder.
@@ -371,7 +372,7 @@ class DiscordBot:
         """One chat message. A session with a live gateway run (a registry
         entry: running, routing placeholder or flush continuation) queues the
         message as the next turn (D1/R2); a busy session without one is owned
-        by the task loop and is refused (D6). Otherwise a placeholder entry is
+        by the task loop/scheduler and is refused (D6). Otherwise a placeholder entry is
         registered (R3) — no await between the busy check and that — and the
         turn starts."""
         text = str(getattr(message, "content", "") or "")
@@ -389,7 +390,7 @@ class DiscordBot:
             if position is None:
                 await self._send(
                     channel,
-                    f"session busy: {session.state} (run owned by the task loop)"
+                    f"session busy: {session.state} (run owned by the task loop/scheduler)"
                     " — /new to start a fresh conversation",
                 )
                 return
@@ -502,7 +503,7 @@ class DiscordBot:
             )
         except BaseException as exc:
             # Early exit: never leave the session stuck mid-turn (a busy state
-            # without an entry reads as "owned by the task loop") — except at
+            # without an entry reads as "owned by the task loop/scheduler") — except at
             # shutdown (a cancel without a stop reason). Then drop the entry.
             shutdown = (
                 isinstance(exc, asyncio.CancelledError)

@@ -394,7 +394,7 @@ The left menu and the chat sessions panel remember their collapsed state in the 
 
 Text messages starting with a registered command (e.g. `/sessions` sent as a plain message) are handled by the same harness command layer; any other `/word` gets "unknown command — try /help" and is never sent to an agent. Text like `/etc/hosts what is this?` is not command-shaped and goes to the agent as usual.
 
-#### Running Session: `queued`, `[stopped]`, `run owned by the task loop`
+#### Running Session: `queued`, `[stopped]`, `run owned by the task loop/scheduler`
 
 Older builds refused to resume a session while its agent was running (`busy (agent_running) — try again when the run finishes`) and the web chat answered such messages with a 409. That is gone: running sessions can be resumed, questioned and stopped from every surface (see [ARCHITECTURE.md → Running sessions](ARCHITECTURE.md#running-sessions)).
 
@@ -403,7 +403,7 @@ Older builds refused to resume a session while its agent was running (`busy (age
 - **`[stopped] stopped by user`** (Discord: `⏹️ [stopped] stopped by user`): the run was interrupted with `/stop` (or the web **Stop** button). The agent's process group was killed and queued messages were dropped; the reply lists them (`dropped 1 queued message: "…"`). The session accepts the next message. Check that nothing survived: `docker exec bob-the-agent sh -c 'ps -eo pid,args | grep -E "[o]pencode|[h]ermes"'`.
 - **`the run in session ABCD2345 is already finishing`**: the agent had already produced its final answer when `/stop` arrived; nothing was cancelled.
 - **`nothing running in session ABCD2345`**: the run ended before `/stop` arrived.
-- **`session busy: agent_running (run owned by the task loop)`** (web 409; Discord adds ` — /new to start a fresh conversation`) and **`this run is owned by the task loop — not stoppable from chat`**: the session is being run by the task loop or scheduler, not by a chat turn. It can be resumed and read, but messages cannot be queued and it cannot be stopped from chat. Wait for the task to finish, or start a fresh conversation with `/new`.
+- **`session busy: agent_running (run owned by the task loop/scheduler)`** (web 409; Discord adds ` — /new to start a fresh conversation`) and **`this run is owned by the task loop/scheduler — not stoppable from chat`**: the session is being run by the task loop or scheduler, not by a chat turn. It can be resumed and read, but messages cannot be queued and it cannot be stopped from chat. The web chat shows a read-only `agent running (task loop/scheduler)` banner without Stop. Wait for the task to finish, or start a fresh conversation with `/new`.
 - **`/stop is not available in terminal — run /stop from the web UI or Discord`**: the terminal CLI is a separate process with no handle on the run; `docker exec bob-the-agent bob-harness session <id>` still shows its progress (from `sessions/<ID>/run.json`).
 - **Web banner stays after the run ended**: the page refreshes the run every 15 s and after a stream reconnect; reload the page if it persists. A `run.json` left by a crashed process is removed at the next start.
 

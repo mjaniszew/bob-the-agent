@@ -120,7 +120,7 @@ Without a user/role allowlist (`DISCORD_ALLOWED_USERS` / `DISCORD_ALLOWED_ROLES`
 - `/status` (or `/session "<id>"`) shows how long the agent has been running and its last progress line.
 - `/stop` interrupts the agent (its process is killed) and drops queued messages: `stopped the running agent in session ABCD2345` (plus `dropped 1 queued message: "…"`). The run ends with `⏹️ [stopped] stopped by user`, and the session accepts your next message. If the agent was already delivering its answer, `/stop` replies `the run in session ABCD2345 is already finishing`.
 - `/new` while the session is running opens a fresh thread without archiving the running session; its output keeps arriving in the original channel.
-- Sessions run by the task loop or scheduler can be resumed and read, but not stopped or messaged from chat: `/stop` replies `this run is owned by the task loop — not stoppable from chat`, a message replies `session busy: agent_running (run owned by the task loop) — /new to start a fresh conversation`.
+- Sessions run by the task loop or scheduler can be resumed and read, but not stopped or messaged from chat: `/stop` replies `this run is owned by the task loop/scheduler — not stoppable from chat`, a message replies `session busy: agent_running (run owned by the task loop/scheduler) — /new to start a fresh conversation`.
 
 ### How replies look in Discord
 

@@ -718,6 +718,39 @@ async def test_session_resume_busy_without_registry_uses_run_json(cfg) -> None:
     assert "· last: [status] step 1 done" in result.text
 
 
+_UNOWNED_RUN = {
+    "agent": None,
+    "pipeline": None,
+    "surface": None,
+    "started_at": None,
+    "elapsed_s": None,
+    "last_status": None,
+    "queued": 0,
+    "owned": False,
+}
+
+
+async def test_session_resume_busy_unowned_gets_synthetic_run(cfg) -> None:
+    """A busy session with no registry entry and no run.json (task loop /
+    scheduler) still reports a (read-only) run."""
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "Task run")
+    set_state(manager, sid, "agent_running")
+    (manager.sessions_root / sid / "run.json").unlink(missing_ok=True)
+    result = await default_registry().dispatch(f"/session {sid}", ctx(cfg, SessionManager(cfg)))
+    assert result.data["run"] == _UNOWNED_RUN
+    assert result.text.splitlines()[1] == "agent running (task loop/scheduler)"
+
+
+async def test_status_busy_unowned_current_session(cfg) -> None:
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "Task run")
+    set_state(manager, sid, "agent_running")
+    (manager.sessions_root / sid / "run.json").unlink(missing_ok=True)
+    result = await default_registry().dispatch("/status", ctx(cfg, manager, current=sid))
+    assert result.text.endswith(f"\nsession {sid}: agent running (task loop/scheduler)")
+
+
 async def test_session_resume_idle_has_no_run(cfg) -> None:
     manager = SessionManager(cfg)
     sid = await make_session(manager, "Done")
@@ -749,7 +782,13 @@ def test_run_line_formats() -> None:
     )
     assert run_line({"agent": None, "elapsed_s": 3}) == "agent running: routing… for 3s"
     assert run_line({"agent": "hermes", "elapsed_s": 72 * 60}) == "agent running: hermes for 1h12m"
-    assert run_line({"agent": "hermes"}) == "agent running: hermes for 0s"
+    assert run_line({"agent": "hermes"}) == "agent running: hermes"
+    assert run_line(_UNOWNED_RUN) == "agent running (task loop/scheduler)"
+    assert run_line({**_UNOWNED_RUN, "agent": "hermes"}) == "agent running (task loop/scheduler)"
+    # an owned snapshot without a start time renders without a duration
+    assert run_line({"agent": "hermes", "started_at": None, "elapsed_s": None}) == (
+        "agent running: hermes"
+    )
 
 
 async def test_status_adds_current_session_run_line(cfg) -> None:
@@ -873,7 +912,7 @@ async def test_stop_task_loop_owned_run(cfg) -> None:
     set_state(manager, sid, "agent_running")  # busy, no registry entry (D6)
     result = await default_registry().dispatch("/stop", ctx(cfg, manager, current=sid))
     assert result.ok is False
-    assert result.text == "this run is owned by the task loop — not stoppable from chat"
+    assert result.text == "this run is owned by the task loop/scheduler — not stoppable from chat"
 
 
 async def test_stop_not_on_terminal(cfg) -> None:

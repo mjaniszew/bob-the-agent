@@ -483,12 +483,12 @@ describe('useChatSession — running sessions', () => {
     mockFetch({
       'POST /api/chat': () => ({
         status: 409,
-        body: { detail: 'session busy: agent_running (run owned by the task loop)' },
+        body: { detail: 'session busy: agent_running (run owned by the task loop/scheduler)' },
       }),
     })
     const { result } = renderHook(() => useChatSession())
     await act(() => result.current.send('x', io()))
-    expect(lines(result).at(-1)).toBe('[error] session busy: agent_running (run owned by the task loop)')
+    expect(lines(result).at(-1)).toBe('[error] session busy: agent_running (run owned by the task loop/scheduler)')
   })
 
   it('resuming a running session keeps its run and the prompt stays usable', async () => {
@@ -652,6 +652,34 @@ describe('useChatSession — run snapshot refresh', () => {
     })
     await waitFor(() => expect(result.current.state.run).toBeNull())
     expect(fetchFn.mock.calls.some(([u]) => u === '/api/session/BBBBBBBB?tail=1')).toBe(true)
+  })
+
+  it('a synthetic task-loop run is polled on the interval only (no refresh loop)', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const SYNTH = {
+      agent: null, pipeline: null, surface: null, started_at: null,
+      elapsed_s: null, last_status: null, queued: 0, owned: false,
+    }
+    const fetchFn = mockFetch({
+      'POST /api/chat': { ...ANSWER, data: { state: 'agent_running', run: null } },
+      '/api/session/BBBBBBBB?tail=500': { events: [] },
+      '/api/session/BBBBBBBB?tail=1': { session_id: 'BBBBBBBB', state: 'agent_running', events: [], run: SYNTH },
+    })
+    const polls = () => fetchFn.mock.calls.filter(([u]) => u === '/api/session/BBBBBBBB?tail=1').length
+    const { result } = renderHook(() => useChatSession())
+    await act(() => result.current.continueSession('BBBBBBBB'))
+    // busy without a snapshot: one immediate fetch, which brings the synthetic run
+    await waitFor(() => expect(result.current.state.run).toEqual(SYNTH))
+    expect(polls()).toBe(1)
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(polls()).toBe(1)
+    await act(async () => {
+      vi.advanceTimersByTime(15_000)
+    })
+    await waitFor(() => expect(polls()).toBe(2))
+    expect(result.current.state.run).toEqual(SYNTH)
   })
 
   it('refreshes the snapshot when the stream reconnects', async () => {
