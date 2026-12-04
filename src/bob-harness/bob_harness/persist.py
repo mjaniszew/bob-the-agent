@@ -37,6 +37,7 @@ __all__ = [
     "MarkdownAppender",
     "append_text",
     "read_jsonl",
+    "write_json_atomic",
 ]
 
 
@@ -153,6 +154,32 @@ def append_text(path: str | os.PathLike, text: str) -> int:
     return MarkdownAppender(path).append(text)
 
 
+def write_json_atomic(path: str | os.PathLike, obj: object) -> None:
+    """Write ``obj`` as one compact JSON line to ``path`` atomically.
+
+    The data goes to ``<path>.tmp`` (write -> flush -> fsync), is installed
+    with ``os.replace``, and the parent directory fd is fsynced so the rename
+    is durable. Readers observe either the old or the new content, never a
+    mix. Parent directories are created lazily. :class:`OSError` propagates.
+    """
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(target.name + ".tmp")
+    data = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    with open(tmp_path, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, target)
+    dir_fd = os.open(target.parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass  # not every filesystem supports directory fsync
+    finally:
+        os.close(dir_fd)
+
+
 class AtomicCounter:
     """Atomically rewritten JSON counter file (design P1.3).
 
@@ -195,25 +222,8 @@ class AtomicCounter:
         return self._data
 
     def _write_atomic(self, mapping: dict) -> None:
-        """Write ``mapping`` to ``path`` atomically (write tmp -> fsync ->
-        os.replace -> fsync parent directory fd)."""
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self._path.with_name(self._path.name + ".tmp")
-        data = (
-            json.dumps(mapping, ensure_ascii=False, separators=(",", ":")) + "\n"
-        ).encode("utf-8")
-        with open(tmp_path, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, self._path)
-        dir_fd = os.open(self._path.parent, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        except OSError:
-            pass  # not every filesystem supports directory fsync
-        finally:
-            os.close(dir_fd)
+        """Write ``mapping`` to ``path`` atomically (see :func:`write_json_atomic`)."""
+        write_json_atomic(self._path, mapping)
 
     def load(self) -> dict:
         """Re-read the file if it exists (tolerating a torn final line by

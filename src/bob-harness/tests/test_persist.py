@@ -10,7 +10,14 @@ from collections.abc import Iterator
 import pytest
 
 import bob_harness.persist
-from bob_harness.persist import AtomicCounter, JsonlWriter, MarkdownAppender, append_text, read_jsonl
+from bob_harness.persist import (
+    AtomicCounter,
+    JsonlWriter,
+    MarkdownAppender,
+    append_text,
+    read_jsonl,
+    write_json_atomic,
+)
 
 
 @pytest.fixture
@@ -187,3 +194,15 @@ def test_counter_get_and_bump_semantics(tmp_path: pathlib.Path) -> None:
     assert counter.get("n") == 3
     assert counter.bump("missing", 5)["missing"] == 5
     assert json.loads(path.read_text(encoding="utf-8"))["n"] == 3
+
+
+def test_write_json_atomic_replaces_whole_file_without_tmp_leftovers(
+    tmp_path: pathlib.Path, fsync_calls: list[int]
+) -> None:
+    target = tmp_path / "nested" / "run.json"
+    write_json_atomic(target, {"agent": "hermes", "n": 1})
+    write_json_atomic(target, {"agent": "opencode"})
+    assert json.loads(target.read_text(encoding="utf-8")) == {"agent": "opencode"}
+    assert target.read_text(encoding="utf-8").endswith("\n")
+    assert sorted(p.name for p in target.parent.iterdir()) == ["run.json"]
+    assert fsync_calls  # durable: file (and directory) fsynced
