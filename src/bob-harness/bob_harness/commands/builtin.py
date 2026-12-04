@@ -1,5 +1,5 @@
 """Built-in harness commands: ``/help`` ``/sessions`` ``/session`` ``/new``
-``/clear`` ``/status``.
+``/clear`` ``/status`` ``/stop``.
 
 Handlers read ``meta.json`` and ``transcript.jsonl`` directly (no
 :class:`~bob_harness.session.Session` is loaded, so no writer is attached)
@@ -7,7 +7,9 @@ and return *intents* (``switch_session``, ``new_session``) that each surface
 applies. The one mutation is ``/clear``: it deletes sessions through
 :meth:`~bob_harness.session_manager.SessionManager.delete` (validated,
 busy-safe, registry-evicting) and returns ``new_session`` when the caller's
-current session was among the deleted ones.
+current session was among the deleted ones. ``/stop`` cancels the current
+session's run through the shared :class:`~bob_harness.runs.RunRegistry`; the
+surface's run task writes the transcript note and moves the state.
 """
 
 from __future__ import annotations
@@ -359,6 +361,44 @@ async def _status(ctx: CommandContext, args: str) -> CommandResult:
     return CommandResult(text=text)
 
 
+_STOP_REASON = "stopped by user"
+
+
+async def _stop(ctx: CommandContext, args: str) -> CommandResult:
+    """Cancel the current session's gateway-owned run and drop its queue.
+
+    A registry entry decides "running" (it may outlive the busy state for a
+    moment while queued messages are flushed); a busy session without one is
+    owned by the task loop / scheduler and cannot be stopped from chat."""
+    session_id = ctx.current_session_id
+    if not session_id or _SESSION_ID_RE.fullmatch(session_id) is None:
+        return CommandResult(text="no session to stop", ok=False)
+    runs = ctx.run_registry()
+    if not runs.active(session_id):
+        meta = _read_meta(ctx.manager.sessions_root / session_id / "meta.json")
+        if meta is not None and meta.get("state") in BUSY_STATES:
+            return CommandResult(
+                text="this run is owned by the task loop — not stoppable from chat", ok=False
+            )
+        return CommandResult(text=f"nothing running in session {session_id}", ok=False)
+    dropped = await runs.cancel(session_id, reason=_STOP_REASON)
+    if dropped is None:  # the run ended while we looked
+        return CommandResult(text=f"nothing running in session {session_id}", ok=False)
+    if isinstance(dropped, str):  # FINISHING: settling, nothing was cancelled
+        return CommandResult(
+            text=f"the run in session {session_id} is already finishing",
+            data={"session_id": session_id, "dropped": []},
+        )
+    lines = [f"stopped the running agent in session {session_id}"]
+    if dropped:
+        noun = "message" if len(dropped) == 1 else "messages"
+        quoted = ", ".join(f'"{text}"' for text in dropped)
+        lines.append(f"dropped {len(dropped)} queued {noun}: {quoted}")
+    return CommandResult(
+        text="\n".join(lines), data={"session_id": session_id, "dropped": dropped}
+    )
+
+
 def default_registry() -> CommandRegistry:
     """A registry holding every built-in command (``/help`` lists its own registry)."""
     registry = CommandRegistry()
@@ -400,4 +440,11 @@ def default_registry() -> CommandRegistry:
         ),
     )
     registry.register("status", _status, usage="/status", summary="harness status report")
+    registry.register(
+        "stop",
+        _stop,
+        usage="/stop",
+        summary="stop the agent running in the current session (drops queued messages)",
+        surfaces=frozenset({"web", "discord"}),
+    )
     return registry

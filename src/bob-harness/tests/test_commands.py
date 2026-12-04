@@ -778,3 +778,96 @@ async def test_status_idle_current_is_unchanged(cfg) -> None:
     assert result.text == build_status(cfg)
     none = await default_registry().dispatch("/status", ctx(cfg, manager, current="idle"))
     assert none.text == build_status(cfg)
+
+
+async def test_stop_without_current_session(cfg) -> None:
+    result = await default_registry().dispatch("/stop", ctx(cfg, SessionManager(cfg)))
+    assert result.ok is False and result.text == "no session to stop"
+
+
+async def test_stop_idle_current_session(cfg) -> None:
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "Done")
+    set_state(manager, sid, "idle")
+    result = await default_registry().dispatch("/stop", ctx(cfg, manager, current=sid))
+    assert result.ok is False and result.text == f"nothing running in session {sid}"
+
+
+async def test_stop_cancels_running_task_and_drops_queue(cfg) -> None:
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "Long run")
+    set_state(manager, sid, "agent_running")
+    task = asyncio.create_task(_sleeper())
+    manager.runs.register(sid, task, agent="hermes", pipeline=None, surface="web")
+    manager.runs.enqueue(sid, "later")
+    result = await default_registry().dispatch("/stop", ctx(cfg, manager, current=sid))
+    assert task.cancelled()
+    assert result.ok and result.command == "stop"
+    assert result.text == (
+        f'stopped the running agent in session {sid}\ndropped 1 queued message: "later"'
+    )
+    assert result.data == {"session_id": sid, "dropped": ["later"]}
+    assert manager.runs.cancel_reason(sid) == "stopped by user"
+
+
+async def test_stop_lists_several_dropped_messages_and_uses_ctx_runs(cfg) -> None:
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "Long run")
+    set_state(manager, sid, "routing")
+    runs = SessionManager(cfg).runs
+    runs.register_pending(sid, surface="discord")
+    runs.enqueue(sid, "a")
+    runs.enqueue(sid, "b")
+    result = await default_registry().dispatch(
+        "/stop", ctx(cfg, manager, "discord", current=sid, runs=runs)
+    )
+    assert result.ok
+    assert result.text.splitlines()[1] == 'dropped 2 queued messages: "a", "b"'
+
+
+async def test_stop_without_queue_has_no_dropped_line(cfg) -> None:
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "Long run")
+    set_state(manager, sid, "agent_running")
+    task = asyncio.create_task(_sleeper())
+    manager.runs.register(sid, task, agent="hermes", pipeline=None, surface="web")
+    result = await default_registry().dispatch("/stop", ctx(cfg, manager, current=sid))
+    assert result.text == f"stopped the running agent in session {sid}"
+    assert result.data == {"session_id": sid, "dropped": []}
+
+
+async def test_stop_settling_run_is_already_finishing(cfg) -> None:
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "Long run")
+    set_state(manager, sid, "relaying")
+    task = asyncio.create_task(_sleeper())
+    try:
+        manager.runs.register(sid, task, agent="hermes", pipeline=None, surface="web")
+        manager.runs.mark_settling(sid)
+        result = await default_registry().dispatch("/stop", ctx(cfg, manager, current=sid))
+        assert not task.cancelled() and not task.done()
+    finally:
+        task.cancel()
+    assert result.ok and result.text == f"the run in session {sid} is already finishing"
+    assert result.data == {"session_id": sid, "dropped": []}
+
+
+async def test_stop_task_loop_owned_run(cfg) -> None:
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "Task run")
+    set_state(manager, sid, "agent_running")  # busy, no registry entry (D6)
+    result = await default_registry().dispatch("/stop", ctx(cfg, manager, current=sid))
+    assert result.ok is False
+    assert result.text == "this run is owned by the task loop — not stoppable from chat"
+
+
+async def test_stop_not_on_terminal(cfg) -> None:
+    assert "stop" not in {c.name for c in default_registry().commands_for("terminal")}
+    result = await default_registry().dispatch("/stop", ctx(cfg, SessionManager(cfg), "terminal"))
+    assert result.ok is False and result.text == "/stop is not available in terminal"
+
+
+async def test_help_lists_stop_on_web_and_discord(cfg) -> None:
+    for surface in ("web", "discord"):
+        result = await default_registry().dispatch("/help", ctx(cfg, SessionManager(cfg), surface))
+        assert "/stop" in result.text

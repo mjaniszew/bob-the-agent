@@ -196,3 +196,10 @@ def test_clear_unknown_target(cfg: HarnessConfig, capsys: pytest.CaptureFixture[
 def test_help_lists_clear(cfg: HarnessConfig, capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["help"]) == 0
     assert "/clear [id|status]" in capsys.readouterr().out
+
+
+def test_stop_is_not_a_terminal_command(
+    cfg: HarnessConfig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["stop"]) == 1
+    assert "/stop is not available in terminal" in capsys.readouterr().out
