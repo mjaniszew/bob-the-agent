@@ -136,6 +136,7 @@ def test_new_chat_unpins(page, ui_server) -> None:
 def test_typed_session_command_resumes_and_continues(page, ui_server) -> None:
     open_chat(page, ui_server["base_url"])
     sid = _first_turn(page)
+    page.evaluate("sessionStorage.clear()")  # forget the kept pin (fix-blocked-sessions)
     open_chat(page, ui_server["base_url"])  # reload: unpinned
     assert "no session" in _label(page)
     send(page, f'/session "{sid}"')

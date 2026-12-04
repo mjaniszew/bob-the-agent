@@ -182,7 +182,8 @@ def test_failed_send_restores_text(chat) -> None:
     chat.route("**/api/chat", lambda route: route.fulfill(
         status=404, content_type="application/json", body='{"detail": "unknown session id"}'))
     send(chat, "keep me")
-    chat.wait_for_selector(f"{LOG} >> text=request failed: 404")
+    chat.wait_for_selector(f"{LOG} .msg-error >> text=unknown session id")  # the server detail
+    assert "request failed" not in chat.inner_text(LOG)
     assert chat.locator(f"{LOG} .msg-user .body").all_inner_texts() == ["keep me"]
     assert chat.input_value("#chat-text") == "keep me"
 
