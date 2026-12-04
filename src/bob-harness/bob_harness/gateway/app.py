@@ -290,7 +290,18 @@ def create_app(
     if not (web_dir / "index.html").is_file():
         _LOG.warning("%s (looked in %s)", NOT_BUILT_DETAIL, web_dir)
 
-    app = FastAPI(title="bob-harness-gateway")
+    @contextlib.asynccontextmanager
+    async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
+        """R4: on shutdown, mark the app so ending runs never flush queued
+        messages into a new run."""
+        app_.state.shutting_down = False
+        try:
+            yield
+        finally:
+            app_.state.shutting_down = True
+
+    app = FastAPI(title="bob-harness-gateway", lifespan=lifespan)
+    app.state.shutting_down = False
     app.state.limiter = limiter
     app.state.ui_sessions = ui_sessions
     app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
@@ -522,14 +533,35 @@ def create_app(
             _LOG.warning("session %s post-run moves skipped: %s", session.id, exc)
 
     async def _settle_run(session: Session, *, shutdown: bool) -> None:
-        """End of a run (R1/R2): move ``relaying`` -> ``idle`` (shielded: a
-        cancel cannot abort it half-way), then drop the registry entry owned
-        by this task — ALWAYS, in the innermost ``finally``."""
+        """End of a run (R1/R2/R4): take the queue while still busy, move
+        ``relaying`` -> ``idle`` (shielded: a cancel cannot abort it half-way),
+        take what queued meanwhile, then either keep the entry as a
+        continuation and start the flush turn (queue non-empty, session idle,
+        no shutdown) or drop the entry owned by this task — the drop sits in
+        the innermost ``finally`` so it ALWAYS runs. Nothing awaits between
+        the last ``take_queue`` and ``continue_``/``finish``, so no message
+        can slip between them."""
+        runs = manager.runs
         task = asyncio.current_task()
+        flushing = False
         try:
+            queued = runs.take_queue(session.id)
             await asyncio.shield(_post_run_moves(session))
+            queued += runs.take_queue(session.id)
+            if queued:
+                if shutdown or getattr(app.state, "shutting_down", False):
+                    _LOG.info("session %s: %d queued message(s) dropped at shutdown",
+                              session.id, len(queued))
+                elif session.state != "idle":
+                    _LOG.warning("session %s ended %s: %d queued message(s) dropped",
+                                 session.id, session.state, len(queued))
+                else:
+                    runs.continue_(session.id)
+                    flushing = True
+                    _spawn_flush(session, "\n\n".join(queued))
         finally:
-            manager.runs.finish(session.id, task)
+            if not flushing:
+                runs.finish(session.id, task)
 
     def _reap_unstarted(session: Session, route: Route, task: asyncio.Task) -> None:
         """Done callback: a task cancelled before its first step never ran its
@@ -693,79 +725,22 @@ def create_app(
         response.delete_cookie(_COOKIE_NAME, path="/", httponly=True, samesite="lax")
         return response
 
-    # ------------------------------------------------------------------
-    # Chat turn
-    # ------------------------------------------------------------------
-    @app.post("/api/chat", dependencies=[Depends(require_auth)])
-    @limiter.limit(lambda: f"{cfg.rate_limit.per_minute}/minute")
-    async def chat(request: Request) -> Response:
-        """One chat turn: auth -> id guard -> harness command dispatch (a
-        command is answered directly: no session, no router, no adapter) ->
-        get_or_create -> route_async ->
-        route line (+ fallback marker) -> spawn the adapter run task; the run
-        streams via ``GET /api/chat/stream``. Answers JSON (form-encoded
-        bodies are still accepted)."""
-        if brain is None:  # pragma: no cover — constructor always provides one
-            raise HTTPException(status_code=503, detail="router unavailable")
-
-        content_type = request.headers.get("content-type", "").lower()
-        if content_type.startswith("application/x-www-form-urlencoded"):
-            form = await request.form()
-            text = str(form.get("text") or "")
-            raw_session_id = str(form.get("session_id") or "").strip() or None
-        else:
-            try:
-                chat_in = ChatIn.model_validate_json(await request.body())
-            except ValidationError as exc:
-                raise HTTPException(status_code=422, detail="invalid chat body") from exc
-            text = chat_in.text
-            raw_session_id = (chat_in.session_id or "").strip() or None
-        if not text or not text.strip():
-            raise HTTPException(status_code=422, detail="text must be non-empty")
-
-        if raw_session_id is not None and _ID_GUARD.fullmatch(raw_session_id) is None:
-            raise _not_found()
-        command_result = await commands.dispatch(
-            text,
-            CommandContext(
-                cfg=cfg,
-                manager=manager,
-                surface="web",
-                current_session_id=raw_session_id,
-                runs=manager.runs,
-            ),
-        )
-        if command_result is not None:
-            _LOG.info("command /%s surface=web ok=%s", command_result.command, command_result.ok)
-            return _command_response(command_result, raw_session_id)
-        try:
-            session = await manager.get_or_create(raw_session_id, channel_handle=None)
-        except ValueError as exc:
-            raise _not_found("unknown session id") from exc
-        except OSError as exc:
-            raise _storage_failure() from exc
-        created_new = raw_session_id is None
-        # Busy check BEFORE the append: a rejected message never hits the transcript.
-        if session.state not in ACCEPTS_USER_MESSAGE:
-            raise HTTPException(status_code=409, detail=f"session busy: {session.state}")
-        try:
-            await session.append_event("user", {"text": text})
-        except OSError as exc:
-            raise _storage_failure() from exc
-
+    async def _start_turn(session: Session, text: str, *, created_new: bool = False) -> dict:
+        """Route + spawn one chat turn for ``text`` (the ``user`` line is
+        already on the transcript) and return the chat JSON body. The caller
+        holds the session's registry entry (a placeholder from :func:`chat`,
+        or the continuation of a queue flush); every early exit drops it
+        (``finish(sid, None)``), and a ``/stop`` that landed on it before the
+        spawn ends the turn ``failed`` with a stopped final (R3). Raises
+        :class:`HTTPException` (409 FSM, 422, 503) like the chat route."""
         pre_len = _transcript_length(session)
         try:
-            if session.state != "routing":
-                try:
-                    await manager.move(session, "routing")
-                except OSError as exc:
-                    raise _storage_failure() from exc
-        except SessionFSMError as exc:
-            raise HTTPException(status_code=409, detail=f"illegal session transition: {exc}") from exc
-        # R3: the placeholder covers the routing window (a /stop sets its reason).
-        manager.runs.register_pending(session.id, surface="web")
-        try:
             try:
+                if session.state != "routing":
+                    try:
+                        await manager.move(session, "routing")
+                    except OSError as exc:
+                        raise _storage_failure() from exc
                 route = await brain.route_async(text, session=session, session_manager=manager)
             except SessionFSMError as exc:
                 raise HTTPException(
@@ -775,15 +750,13 @@ def create_app(
             reason = manager.runs.cancel_reason(session.id)
             if reason is not None:
                 await _stop_before_spawn(session, route.agent, reason)
-                return JSONResponse(
-                    {
-                        "session_id": session.id,
-                        "state": session.state,
-                        "route": route.model_dump(),
-                        "fallback": fallback_engaged,
-                        "stopped": True,
-                    }
-                )
+                return {
+                    "session_id": session.id,
+                    "state": session.state,
+                    "route": route.model_dump(),
+                    "fallback": fallback_engaged,
+                    "stopped": True,
+                }
             # 503 honestly BEFORE the route line (dispatch resolves the adapter);
             # a pipeline turn (router field or coding-session follow-up) gets a
             # PipelineRunner behind the same AgentRun protocol.
@@ -830,15 +803,13 @@ def create_app(
             reason = manager.runs.cancel_reason(session.id)
             if reason is not None:
                 await _stop_before_spawn(session, route.agent, reason)
-                return JSONResponse(
-                    {
-                        "session_id": session.id,
-                        "state": session.state,
-                        "route": route.model_dump(),
-                        "fallback": fallback_engaged,
-                        "stopped": True,
-                    }
-                )
+                return {
+                    "session_id": session.id,
+                    "state": session.state,
+                    "route": route.model_dump(),
+                    "fallback": fallback_engaged,
+                    "stopped": True,
+                }
             _spawn(
                 session,
                 run.adapter,
@@ -848,17 +819,134 @@ def create_app(
                 pipeline=run.pipeline,
             )
         except BaseException:
-            manager.runs.finish(session.id, None)  # early exit: drop the placeholder
+            manager.runs.finish(session.id, None)  # early exit: drop the entry
             raise
+        return {
+            "session_id": session.id,
+            "state": session.state,
+            "route": route.model_dump(),
+            "fallback": fallback_engaged,
+        }
 
-        return JSONResponse(
-            {
-                "session_id": session.id,
-                "state": session.state,
-                "route": route.model_dump(),
-                "fallback": fallback_engaged,
-            }
+
+    def _spawn_flush(session: Session, text: str) -> None:
+        """Run the queued messages as the next turn (the ``user`` lines were
+        written at queue time). The session's continuation entry stays
+        registered, so messages arriving meanwhile queue onto it."""
+
+        async def _flush() -> None:
+            try:
+                await _start_turn(session, text)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — honest terminal, never crash
+                detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                _LOG.exception("queued turn for session %s not started", session.id)
+                final = f"[run failed] queued messages not run: {detail}"
+                await bus.publish(
+                    "reply.final",
+                    {
+                        "session_id": session.id,
+                        "text": final,
+                        "meta": with_split({"agent": None, "failed": True}, final),
+                    },
+                )
+
+        task = asyncio.create_task(_flush())
+        app.state.agent_tasks.add(task)
+        task.add_done_callback(app.state.agent_tasks.discard)
+
+    # ------------------------------------------------------------------
+    # Chat turn
+    # ------------------------------------------------------------------
+    @app.post("/api/chat", dependencies=[Depends(require_auth)])
+    @limiter.limit(lambda: f"{cfg.rate_limit.per_minute}/minute")
+    async def chat(request: Request) -> Response:
+        """One chat turn: auth -> id guard -> harness command dispatch (a
+        command is answered directly: no session, no router, no adapter) ->
+        get_or_create -> route_async ->
+        route line (+ fallback marker) -> spawn the adapter run task; the run
+        streams via ``GET /api/chat/stream``. A message to a session with a
+        live gateway run is queued (``{"queued": true, "position": n}``) and
+        runs as the next turn when the run ends (D1); a busy session owned by
+        the task loop answers 409 (D6). Answers JSON (form-encoded bodies are
+        still accepted)."""
+        if brain is None:  # pragma: no cover — constructor always provides one
+            raise HTTPException(status_code=503, detail="router unavailable")
+
+        content_type = request.headers.get("content-type", "").lower()
+        if content_type.startswith("application/x-www-form-urlencoded"):
+            form = await request.form()
+            text = str(form.get("text") or "")
+            raw_session_id = str(form.get("session_id") or "").strip() or None
+        else:
+            try:
+                chat_in = ChatIn.model_validate_json(await request.body())
+            except ValidationError as exc:
+                raise HTTPException(status_code=422, detail="invalid chat body") from exc
+            text = chat_in.text
+            raw_session_id = (chat_in.session_id or "").strip() or None
+        if not text or not text.strip():
+            raise HTTPException(status_code=422, detail="text must be non-empty")
+
+        if raw_session_id is not None and _ID_GUARD.fullmatch(raw_session_id) is None:
+            raise _not_found()
+        command_result = await commands.dispatch(
+            text,
+            CommandContext(
+                cfg=cfg,
+                manager=manager,
+                surface="web",
+                current_session_id=raw_session_id,
+                runs=manager.runs,
+            ),
         )
+        if command_result is not None:
+            _LOG.info("command /%s surface=web ok=%s", command_result.command, command_result.ok)
+            return _command_response(command_result, raw_session_id)
+        try:
+            session = await manager.get_or_create(raw_session_id, channel_handle=None)
+        except ValueError as exc:
+            raise _not_found("unknown session id") from exc
+        except OSError as exc:
+            raise _storage_failure() from exc
+        created_new = raw_session_id is None
+        runs = manager.runs
+        # R2: an entry (live run, routing placeholder or flush continuation)
+        # means busy -> queue; a busy state without one is owned by the task
+        # loop (D6). No await between this check and the register below.
+        if runs.active(session.id) or session.state not in ACCEPTS_USER_MESSAGE:
+            position = runs.enqueue(session.id, text)
+            if position is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"session busy: {session.state} (run owned by the task loop)",
+                )
+            try:
+                await session.append_event("user", {"text": text, "queued": True})
+            except OSError as exc:
+                raise _storage_failure() from exc
+            await bus.publish(
+                "reply.chunk",
+                {
+                    "session_id": session.id,
+                    "seq": None,
+                    "text": (
+                        f"queued ({position}) — runs when the current agent run finishes"
+                        " · /stop to interrupt"
+                    ),
+                    "source": "system",
+                },
+            )
+            return JSONResponse({"queued": True, "position": position, "session_id": session.id})
+        # R3: the placeholder covers the routing window (a /stop sets its reason).
+        runs.register_pending(session.id, surface="web")
+        try:
+            await session.append_event("user", {"text": text})
+        except OSError as exc:
+            runs.finish(session.id, None)
+            raise _storage_failure() from exc
+        return JSONResponse(await _start_turn(session, text, created_new=created_new))
 
     # ------------------------------------------------------------------
     # SSE stream

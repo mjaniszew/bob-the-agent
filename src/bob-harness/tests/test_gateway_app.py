@@ -1363,21 +1363,194 @@ def test_stop_during_routing_spawns_nothing(
     assert len(adapter.specs) == 1
 
 
-def test_chat_busy_session_409_writes_no_user_line(tmp_volume: Path, cfg: HarnessConfig) -> None:
+# ----------------------------------------------------------------------
+# fix-blocked-sessions Task 8: queue messages sent to a running session (D1)
+# ----------------------------------------------------------------------
+_QUEUED_NOTE = "queued ({pos}) — runs when the current agent run finishes · /stop to interrupt"
+
+
+def _users(cfg: HarnessConfig, sid: str) -> list[dict]:
+    return [r["data"] for r in transcript_records(cfg, sid) if r.get("kind") == "user"]
+
+
+def test_chat_busy_session_queues_message(tmp_volume: Path, cfg: HarnessConfig) -> None:
     del tmp_volume
-    app, adapter, _bus, _manager = make_app(cfg, delay_s=0.5)
+    app, adapter, bus, manager = make_app(cfg, delay_s=0.4)
+    queue = bus.subscribe("test-queue")
+    with TestClient(app) as client:
+        sid = _start_running(client, "first")
+        busy = client.post(
+            "/api/chat", json={"text": "too soon", "session_id": sid}, headers=HEADERS
+        )
+        assert busy.status_code == 200
+        assert busy.json() == {"queued": True, "position": 1, "session_id": sid}
+        assert _wait_for(lambda: len(adapter.specs) == 2, timeout_s=8)
+        assert _wait_for(lambda: manager.runs.snapshot(sid) is None, timeout_s=8)
+        assert wait_idle(client, sid) == "idle"
+    assert _users(cfg, sid) == [{"text": "first"}, {"text": "too soon", "queued": True}]
+    notes = [
+        payload
+        for topic, payload in _drain(queue)
+        if topic == "reply.chunk" and payload.get("source") == "system"
+    ]
+    assert [note["text"] for note in notes] == [_QUEUED_NOTE.format(pos=1)]
+    assert len(adapter.specs) == 2
+    assert "too soon" in adapter.specs[1].prompt
+    assert [f["text"] for f in _finals(cfg, sid)] == ["done", "done"]
+
+
+def test_chat_two_queued_messages_run_as_one_turn(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    del tmp_volume
+    app, adapter, _bus, manager = make_app(cfg, delay_s=0.4)
+    with TestClient(app) as client:
+        sid = _start_running(client, "first")
+        one = client.post("/api/chat", json={"text": "second", "session_id": sid}, headers=HEADERS)
+        two = client.post("/api/chat", json={"text": "third", "session_id": sid}, headers=HEADERS)
+        assert one.json()["position"] == 1 and two.json()["position"] == 2
+        assert _wait_for(lambda: len(adapter.specs) == 2, timeout_s=8)
+        assert _wait_for(lambda: manager.runs.snapshot(sid) is None, timeout_s=8)
+        time.sleep(0.2)
+    assert len(adapter.specs) == 2
+    assert "second\n\nthird" in adapter.specs[1].prompt
+
+
+def test_stop_drops_queue_no_followup_run(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    del tmp_volume
+    app, adapter, _bus, manager = make_app(cfg, delay_s=5)
+    with TestClient(app) as client:
+        sid = _start_running(client, "first")
+        queued = client.post("/api/chat", json={"text": "later", "session_id": sid}, headers=HEADERS)
+        assert queued.json()["queued"] is True
+        stop = client.post("/api/chat", json={"text": "/stop", "session_id": sid}, headers=HEADERS)
+        assert stop.json()["ok"] is True
+        assert 'dropped 1 queued message: "later"' in stop.json()["text"]
+        assert wait_idle(client, sid, timeout_s=3) == "idle"
+        assert _wait_for(lambda: manager.runs.snapshot(sid) is None)
+        time.sleep(0.3)
+    assert len(adapter.specs) == 1
+
+
+def test_busy_unowned_session_still_409(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    """D6: a busy session without a registry entry (task loop) cannot queue."""
+    del tmp_volume
+    app, _adapter, _bus, _manager = make_app(cfg, delay_s=0)
     with TestClient(app) as client:
         sid = client.post("/api/chat", json={"text": "first"}, headers=HEADERS).json()[
             "session_id"
         ]
-        busy = client.post(
-            "/api/chat", json={"text": "too soon", "session_id": sid}, headers=HEADERS
-        )
-        assert busy.status_code == 409
         assert wait_idle(client, sid) == "idle"
-    users = [r["data"]["text"] for r in transcript_records(cfg, sid) if r.get("kind") == "user"]
-    assert users == ["first"]
+    meta_path = Path(cfg.storage.data_dir) / "sessions" / sid / "meta.json"
+    meta = json.loads(meta_path.read_text())
+    meta["state"] = "agent_running"
+    meta_path.write_text(json.dumps(meta))
+    app2, adapter2, *_ = make_app(cfg, delay_s=0)
+    with TestClient(app2) as client:
+        busy = client.post("/api/chat", json={"text": "hey", "session_id": sid}, headers=HEADERS)
+        assert busy.status_code == 409
+        assert busy.json()["detail"] == "session busy: agent_running (run owned by the task loop)"
+    assert _users(cfg, sid) == [{"text": "first"}]
+    assert adapter2.specs == []
+
+
+def test_message_in_idle_flush_window_is_queued_into_continuation(
+    tmp_volume: Path, cfg: HarnessConfig
+) -> None:
+    """R2: a message landing after the move to idle but before the entry is
+    dropped is queued (entry exists) and flushed — exactly 2 runs."""
+    del tmp_volume
+    app, adapter, _bus, manager = make_app(cfg, delay_s=0.05)
+    original_move = manager.move
+    slowed = {"n": 0}
+
+    async def slow_move(session, state):
+        await original_move(session, state)
+        if state == "idle" and slowed["n"] == 0:
+            slowed["n"] += 1
+            await asyncio.sleep(0.8)
+
+    manager.move = slow_move  # type: ignore[method-assign]
+    with TestClient(app) as client:
+        sid = client.post("/api/chat", json={"text": "first"}, headers=HEADERS).json()[
+            "session_id"
+        ]
+        assert _wait_for(lambda: _state(client, sid) == "idle")
+        assert manager.runs.active(sid)
+        late = client.post("/api/chat", json={"text": "late", "session_id": sid}, headers=HEADERS)
+        assert late.json()["queued"] is True
+        assert _wait_for(lambda: len(adapter.specs) == 2, timeout_s=5)
+        assert _wait_for(lambda: manager.runs.snapshot(sid) is None, timeout_s=5)
+        time.sleep(0.3)
+    assert len(adapter.specs) == 2
+    assert "late" in adapter.specs[1].prompt
+
+
+def test_shutting_down_never_flushes_queue(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    """R4: with the app shutting down, a queued message starts no run."""
+    del tmp_volume
+    app, adapter, _bus, manager = make_app(cfg, delay_s=0.4)
+    with TestClient(app) as client:
+        sid = _start_running(client, "first")
+        queued = client.post("/api/chat", json={"text": "later", "session_id": sid}, headers=HEADERS)
+        assert queued.json()["queued"] is True
+        app.state.shutting_down = True
+        assert _wait_for(lambda: manager.runs.snapshot(sid) is None, timeout_s=5)
+        time.sleep(0.3)
     assert len(adapter.specs) == 1
+
+
+def test_lifespan_exit_with_queue_starts_no_run(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    """R4: leaving the app (lifespan shutdown) mid-run with a non-empty queue
+    never spawns the follow-up run."""
+    del tmp_volume
+    app, adapter, _bus, _manager = make_app(cfg, delay_s=0.4)
+    with TestClient(app) as client:
+        sid = _start_running(client, "first")
+        queued = client.post("/api/chat", json={"text": "later", "session_id": sid}, headers=HEADERS)
+        assert queued.json()["queued"] is True
+    assert app.state.shutting_down is True
+    time.sleep(1.5)
+    assert len(adapter.specs) == 1
+
+
+def test_message_during_routing_is_queued(
+    tmp_volume: Path, cfg: HarnessConfig, monkeypatch
+) -> None:
+    """R2/R3: routing has a placeholder entry, so a message then is queued
+    (no parallel turn)."""
+    import threading
+
+    del tmp_volume
+    routing = threading.Event()
+    original_route = RouterBrain.route_async
+    calls = {"n": 0}
+
+    async def slow_route(self, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            routing.set()
+            await asyncio.sleep(0.6)
+        return await original_route(self, *args, **kwargs)
+
+    monkeypatch.setattr(RouterBrain, "route_async", slow_route)
+    app, adapter, _bus, manager = make_app(
+        cfg, outputs=[{"agent": "opencode", "task_title": "t"}] * 2, delay_s=0.05
+    )
+    with TestClient(app) as client:
+        first: dict = {}
+        worker = threading.Thread(
+            target=lambda: first.setdefault(
+                "response", client.post("/api/chat", json={"text": "hello"}, headers=HEADERS)
+            )
+        )
+        worker.start()
+        assert routing.wait(5)
+        sid = client.get("/api/sessions", headers=HEADERS).json()[0]["session_id"]
+        queued = client.post("/api/chat", json={"text": "more", "session_id": sid}, headers=HEADERS)
+        assert queued.json()["queued"] is True
+        worker.join(10)
+        assert _wait_for(lambda: len(adapter.specs) == 2, timeout_s=5)
+        assert _wait_for(lambda: manager.runs.snapshot(sid) is None, timeout_s=5)
+    assert "more" in adapter.specs[1].prompt
 
 
 def test_chat_command_leaves_pinned_transcript_untouched(
