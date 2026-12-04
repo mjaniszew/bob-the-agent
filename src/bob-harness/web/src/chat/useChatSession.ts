@@ -32,6 +32,34 @@ export interface ChatSession {
 
 const SESSION_COMMAND = /^\/session\b/
 
+/** sessionStorage key of the pinned session (kept across page switches). */
+export const PINNED_SESSION_KEY = 'bob.chatSession'
+
+function readPinned(): string | null {
+  try {
+    return sessionStorage.getItem(PINNED_SESSION_KEY)
+  } catch {
+    return null
+  }
+}
+
+function writePinned(sid: string | null): void {
+  try {
+    if (sid) sessionStorage.setItem(PINNED_SESSION_KEY, sid)
+    else sessionStorage.removeItem(PINNED_SESSION_KEY)
+  } catch {
+    // storage unavailable (privacy mode): the pin is just not kept
+  }
+}
+
+/** `GET /api/session/<id>` answer. */
+interface SessionDetail {
+  session_id?: string
+  title?: string | null
+  state?: string | null
+  events?: TranscriptEvent[]
+}
+
 function parse(ev: MessageEvent): StreamPayload {
   try {
     return JSON.parse(String(ev.data)) as StreamPayload
@@ -61,6 +89,9 @@ export function useChatSession(): ChatSession {
     replayLock.current = on
     setSwitching(on)
   }, [])
+  // Mount restore of the pinned session: sends wait for it (read-only prompt).
+  const restoringRef = useRef(readPinned() !== null)
+  const [restoring, setRestoring] = useState(() => readPinned() !== null)
   // The live stream; `stop()` closes it and mutes its late events.
   const stream = useRef<{ sid: string; stop: () => void } | null>(null)
 
@@ -103,6 +134,50 @@ export function useChatSession(): ChatSession {
     }
   }, [state.sessionId])
 
+  // Keep the pinned id across page switches. Only a pinned -> unpinned
+  // change removes it (the first null render must not wipe a stored pin
+  // before the restore below reads it).
+  const lastPinned = useRef<string | null>(null)
+  useEffect(() => {
+    const sid = state.sessionId
+    if (sid) writePinned(sid)
+    else if (lastPinned.current) writePinned(null)
+    lastPinned.current = sid
+  }, [state.sessionId])
+
+  // Mount: re-pin the stored session (history replay + stream, no POST).
+  useEffect(() => {
+    const sid = readPinned()
+    if (!sid) return
+    let active = true
+    restoringRef.current = true
+    void (async () => {
+      try {
+        const data = await apiGet<SessionDetail>(`/api/session/${encodeURIComponent(sid)}?tail=500`)
+        if (!active) return
+        dispatch({
+          type: 'restored',
+          sessionId: sid,
+          sessionState: typeof data?.state === 'string' ? data.state : null,
+          title: typeof data?.title === 'string' ? data.title : null,
+        })
+        dispatch({ type: 'replayLoaded', events: data?.events ?? [] })
+      } catch (err) {
+        if (!active || err instanceof UnauthorizedError) return
+        if (err instanceof ApiError && err.status === 404) writePinned(null)
+        else dispatch({ type: 'replayFailed', message: err instanceof Error ? err.message : String(err) })
+      } finally {
+        if (active) {
+          restoringRef.current = false
+          setRestoring(false)
+        }
+      }
+    })()
+    return () => {
+      active = false
+    }
+  }, [])
+
   const replay = useCallback(async (sid: string) => {
     try {
       const data = await apiGet<{ events?: TranscriptEvent[] }>(
@@ -117,7 +192,7 @@ export function useChatSession(): ChatSession {
 
   const post = useCallback(
     async (text: string, echo: boolean, input?: InputIO) => {
-      if (replayLock.current || stateRef.current.replaying) return
+      if (replayLock.current || restoringRef.current || stateRef.current.replaying) return
       if (!text.trim()) return
       const isSwitch = SESSION_COMMAND.test(text.trim())
       if (isSwitch) lock(true)
@@ -160,5 +235,5 @@ export function useChatSession(): ChatSession {
   const newChat = useCallback(() => post('/new', false), [post])
   const dismissBanner = useCallback(() => dispatch({ type: 'bannerDismissed' }), [])
 
-  return { state, locked: switching || state.replaying, send, continueSession, newChat, dismissBanner }
+  return { state, locked: switching || restoring || state.replaying, send, continueSession, newChat, dismissBanner }
 }

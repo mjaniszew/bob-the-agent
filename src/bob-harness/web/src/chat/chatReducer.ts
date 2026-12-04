@@ -80,6 +80,7 @@ export type ChatAction =
   | { type: 'sessionStatus'; state: string }
   | { type: 'streamState'; status: StreamStatus }
   | { type: 'replayStarted' }
+  | { type: 'restored'; sessionId: string; sessionState: string | null; title: string | null; ts?: string }
   | { type: 'replayLoaded'; events: TranscriptEvent[] }
   | { type: 'replayFailed'; message: string; ts?: string }
   | { type: 'requestFailed'; status: number | string; ts?: string }
@@ -328,6 +329,20 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       return { ...state, replaying: true }
     case 'replayLoaded':
       return onReplay(state, action.events)
+    case 'restored': {
+      // A page mount re-pins the session kept in sessionStorage: header, then
+      // the history (replayLoaded) right after it.
+      const [withHeader, headerId] = insert(
+        { ...state, blocks: [], pendingUserId: null },
+        {
+          type: 'harness',
+          tag: '[harness]',
+          body: `resumed session ${action.sessionId} — ${action.title || '(untitled)'} (${action.sessionState ?? 'unknown'})`,
+          ts: action.ts ?? now(),
+        },
+      )
+      return pin({ ...withHeader, replaying: true, replayAnchorId: headerId }, action.sessionId, action.sessionState)
+    }
     case 'replayFailed':
       return append(
         { ...state, replaying: false, replayAnchorId: null },

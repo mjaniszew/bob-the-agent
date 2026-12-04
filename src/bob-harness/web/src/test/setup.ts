@@ -25,7 +25,11 @@ if (!('ResizeObserver' in globalThis)) {
   }
 }
 
-afterEach(() => cleanup())
+afterEach(() => {
+  cleanup()
+  // The chat keeps its pinned session in sessionStorage: no leaks between tests.
+  sessionStorage.clear()
+})
 
 // jsdom lacks the pointer-capture + scrollIntoView APIs Radix Select uses.
 if (!Element.prototype.hasPointerCapture) {

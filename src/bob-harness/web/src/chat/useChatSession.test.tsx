@@ -72,6 +72,7 @@ function lines(result: { current: ReturnType<typeof useChatSession> }): string[]
 let assign: ReturnType<typeof vi.fn>
 
 beforeEach(() => {
+  sessionStorage.clear()
   FakeEventSource.instances = []
   vi.stubGlobal('EventSource', FakeEventSource)
   assign = vi.fn()
@@ -374,5 +375,82 @@ describe('useChatSession', () => {
     act(() => old.emit('session.status', { new: 'idle' }))
     expect(result.current.state.blocks).toHaveLength(before)
     expect(result.current.state.sessionState).toBe('agent_running')
+  })
+})
+
+describe('useChatSession — pinned session survives navigation', () => {
+  const SESSION_ANSWER = {
+    command: 'session',
+    ok: true,
+    text: 'resumed session BBBBBBBB — T (idle)',
+    session_id: 'BBBBBBBB',
+    new_session: false,
+    data: { state: 'idle' },
+  }
+
+  it('a successful /session stores the pinned id in sessionStorage', async () => {
+    mockFetch({ 'POST /api/chat': SESSION_ANSWER, '/api/session/BBBBBBBB?tail=500': { events: [] } })
+    const { result } = renderHook(() => useChatSession())
+    await act(() => result.current.continueSession('BBBBBBBB'))
+    expect(sessionStorage.getItem('bob.chatSession')).toBe('BBBBBBBB')
+  })
+
+  it('the first chat answer pinning a session stores it', async () => {
+    mockFetch({ 'POST /api/chat': ROUTE })
+    const { result } = renderHook(() => useChatSession())
+    await act(() => result.current.send('hi', io()))
+    await waitFor(() => expect(sessionStorage.getItem('bob.chatSession')).toBe('AAAAAAAA'))
+  })
+
+  it('mounting with a stored id replays it and opens its stream without POSTing', async () => {
+    sessionStorage.setItem('bob.chatSession', 'BBBBBBBB')
+    const fetchFn = mockFetch({
+      '/api/session/BBBBBBBB?tail=500': {
+        session_id: 'BBBBBBBB',
+        title: 'T',
+        state: 'agent_running',
+        events: [{ kind: 'user', ts: '2026-12-01T08:00:00Z', data: { text: 'old q' } }],
+        pipeline: null,
+        run: null,
+      },
+    })
+    const { result } = renderHook(() => useChatSession())
+    await waitFor(() => expect(result.current.state.sessionId).toBe('BBBBBBBB'))
+    await waitFor(() => expect(result.current.locked).toBe(false))
+    expect(result.current.state.sessionState).toBe('agent_running')
+    expect(lines(result)).toEqual([
+      '[harness] resumed session BBBBBBBB — T (agent_running)',
+      '[you] old q',
+    ])
+    expect(fetchFn.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false)
+    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
+    expect(FakeEventSource.instances[0].url).toBe('/api/chat/stream?session_id=BBBBBBBB')
+    expect(sessionStorage.getItem('bob.chatSession')).toBe('BBBBBBBB')
+  })
+
+  it('a 404 on restore forgets the stored id and pins nothing', async () => {
+    sessionStorage.setItem('bob.chatSession', 'BBBBBBBB')
+    const fetchFn = mockFetch({})
+    const { result } = renderHook(() => useChatSession())
+    await waitFor(() => expect(fetchFn).toHaveBeenCalled())
+    await waitFor(() => expect(sessionStorage.getItem('bob.chatSession')).toBeNull())
+    expect(result.current.state.sessionId).toBeNull()
+    expect(result.current.state.blocks).toEqual([])
+    expect(result.current.locked).toBe(false)
+  })
+
+  it('/new forgets the stored id', async () => {
+    let n = 0
+    mockFetch({
+      'POST /api/chat': () =>
+        n++ === 0
+          ? { body: ROUTE }
+          : { body: { command: 'new', ok: true, text: 'new conversation', session_id: null, new_session: true, data: {} } },
+    })
+    const { result } = renderHook(() => useChatSession())
+    await act(() => result.current.send('hi', io()))
+    await waitFor(() => expect(sessionStorage.getItem('bob.chatSession')).toBe('AAAAAAAA'))
+    await act(() => result.current.newChat())
+    expect(sessionStorage.getItem('bob.chatSession')).toBeNull()
   })
 })
