@@ -18,6 +18,7 @@ from tests.ui_browser.conftest import (
     HERMES_REPLY,
     block_types,
     delay_chat_answers,
+    fbs_shot,
     hermes_events,
     open_chat,
     send,
@@ -395,3 +396,61 @@ def test_copy_last_response(chat) -> None:
     _turn(chat)
     chat.click("[data-testid=copy-last-response]")
     assert chat.evaluate("navigator.clipboard.readText()") == HERMES_REPLY
+
+
+# ----------------------------------------------------------------------
+# fix-blocked-sessions: queue while running, Stop
+# ----------------------------------------------------------------------
+BANNER = "[data-testid=run-banner]"
+
+
+def _wait_running(page) -> None:
+    page.wait_for_selector(BANNER)
+    page.wait_for_function(
+        "/last: \\[status\\] gated run/.test(document.querySelector('[data-testid=run-banner]').textContent)"
+    )
+
+
+@pytest.mark.browser
+def test_queue_message_while_running(chat, ui_server, gated_runs) -> None:
+    send(chat, "build the thing")
+    _wait_running(chat)
+    assert "agent running: hermes" in chat.inner_text(BANNER)
+    assert chat.get_attribute("#chat-text", "readonly") is None  # prompt stays usable
+    send(chat, "also add tests")
+    notice = chat.locator(f"{LOG} .msg-harness", has_text="queued (1)")
+    notice.wait_for()
+    assert notice.locator(".body").inner_text() == "queued (1) — runs when the current agent run finishes"
+    assert _count(chat, "msg-error") == 0
+    assert not chat.locator("[data-testid=fallback-banner]").is_visible()
+    assert len(ui_server["adapter"].specs) == 1
+    assert chat.locator(BANNER).is_visible()
+    fbs_shot(chat, "fbs-2-queued")
+    gated_runs.release()
+    chat.wait_for_function(f"document.querySelectorAll('{LOG} .msg-response').length >= 2")
+    assert chat.locator(f"{LOG} .msg-response .body").all_inner_texts() == ["answer 1", "answer 2"]
+    specs = ui_server["adapter"].specs
+    assert len(specs) == 2
+    assert "also add tests" in specs[1].prompt
+    chat.wait_for_selector(BANNER, state="detached")
+    chat.wait_for_function("/● ready/.test(document.querySelector('[data-testid=status-line]').textContent)")
+    fbs_shot(chat, "fbs-2-queued-done")
+
+
+@pytest.mark.browser
+def test_stop_running_session(chat, ui_server, gated_runs) -> None:
+    send(chat, "build the thing")
+    _wait_running(chat)
+    chat.click("[data-testid=run-stop]")
+    dialog = chat.locator("[role=alertdialog]")
+    dialog.wait_for()
+    assert "Stop the running agent?" in dialog.inner_text()
+    chat.click("[data-testid=stop-confirm]")
+    stopped = chat.locator(f"{LOG} .msg-error", has_text="[stopped] stopped by user")
+    stopped.wait_for()
+    chat.wait_for_selector(BANNER, state="detached")
+    chat.wait_for_function("/● ready/.test(document.querySelector('[data-testid=status-line]').textContent)")
+    assert chat.locator(f"{LOG} .msg-harness", has_text="stopped the running agent in session").count() == 1
+    assert gated_runs.finished == [(1, "cancelled")]  # the run was reaped, not left running
+    assert _count(chat, "msg-response") == 0
+    fbs_shot(chat, "fbs-3-stopped")

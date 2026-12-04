@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import re
 
+import pytest
+
 from tests.ui_browser.conftest import (
     HERMES_SESSION_REF,
     delay_chat_answers,
     SEEDED_SESSIONS,
     block_types,
+    fbs_shot,
     open_chat,
     send,
     shot,
@@ -240,3 +243,82 @@ def test_collapse_leaves_only_expand_icon_and_persists(page, ui_server, seeded_s
     page.click("[data-testid=sessions-expand]")
     _wait_rows(page, 3)
     assert panel.get_attribute("data-state") == "expanded"
+
+
+BANNER = "[data-testid=run-banner]"
+
+
+def _wait_running(page) -> None:
+    page.wait_for_selector(BANNER)
+    page.wait_for_function(
+        "/last: \\[status\\] gated run/.test(document.querySelector('[data-testid=run-banner]').textContent)"
+    )
+
+
+def _continue(page, sid: str) -> None:
+    page.click(f"{ROWS}[data-session-id=\"{sid}\"]")
+    page.wait_for_selector("[role=alertdialog][data-state=open]")
+    page.click("[data-testid=continue-confirm]")
+    page.wait_for_function(
+        f"document.querySelector('[data-testid=session-label]').textContent.includes('{sid}')"
+    )
+
+
+@pytest.mark.browser
+def test_switch_away_and_back_to_running_session(page, ui_server, seeded_sessions, gated_runs) -> None:
+    open_chat(page, ui_server["base_url"])
+    send(page, "build the thing")
+    _wait_running(page)
+    running = _pinned(page)
+    assert running
+
+    # Chat -> Tasks -> Chat keeps the pinned (running) session
+    page.click("[data-testid=nav-tasks]")
+    page.wait_for_url("**/tasks")
+    page.click("[data-testid=nav-chat]")
+    page.wait_for_selector("#chat-text")
+    page.wait_for_function(
+        f"document.querySelector('[data-testid=session-label]').textContent.includes('{running}')"
+    )
+    _wait_running(page)
+    page.wait_for_selector(f"{LOG} .msg-user >> text=build the thing")
+
+    # switch away to an idle session: no banner there
+    _continue(page, seeded_sessions[0])
+    page.wait_for_selector(f"{LOG} .msg-response >> text=answer for Seeded alpha")
+    page.wait_for_selector(BANNER, state="detached")
+    badge = page.locator(f"{ROWS}[data-session-id=\"{running}\"] [data-testid=session-running]")
+    badge.wait_for()
+    assert badge.inner_text().strip().endswith("running")
+
+    # ...and back: history + banner, no error
+    _continue(page, running)
+    _wait_running(page)
+    page.wait_for_selector(f"{LOG} .msg-user >> text=build the thing")
+    assert page.locator(f"{LOG} .msg-harness .body").first.inner_text().startswith(
+        f"resumed session {running}"
+    )
+    assert page.locator(f"{LOG} .msg-error").count() == 0
+    assert "agent running: hermes" in page.inner_text(BANNER)
+    assert page.get_attribute("#chat-text", "readonly") is None
+    assert len(ui_server["adapter"].specs) == 1
+    page.wait_for_function(  # dialog close animation finished
+        "document.getAnimations().every(a => a.playState !== 'running'"
+        " || a.effect?.getComputedTiming().iterations === Infinity)"
+    )
+    fbs_shot(page, "fbs-1-running-resumed")
+
+    # a reload (dark theme) restores the pinned running session too
+    page.context.add_cookies([{"name": "bob_harness_theme", "value": "dark",
+                               "url": ui_server["base_url"]}])
+    page.reload()
+    page.wait_for_selector("#chat-text")
+    _wait_running(page)
+    assert running in _label(page)
+    page.wait_for_selector(f"{LOG} .msg-user >> text=build the thing")
+    assert page.evaluate("document.documentElement.dataset.theme") == "dark"
+    fbs_shot(page, "fbs-1-running-resumed-dark")
+
+    gated_runs.release()
+    page.wait_for_selector(f"{LOG} .msg-response >> text=answer 1")
+    page.wait_for_selector(BANNER, state="detached")

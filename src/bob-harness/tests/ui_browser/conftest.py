@@ -322,6 +322,57 @@ def ui_server(cfg, ui_events, ui_delay, ui_outputs) -> Iterator[dict]:
         assert not thread.is_alive(), "uvicorn did not stop"
 
 
+class GatedRuns:
+    """Replaces the scripted adapter's ``run`` (fix-blocked-sessions e2e):
+    run ``n`` yields a ``[status]`` line and a chunk, then — when ``n`` is in
+    ``hold`` — waits on a ``threading.Event`` (the server loop runs in another
+    thread) before its final ``answer <n>``. ``finished`` records each run's
+    ``finally`` (``"done"`` or ``"cancelled"``): a stop must reap the run."""
+
+    def __init__(self, adapter, hold: set[int]) -> None:
+        self.adapter = adapter
+        self.hold = hold
+        self.gate = threading.Event()
+        self.finished: list[tuple[int, str]] = []
+        adapter.run = self._run
+
+    def release(self) -> None:
+        self.gate.set()
+
+    async def _run(self, spec):
+        self.adapter.specs.append(spec)
+        n = len(self.adapter.specs)
+        outcome = "cancelled"
+        try:
+            # the SSE stream subscribes after the POST answer (no bus replay)
+            await asyncio.sleep(0.3)
+            yield StreamEvent(kind="system", text=f"[status] gated run {n} started")
+            yield StreamEvent(kind="chunk", text=f"working on run {n}")
+            while n in self.hold and not self.gate.is_set():
+                await asyncio.sleep(0.05)
+            yield StreamEvent(kind="final", final_text=f"answer {n}")
+            outcome = "done"
+        finally:
+            self.finished.append((n, outcome))
+
+
+@pytest.fixture
+def gated_runs(ui_server) -> Iterator[GatedRuns]:
+    """Run 1 stays live until ``gated_runs.release()``; later runs finish."""
+    gated = GatedRuns(ui_server["adapter"], hold={1})
+    yield gated
+    gated.release()  # never leave a run hanging at teardown
+
+
+def fbs_shot(page, name: str) -> None:
+    """Save ``$BOB_UI_SHOTS/<name>.png`` (fix-blocked-sessions screenshots)
+    when BOB_UI_SHOTS is set (no-op otherwise)."""
+    target = os.environ.get("BOB_UI_SHOTS")
+    if target:
+        Path(target).mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(Path(target) / f"{name}.png"), full_page=True)
+
+
 def login_through_form(pg, base_url: str) -> None:
     """Sign in via the real login form (no dialogs, no API key)."""
     pg.goto(base_url + "/")
