@@ -737,3 +737,44 @@ def test_run_line_formats() -> None:
     assert run_line({"agent": None, "elapsed_s": 3}) == "agent running: routing… for 3s"
     assert run_line({"agent": "hermes", "elapsed_s": 72 * 60}) == "agent running: hermes for 1h12m"
     assert run_line({"agent": "hermes"}) == "agent running: hermes for 0s"
+
+
+async def test_status_adds_current_session_run_line(cfg) -> None:
+    from bob_harness.commands.status import build_status, run_line
+
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "Long run")
+    set_state(manager, sid, "agent_running")
+    task = asyncio.create_task(_sleeper())
+    try:
+        manager.runs.register(sid, task, agent="hermes", pipeline=None, surface="web")
+        manager.runs.note_status(sid, "[status] step 2")
+        result = await default_registry().dispatch("/status", ctx(cfg, manager, current=sid))
+        expected = f"{build_status(cfg)}\nsession {sid}: {run_line(manager.runs.snapshot(sid))}"
+    finally:
+        task.cancel()
+    assert result.ok and result.text == expected
+    assert result.text.endswith(f"\nsession {sid}: agent running: hermes for 0s · last: [status] step 2")
+
+
+async def test_status_reads_run_json_in_another_process(cfg) -> None:
+    writer = SessionManager(cfg)
+    sid = await make_session(writer, "Long run")
+    set_state(writer, sid, "agent_running")
+    writer.runs.register(sid, None, agent="opencode", pipeline="coding", surface="web")
+    result = await default_registry().dispatch(
+        "/status", ctx(cfg, SessionManager(cfg), current=sid)
+    )
+    assert f"\nsession {sid}: agent running: opencode (pipeline coding) for " in result.text
+
+
+async def test_status_idle_current_is_unchanged(cfg) -> None:
+    from bob_harness.commands.status import build_status
+
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "Done")
+    set_state(manager, sid, "idle")
+    result = await default_registry().dispatch("/status", ctx(cfg, manager, current=sid))
+    assert result.text == build_status(cfg)
+    none = await default_registry().dispatch("/status", ctx(cfg, manager, current="idle"))
+    assert none.text == build_status(cfg)

@@ -335,8 +335,28 @@ async def _clear(ctx: CommandContext, args: str) -> CommandResult:
     return _clear_by_id(ctx, session_id)
 
 
+def _current_run(ctx: CommandContext) -> tuple[str, dict] | None:
+    """``(id, snapshot)`` of the caller's current session when it has a live
+    run (registry entry, else a ``run.json`` of a busy session)."""
+    session_id = ctx.current_session_id
+    if not session_id or _SESSION_ID_RE.fullmatch(session_id) is None:
+        return None
+    snapshot = ctx.run_registry().snapshot(session_id)
+    if snapshot is None:
+        meta = _read_meta(ctx.manager.sessions_root / session_id / "meta.json")
+        if meta is None or meta.get("state") not in BUSY_STATES:
+            return None
+        snapshot = read_run_snapshot(ctx.manager.sessions_root / session_id)
+    return (session_id, snapshot) if snapshot is not None else None
+
+
 async def _status(ctx: CommandContext, args: str) -> CommandResult:
-    return CommandResult(text=build_status(ctx.cfg))
+    text = build_status(ctx.cfg)
+    current = _current_run(ctx)
+    if current is not None:
+        session_id, snapshot = current
+        text += f"\nsession {session_id}: {run_line(snapshot)}"
+    return CommandResult(text=text)
 
 
 def default_registry() -> CommandRegistry:
