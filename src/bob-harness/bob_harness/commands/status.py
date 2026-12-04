@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 from bob_harness.config import HarnessConfig
 
-__all__ = ["build_status"]
+__all__ = ["build_status", "run_line"]
 
 _BUSY_STATES = frozenset({"created", "routing", "agent_running", "relaying", "agent_failed"})
 _FAILED_STATES = frozenset({"failed", "agent_failed"})
@@ -89,3 +90,38 @@ def build_status(cfg: HarnessConfig) -> str:
         f"failed: {failed}) · tasks: inbox {inbox}, active {active} · "
         f"scheduled jobs: {scheduled} (next: {next_job})"
     )
+
+
+def _human(seconds: object) -> str:
+    """``45s``, ``4m``, ``1h12m`` (coarse: a chat status line)."""
+    try:
+        total = max(0, int(seconds))  # type: ignore[call-overload]
+    except (TypeError, ValueError):
+        total = 0
+    if total < 60:
+        return f"{total}s"
+    minutes = total // 60
+    if minutes < 60:
+        return f"{minutes}m"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h{minutes:02d}m" if minutes else f"{hours}h"
+
+
+def run_line(snapshot: dict[str, Any]) -> str:
+    """One line describing a live run snapshot (``RunRegistry.snapshot`` or
+    ``run.json``): ``agent running: <agent>[ (pipeline <p>)] for <elapsed>``
+    plus `` · last: <status>`` and `` · <n> queued`` when present. A
+    placeholder entry (no agent yet) renders as ``routing…``."""
+    agent = snapshot.get("agent")
+    pipeline = snapshot.get("pipeline")
+    what = str(agent) if agent else "routing…"
+    if agent and pipeline:
+        what += f" (pipeline {pipeline})"
+    line = f"agent running: {what} for {_human(snapshot.get('elapsed_s'))}"
+    last = snapshot.get("last_status")
+    if last:
+        line += f" · last: {last}"
+    queued = snapshot.get("queued")
+    if isinstance(queued, int) and queued > 0:
+        line += f" · {queued} queued"
+    return line

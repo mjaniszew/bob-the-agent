@@ -18,10 +18,13 @@ import dataclasses
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from bob_harness.config import HarnessConfig
 from bob_harness.session_manager import SessionManager
+
+if TYPE_CHECKING:
+    from bob_harness.runs import RunRegistry
 
 __all__ = [
     "SURFACES",
@@ -43,7 +46,10 @@ class CommandContext:
 
     ``trusted`` is False when the caller is not authenticated beyond reaching
     the surface (Discord with no user/role allowlist): session commands then
-    only see that surface's own sessions."""
+    only see that surface's own sessions.
+
+    ``runs`` is the live run registry; ``None`` means the manager's own
+    (``manager.runs``) — see :meth:`run_registry`."""
 
     cfg: HarnessConfig
     manager: SessionManager
@@ -51,6 +57,10 @@ class CommandContext:
     current_session_id: str | None = None
     history_limit: int = 50
     trusted: bool = True
+    runs: RunRegistry | None = None
+
+    def run_registry(self) -> RunRegistry:
+        return self.runs if self.runs is not None else self.manager.runs
 
 
 @dataclass(frozen=True)

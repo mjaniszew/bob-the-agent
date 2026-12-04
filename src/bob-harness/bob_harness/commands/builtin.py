@@ -22,11 +22,12 @@ from bob_harness.commands.registry import (
     CommandResult,
     Param,
 )
-from bob_harness.commands.status import build_status
+from bob_harness.commands.status import build_status, run_line
 from bob_harness.errors import SessionBusyError
 from bob_harness.gateway.reply_format import split_reply
 from bob_harness.persist import read_jsonl
 from bob_harness.pipelines import is_status_tick
+from bob_harness.runs import read_run_snapshot
 from bob_harness.session import BUSY_STATES, STATES
 
 __all__ = ["default_registry"]
@@ -124,6 +125,15 @@ def _history_event(event: dict) -> bool:
     return not is_status_tick(str(data.get("note", "")))
 
 
+def _run_snapshot(ctx: CommandContext, session_id: str) -> dict | None:
+    """Live run of a session: the in-process registry, else the ``run.json``
+    snapshot (the terminal CLI is another process)."""
+    snapshot = ctx.run_registry().snapshot(session_id)
+    if snapshot is None:
+        snapshot = read_run_snapshot(ctx.manager.sessions_root / session_id)
+    return snapshot
+
+
 def _render_event(event: dict) -> str:
     data = event.get("data")
     data = data if isinstance(data, dict) else {}
@@ -168,13 +178,22 @@ async def _session(ctx: CommandContext, args: str) -> CommandResult:
     events = events[-ctx.history_limit :] if ctx.history_limit > 0 else []
     title = meta.get("title")
     state = meta.get("state")
+    run = _run_snapshot(ctx, session_id) if state in BUSY_STATES else None
     lines = [f"resumed session {session_id} — {title or _UNTITLED} ({state})"]
+    if run is not None:
+        lines.append(run_line(run))
     # An empty agent reply renders as "" and is skipped (no blank history line).
     lines.extend(line for line in map(_render_event, events) if line)
     return CommandResult(
         text="\n".join(lines),
         switch_session=session_id,
-        data={"session_id": session_id, "title": title, "state": state, "events": events},
+        data={
+            "session_id": session_id,
+            "title": title,
+            "state": state,
+            "events": events,
+            "run": run,
+        },
     )
 
 

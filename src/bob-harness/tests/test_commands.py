@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
@@ -13,6 +14,7 @@ from bob_harness.commands import (
     default_registry,
 )
 from bob_harness.config import HarnessConfig
+from bob_harness.runs import RunRegistry
 from bob_harness.session_manager import SessionManager
 
 
@@ -21,8 +23,11 @@ def ctx(
     manager: SessionManager,
     surface: str = "web",
     current: str | None = None,
+    runs: RunRegistry | None = None,
 ) -> CommandContext:
-    return CommandContext(cfg=cfg, manager=manager, surface=surface, current_session_id=current)
+    return CommandContext(
+        cfg=cfg, manager=manager, surface=surface, current_session_id=current, runs=runs
+    )
 
 
 async def make_session(
@@ -644,3 +649,91 @@ async def test_clear_succeeds_when_trash_cleanup_fails(cfg, monkeypatch) -> None
     result = await default_registry().dispatch(f"/clear {sid}", ctx(cfg, manager))
     assert result.ok and result.data["cleared"] == [sid]
     assert not exists(manager, sid)
+
+
+# ---------------------------------------------------------------------------
+# fix-blocked-sessions: live run info (/session, /status) and /stop
+# ---------------------------------------------------------------------------
+async def _sleeper() -> None:
+    await asyncio.sleep(60)
+
+
+async def test_session_resume_busy_includes_run(cfg) -> None:
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "Long run")
+    set_state(manager, sid, "agent_running")
+    task = asyncio.create_task(_sleeper())
+    try:
+        manager.runs.register(sid, task, agent="opencode", pipeline="coding", surface="web")
+        manager.runs.note_status(sid, "[status] phase 3/5 build — 4m")
+        result = await default_registry().dispatch(f"/session {sid}", ctx(cfg, manager))
+    finally:
+        task.cancel()
+    assert result.ok and result.switch_session == sid
+    assert result.data["state"] == "agent_running"
+    assert result.data["run"]["agent"] == "opencode"
+    lines = result.text.splitlines()
+    assert lines[0].startswith(f"resumed session {sid}")
+    assert lines[1].startswith("agent running: opencode (pipeline coding) for ")
+    assert "· last: [status] phase 3/5 build — 4m" in lines[1]
+
+
+async def test_session_resume_busy_uses_ctx_runs(cfg) -> None:
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "Long run")
+    set_state(manager, sid, "routing")
+    other = SessionManager(cfg)  # a registry other than manager.runs
+    other.runs.register_pending(sid, surface="discord")
+    (manager.sessions_root / sid / "run.json").unlink()  # registry only
+    result = await default_registry().dispatch(
+        f"/session {sid}", ctx(cfg, manager, runs=other.runs)
+    )
+    assert result.data["run"] is not None and result.data["run"]["agent"] is None
+    assert result.text.splitlines()[1].startswith("agent running: routing… for ")
+
+
+async def test_session_resume_busy_without_registry_uses_run_json(cfg) -> None:
+    writer = SessionManager(cfg)
+    sid = await make_session(writer, "Long run")
+    set_state(writer, sid, "agent_running")
+    writer.runs.register(sid, None, agent="hermes", pipeline=None, surface="web")
+    writer.runs.note_status(sid, "[status] step 1 done")
+    fresh = SessionManager(cfg)  # terminal: another process, empty registry
+    result = await default_registry().dispatch(f"/session {sid}", ctx(cfg, fresh, "terminal"))
+    assert result.data["run"]["agent"] == "hermes"
+    assert result.text.splitlines()[1].startswith("agent running: hermes for ")
+    assert "· last: [status] step 1 done" in result.text
+
+
+async def test_session_resume_idle_has_no_run(cfg) -> None:
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "Done")
+    set_state(manager, sid, "idle")
+    # a leftover run.json of an idle session is ignored
+    (manager.sessions_root / sid / "run.json").write_text(
+        json.dumps({"agent": "hermes", "elapsed_s": 3}), encoding="utf-8"
+    )
+    result = await default_registry().dispatch(f"/session {sid}", ctx(cfg, manager))
+    assert result.data["run"] is None
+    assert "agent running" not in result.text
+
+
+def test_run_line_formats() -> None:
+    from bob_harness.commands.status import run_line
+
+    assert run_line({"agent": "hermes", "elapsed_s": 45}) == "agent running: hermes for 45s"
+    assert (
+        run_line(
+            {
+                "agent": "opencode",
+                "pipeline": "coding",
+                "elapsed_s": 4 * 60 + 10,
+                "last_status": "[status] phase 2/5",
+                "queued": 2,
+            }
+        )
+        == "agent running: opencode (pipeline coding) for 4m · last: [status] phase 2/5 · 2 queued"
+    )
+    assert run_line({"agent": None, "elapsed_s": 3}) == "agent running: routing… for 3s"
+    assert run_line({"agent": "hermes", "elapsed_s": 72 * 60}) == "agent running: hermes for 1h12m"
+    assert run_line({"agent": "hermes"}) == "agent running: hermes for 0s"
