@@ -85,7 +85,7 @@ from bob_harness.memory import MemoryEngine
 from bob_harness.persist import read_jsonl
 from bob_harness.pipelines import STATUS_PREFIX, is_status_tick
 from bob_harness.router import Route, RouterBrain
-from bob_harness.session import ACCEPTS_USER_MESSAGE, Session
+from bob_harness.session import ACCEPTS_USER_MESSAGE, BUSY_STATES, Session
 from bob_harness.session_manager import SessionManager
 from bob_harness.skills import SkillsEngine
 
@@ -100,7 +100,6 @@ _COMMAND_MAX_PARTS = 3  # command replies never exceed three Discord messages
 # successful output of these commands is shown in a ```text code block
 _CODE_BLOCK_COMMANDS = frozenset({"sessions", "session", "status", "help"})
 _COMMAND_HISTORY_LIMIT = 6  # /session history events shown in Discord
-_SWITCHABLE_STATES = frozenset({"created", "idle", "failed", "agent_failed"})
 _ROUTE_CHUNK_CHARS = 1900  # chunk_chars fallback mirror == cfg.discord.chunk_chars default
 _CHUNK_CHARS_MIN = 200  # cfg.discord.chunk_chars is clamped into [200, 1900]
 _CHUNK_CHARS_MAX = 1900
@@ -584,6 +583,11 @@ class DiscordBot:
                     return True
         return False
 
+    def _is_running(self, session: Session) -> bool:
+        """A run is in flight: a busy state, or a live registry entry (it may
+        outlive the busy state while queued messages are flushed)."""
+        return session.state in BUSY_STATES or self._manager.runs.active(session.id)
+
     def _channel_for(self, session_id: str) -> int | None:
         """Discord channel id for a session: the live map first, else the
         session's ``discord:<id>`` meta channel (non-discord channels -> None)."""
@@ -611,9 +615,10 @@ class DiscordBot:
     async def _handle_new(
         self, channel: object, reply: Reply, *, announce_thread: bool = False
     ) -> bool:
-        """/new: refuse unless idle; archive the old session, bind the new one
-        to a fresh thread (or the same channel when threads are unavailable),
-        note the link and acknowledge. ``reply`` answers the invoker (channel
+        """/new: archive an idle session (a ``failed`` one is refused), bind
+        the new one to a fresh thread (or the same channel when threads are
+        unavailable), note the link and acknowledge. A running session is
+        left unarchived and keeps streaming into this channel (D5). ``reply`` answers the invoker (channel
         send for messages, followup for interactions); ``announce_thread``
         also tells the invoker where the new thread is (interactions)."""
         handle = f"discord:{channel.id}"
@@ -626,6 +631,19 @@ class DiscordBot:
         if self._transcript_length(existing) == 0:
             await reply("🆕 conversation started")
             return True
+        if self._is_running(existing):
+            # D5/R6: leave the running session alone (not archived; its output
+            # keeps going to this channel) and open a fresh one explicitly —
+            # the channel handle still resolves to the running session.
+            self._session_channels[existing.id] = channel.id
+            self._log.info("/new while %s is running (%s)", existing.id, existing.state)
+            return await self._start_fresh(
+                channel,
+                reply,
+                prior=existing.id,
+                announce_thread=announce_thread,
+                detach=True,
+            )
         if existing.state != "idle":
             refusal = (
                 "session failed — /new after it settles or continue chatting to retry"
@@ -654,12 +672,17 @@ class DiscordBot:
         note_key: str = "prior",
         announce_thread: bool = False,
         lead: str | None = None,
+        detach: bool = False,
     ) -> bool:
         """Open a fresh session in a new thread (or the same channel when
         threads are unavailable), note the link to ``prior`` under
         ``note_key`` and acknowledge. ``lead`` (e.g. the /clear result line)
         is sent through ``reply`` before the acknowledgement. No state check:
-        callers settle that (/new archives, /clear already deleted)."""
+        callers settle that (/new archives, /clear already deleted).
+        ``detach`` (R6: the channel's session is still running): create the
+        fresh session explicitly and bind the target to it, instead of
+        resolving the target handle (which may still name the running
+        session)."""
         for part in split_for_discord(lead, _COMMAND_CHUNK_CHARS) if lead else []:
             await reply(part)
         short = datetime.now(UTC).strftime("%H:%M")
@@ -671,7 +694,11 @@ class DiscordBot:
             thread = None
         target = thread if thread is not None else channel
         try:
-            fresh = await self._manager.get_or_create(channel_handle=f"discord:{target.id}")
+            if detach:
+                fresh = await self._manager.get_or_create()
+                await self._manager.bind_channel(fresh.id, f"discord:{target.id}")
+            else:
+                fresh = await self._manager.get_or_create(channel_handle=f"discord:{target.id}")
             await fresh.append_event(
                 "note", {"note": "new conversation started", note_key: prior}
             )
@@ -791,27 +818,30 @@ class DiscordBot:
         return True
 
     async def _switch_session(self, channel: object, session_id: str, reply: Reply) -> bool:
-        """Rebind this channel to ``session_id``; refused (with a reply) while
-        either the channel's current session or the target is busy."""
+        """Rebind this channel to ``session_id`` — also when either side is
+        running (D5): a running target is resumed (its history + run status
+        are in the command reply); a running current session keeps its
+        ``_session_channels`` entry so its remaining output still lands in
+        this channel."""
         handle = f"discord:{channel.id}"
         try:
             target = await self._manager.get_or_create(session_id)
         except ValueError as exc:
             await reply(f"cannot resume {session_id}: {exc}")
             return False
-        # Resolve the channel's session right before the busy check: one
-        # captured before dispatch may be stale (rebound or /new'd meanwhile).
+        # Resolve the channel's session at bind time: one captured before
+        # dispatch may be stale (rebound or /new'd meanwhile).
         current = self._manager.find_by_channel(handle)
-        for session in (current, target):
-            if session is not None and session.state not in _SWITCHABLE_STATES:
-                await reply(f"busy ({session.state}) — try again when the run finishes")
-                return False
         try:
             await self._manager.bind_channel(target.id, handle)
         except ValueError as exc:
             await reply(f"cannot resume {session_id}: {exc}")
             return False
-        if current is not None and current.id != target.id:
+        if (
+            current is not None
+            and current.id != target.id
+            and not self._is_running(current)
+        ):
             self._session_channels.pop(current.id, None)
         self._session_channels[target.id] = channel.id
         return True

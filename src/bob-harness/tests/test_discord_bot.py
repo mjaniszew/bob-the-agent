@@ -1,7 +1,7 @@
 """Discord bot adapter tests (plan phase R7, TEST_PLAN row 14 parity) — the
 parity path driven entirely through the zero-network fakes (no gateway, no
 LLM, no disk network I/O): allowlist matrix (R-6), /new (thread + fallback +
-busy refusal), /status (disk-built, honest), gate answers (bus publish IS the
+busy: fresh session, running one untouched), /status (disk-built, honest), gate answers (bus publish IS the
 contract), edit-in-place coalescing, >1900-char final chunking, failed finals
 ("[run failed] ..." parity row 9) and the Q4 home-channel notices. The spawn
 disabled paths run without touching the real ``import discord`` (the real
@@ -361,19 +361,49 @@ async def test_new_message_reports_session_resolve_error(
     assert chan.threads_created == [] and adapter.specs == []
 
 
-async def test_new_refuses_busy(cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_new_while_busy_starts_fresh_without_archiving(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
     bot, _bus, manager, _adapter, client = await _make_bot(cfg, monkeypatch, chunk_ms=1.0)
     chan = client.channels[5100]
     session = await _guild_turn(bot, client, 5100, 5101, "start work")
-    assert session.state == "idle"
     await manager.move(session, "routing")  # simulate a busy turn
-    before = session_dir_count(manager)
+    await manager.move(session, "agent_running")
     await bot.on_message(make_message(client, "/new", channel=chan, user=FakeUser(5101)))
     await settle(0.001)
-    assert "busy" in client.sent_to[chan.id][-1]
-    after = await manager.get_or_create(session.id)
-    assert after.archived is False
-    assert session_dir_count(manager) == before
+    assert len(chan.threads_created) == 1
+    thread = chan.threads_created[0]
+    assert "🆕 conversation started" in client.sent_to[thread.id]
+    old = await manager.get_or_create(session.id)
+    assert old.archived is False and old.state == "agent_running"
+    fresh = manager.find_by_channel(f"discord:{thread.id}")
+    assert fresh is not None and fresh.id != session.id
+    assert bot._session_channels[session.id] == chan.id  # output stays in the channel
+    assert bot._session_channels[fresh.id] == thread.id
+    notes = [r for r in transcript_records(cfg, fresh.id) if r.get("kind") == "note"]
+    assert notes and notes[-1]["data"]["prior"] == session.id
+
+
+async def test_new_while_busy_without_threads_rebinds_same_channel(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R6: the fallback must not resolve the channel's (busy) session again."""
+    bot, _bus, manager, _adapter, client = await _make_bot(
+        cfg, monkeypatch, chunk_ms=1.0, allow_threads=False
+    )
+    chan = client.channels[5100]
+    session = await _guild_turn(bot, client, 5100, 5101, "start work")
+    await manager.move(session, "routing")
+    await manager.move(session, "agent_running")
+    await bot.on_message(make_message(client, "/new", channel=chan, user=FakeUser(5101)))
+    assert client.sent_to[chan.id][-1] == "🆕 conversation started"
+    fresh = manager.find_by_channel(f"discord:{chan.id}")
+    assert fresh is not None and fresh.id != session.id
+    old = await manager.get_or_create(session.id)
+    assert old.archived is False and old.state == "agent_running"
+    assert old.channel is None
+    assert bot._session_channels[session.id] == chan.id
+    assert bot._session_channels[fresh.id] == chan.id
 
 
 async def test_status_command(cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -798,37 +828,46 @@ async def test_session_command_rebinds_channel_and_continues(
     assert users[-1]["data"]["text"] == "and one more thing"
 
 
-async def test_session_command_refuses_busy_target(
+async def test_session_command_resumes_busy_target(
     cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bot, _bus, manager, adapter, client = await _make_bot(cfg, monkeypatch, users="5101", delay_s=0.0)
     chan = client.channels[5100]
     target = await manager.get_or_create(title="Long run")
+    await target.append_event("user", {"text": "do the long thing", "source": "web"})
     await manager.move(target, "routing")
     await manager.move(target, "agent_running")
+    manager.runs.register(target.id, None, agent="hermes", pipeline=None, surface="web")
     await bot.on_message(
         make_message(client, f"/session {target.id}", channel=chan, user=FakeUser(5101))
     )
-    assert client.sent_to[chan.id][-1] == "busy (agent_running) — try again when the run finishes"
-    assert manager.find_by_channel("discord:5100") is None
-    assert target.channel is None
+    reply = client.sent_to[chan.id][-1]
+    assert f"resumed session {target.id}" in reply
+    assert "agent running:" in reply
+    assert "[you] do the long thing" in reply
+    bound = manager.find_by_channel("discord:5100")
+    assert bound is not None and bound.id == target.id
+    assert bot._session_channels[target.id] == chan.id
     assert adapter.specs == []
 
 
-async def test_session_command_refuses_busy_current(
+async def test_session_switch_away_from_running_keeps_its_output_channel(
     cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bot, _bus, manager, _adapter, client = await _make_bot(cfg, monkeypatch, users="5101", delay_s=0.0)
     chan = client.channels[5100]
     own = await _guild_turn(bot, client, 5100, 5101, "start")
     await manager.move(own, "routing")  # simulate a turn in flight
+    await manager.move(own, "agent_running")
     target = await _web_session(manager)
     await bot.on_message(
         make_message(client, f"/session {target.id}", channel=chan, user=FakeUser(5101))
     )
-    assert client.sent_to[chan.id][-1] == "busy (routing) — try again when the run finishes"
-    assert manager.find_by_channel("discord:5100").id == own.id
-    assert target.channel is None
+    assert client.sent_to[chan.id][-1].startswith(f"```text\nresumed session {target.id}")
+    assert manager.find_by_channel("discord:5100").id == target.id
+    assert own.state == "agent_running"
+    assert bot._channel_for(own.id) == 5100  # its output continues here
+    assert bot._session_channels[target.id] == 5100
 
 
 async def test_unknown_command_not_routed(
@@ -1017,7 +1056,7 @@ async def test_session_interaction_rebinds_channel_and_continues(
     assert users[-1]["data"]["text"] == "carry on"
 
 
-async def test_session_interaction_busy_target_refused_via_followup(
+async def test_session_interaction_busy_target_resumed_via_followup(
     cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bot, _bus, manager, _adapter, client = await _make_bot(
@@ -1025,11 +1064,15 @@ async def test_session_interaction_busy_target_refused_via_followup(
     )
     chan = client.channels[5100]
     target = await manager.get_or_create(title="Long run")
+    await target.append_event("user", {"text": "busy work", "source": "web"})
     await manager.move(target, "routing")
     interaction = FakeInteraction(FakeUser(5101), chan)
     await bot.handle_interaction_command(interaction, f"/session {target.id}")
-    assert interaction.followup.texts == ["busy (routing) — try again when the run finishes"]
-    assert manager.find_by_channel("discord:5100") is None
+    assert len(interaction.followup.texts) == 1
+    text = interaction.followup.texts[0]
+    assert text.startswith(f"```text\nresumed session {target.id}")
+    assert "(routing)" in text and "[you] busy work" in text
+    assert manager.find_by_channel("discord:5100").id == target.id
 
 
 async def test_interaction_not_allowed_after_defer_is_refused_plainly(

@@ -58,7 +58,7 @@ def test_accepts_user_message_is_the_shared_gate() -> None:
         {"created", "idle", "failed", "agent_failed", "routing"}
     )
     assert discord_bot._ALLOWED_STATES is ACCEPTS_USER_MESSAGE
-    assert "agent_failed" in discord_bot._SWITCHABLE_STATES
+    assert not hasattr(discord_bot, "_SWITCHABLE_STATES")  # switching is never refused
 
 
 # ----------------------------------------------------------------------
