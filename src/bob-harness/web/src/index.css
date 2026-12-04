@@ -180,5 +180,6 @@
   .chat-log .msg-status .tag, .chat-log .msg-status .body { color: var(--chat-harness); font-style: italic; }
   .chat-log .msg-streaming { color: var(--chat-tool); font-style: italic; }
   .chat-log .msg-harness .tag, .chat-log .msg-harness .body { color: var(--chat-harness); }
+  .chat-log .msg-stopped .tag, .chat-log .msg-stopped .body { color: var(--chat-harness); }
   .chat-log .msg-error .tag, .chat-log .msg-error .body { color: var(--status-error); }
 }

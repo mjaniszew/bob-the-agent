@@ -37,6 +37,8 @@ export interface SessionsPanelProps {
   onContinue(id: string): void
   /** Where focus goes after Continue (default: Radix returns it to the row). */
   onContinueFocus?(): void
+  /** The chat is busy restoring/switching: Continue is disabled. */
+  locked?: boolean
   /** Clock override (tests). */
   now?: number
 }
@@ -61,6 +63,7 @@ export function SessionsPanel({
   onNewChat,
   onContinue,
   onContinueFocus,
+  locked = false,
   now,
 }: SessionsPanelProps) {
   const continued = useRef(false)
@@ -201,7 +204,9 @@ export function SessionsPanel({
             <AlertDialogCancel data-testid="continue-cancel">Cancel</AlertDialogCancel>
             <AlertDialogAction
               data-testid="continue-confirm"
+              disabled={locked}
               onClick={() => {
+                if (locked) return
                 continued.current = true
                 if (pending) onContinue(pending.session_id)
                 setPending(null)

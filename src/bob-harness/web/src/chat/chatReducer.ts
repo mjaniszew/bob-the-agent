@@ -32,6 +32,7 @@ export type BlockType =
   | 'status'
   | 'harness'
   | 'error'
+  | 'stopped'
   | 'streaming'
 
 export interface Block {
@@ -214,6 +215,12 @@ function routeDraft(route: Record<string, unknown>, ts: string): Draft {
 /** An agent final: [tool] activity, then [response] and [info] (or [error]). */
 function finalDrafts(payload: StreamPayload, ts: string): Draft[] {
   const meta = (payload.meta ?? {}) as Record<string, unknown>
+  // A user stop is not a failure: neutral, checked before `failed`.
+  if (meta.stopped === true) {
+    const text = str(payload.text)
+    const body = text.startsWith('[stopped] ') ? text.slice(10) : text || 'stopped by user'
+    return [{ type: 'stopped', tag: '[stopped]', body, ts }]
+  }
   if (meta.failed) return [{ type: 'error', tag: '[error]', body: str(payload.text), ts }]
   const drafts: Draft[] = []
   const activity = Array.isArray(meta.activity) ? meta.activity : []

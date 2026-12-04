@@ -75,3 +75,25 @@ describe('RunBanner', () => {
     expect(container).toBeEmptyDOMElement()
   })
 })
+
+describe('RunBanner — a11y and clock reset', () => {
+  it('announces agent + last status only; the ticking elapsed time is not live', () => {
+    render(<RunBanner run={RUN} receivedAt={0} clock={() => 0} onStop={vi.fn()} />)
+    expect(screen.getByTestId('run-banner')).not.toHaveAttribute('role')
+    const status = screen.getByRole('status')
+    expect(status).toHaveTextContent('agent running: opencode (pipeline coding)')
+    expect(status).toHaveTextContent('last: [status] step 2/5 build')
+    const elapsed = screen.getByTestId('run-elapsed')
+    expect(elapsed).toHaveAttribute('aria-live', 'off')
+    expect(elapsed).toHaveTextContent('4m')
+  })
+
+  it('a new snapshot (receivedAt changes) re-reads the clock at once', () => {
+    let t = 0
+    const clock = () => t
+    const { rerender } = render(<RunBanner run={RUN} receivedAt={0} clock={clock} onStop={vi.fn()} />)
+    t = 5000
+    rerender(<RunBanner run={{ ...RUN, elapsed_s: 100 }} receivedAt={2000} clock={clock} onStop={vi.fn()} />)
+    expect(screen.getByTestId('run-elapsed')).toHaveTextContent('1m 43s')
+  })
+})

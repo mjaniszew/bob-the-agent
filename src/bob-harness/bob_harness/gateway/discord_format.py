@@ -60,8 +60,14 @@ def route_title(text: str) -> str | None:
 def render_final(text: str, meta: Mapping | None = None) -> str:
     """The Discord text of a ``reply.final``: the response only (``meta.response``,
     or the split of ``text`` for legacy finals); ``(empty reply)`` when blank;
-    ``⚠️ run failed: <reason>`` for failed runs."""
+    ``⚠️ run failed: <reason>`` for failed runs; a user stop is not a failure:
+    ``⏹️ [stopped] <reason>``."""
     meta = meta or {}
+    if meta.get("stopped"):
+        reason = (text or "").strip()
+        if reason.startswith("[stopped]"):
+            reason = reason[len("[stopped]") :].strip()
+        return f"⏹️ [stopped] {reason or 'stopped by user'}"
     if meta.get("failed"):
         reason = (text or "").strip()
         if reason.startswith(_FAILED_PREFIX):

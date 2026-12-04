@@ -151,6 +151,19 @@ async def test_session_failed_final_is_marked(cfg) -> None:
     assert "[error] boom" in result.text
 
 
+async def test_session_stopped_final_is_neutral(cfg) -> None:
+    """A user stop is not a failure: no [error] in the /session history."""
+    manager = SessionManager(cfg)
+    session = await manager.get_or_create()
+    await session.append_event(
+        "agent_final",
+        {"text": "[stopped] stopped by user", "meta": {"failed": True, "stopped": True}},
+    )
+    result = await default_registry().dispatch(f"/session {session.id}", ctx(cfg, manager))
+    assert "[stopped] stopped by user" in result.text.splitlines()
+    assert "[error]" not in result.text
+
+
 async def test_session_history_shows_response_part_only(cfg) -> None:
     manager = SessionManager(cfg)
     session = await manager.get_or_create()

@@ -125,3 +125,18 @@ describe('SessionsPanel', () => {
     expect(screen.getByText(/boom/)).toBeInTheDocument()
   })
 })
+
+describe('SessionsPanel — locked chat', () => {
+  it('Continue is disabled while the chat is locked (restore/switch in flight)', async () => {
+    const user = userEvent.setup()
+    const onContinue = vi.fn()
+    render(
+      <SessionsPanel rows={ROWS} currentId={null} now={NOW} locked onRefresh={vi.fn()} onNewChat={vi.fn()} onContinue={onContinue} />,
+    )
+    await user.click(screen.getAllByTestId('session-row')[1])
+    const confirm = await screen.findByTestId('continue-confirm')
+    expect(confirm).toBeDisabled()
+    await user.click(confirm)
+    expect(onContinue).not.toHaveBeenCalled()
+  })
+})

@@ -447,8 +447,11 @@ def test_stop_running_session(chat, ui_server, gated_runs) -> None:
     dialog.wait_for()
     assert "Stop the running agent?" in dialog.inner_text()
     chat.click("[data-testid=stop-confirm]")
-    stopped = chat.locator(f"{LOG} .msg-error", has_text="[stopped] stopped by user")
+    stopped = chat.locator(f"{LOG} .msg-stopped")
     stopped.wait_for()
+    assert stopped.locator(".tag").inner_text() == "[stopped]"
+    assert stopped.locator(".body").inner_text() == "stopped by user"
+    assert _count(chat, "msg-error") == 0  # a user stop is not an error
     chat.wait_for_selector(BANNER, state="detached")
     chat.wait_for_function("/● ready/.test(document.querySelector('[data-testid=status-line]').textContent)")
     assert chat.locator(f"{LOG} .msg-harness", has_text="stopped the running agent in session").count() == 1

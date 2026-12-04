@@ -329,9 +329,11 @@ class GatedRuns:
     thread) before its final ``answer <n>``. ``finished`` records each run's
     ``finally`` (``"done"`` or ``"cancelled"``): a stop must reap the run."""
 
-    def __init__(self, adapter, hold: set[int]) -> None:
+    def __init__(self, adapter, hold: set[int], bus=None, manager=None) -> None:
         self.adapter = adapter
         self.hold = hold
+        self.bus = bus
+        self.manager = manager
         self.gate = threading.Event()
         self.finished: list[tuple[int, str]] = []
         adapter.run = self._run
@@ -339,13 +341,24 @@ class GatedRuns:
     def release(self) -> None:
         self.gate.set()
 
+    async def _wait_for_stream(self, timeout_s: float = 10.0) -> None:
+        """The SSE stream subscribes after the POST answer and the bus does
+        not replay: wait (bounded) until a ``sse:<sid>:…`` sink exists for a
+        session with a live run before yielding the first event."""
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            sids = {name.split(":")[1] for name in self.bus.sink_names if name.startswith("sse:")}
+            if any(self.manager.runs.active(sid) for sid in sids):
+                return
+            await asyncio.sleep(0.02)
+        raise AssertionError("no SSE subscriber for the running session")
+
     async def _run(self, spec):
         self.adapter.specs.append(spec)
         n = len(self.adapter.specs)
         outcome = "cancelled"
         try:
-            # the SSE stream subscribes after the POST answer (no bus replay)
-            await asyncio.sleep(0.3)
+            await self._wait_for_stream()
             yield StreamEvent(kind="system", text=f"[status] gated run {n} started")
             yield StreamEvent(kind="chunk", text=f"working on run {n}")
             while n in self.hold and not self.gate.is_set():
@@ -359,7 +372,8 @@ class GatedRuns:
 @pytest.fixture
 def gated_runs(ui_server) -> Iterator[GatedRuns]:
     """Run 1 stays live until ``gated_runs.release()``; later runs finish."""
-    gated = GatedRuns(ui_server["adapter"], hold={1})
+    gated = GatedRuns(ui_server["adapter"], hold={1}, bus=ui_server["bus"],
+                      manager=ui_server["manager"])
     yield gated
     gated.release()  # never leave a run hanging at teardown
 

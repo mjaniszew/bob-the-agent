@@ -2,6 +2,7 @@ import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { resetRedirectForTests } from '@/lib/api'
+import { OverviewProvider } from '@/lib/OverviewContext'
 import { mockFetch, OVERVIEW } from '@/test/fetchMock'
 import { ChatPage } from './ChatPage'
 
@@ -80,7 +81,7 @@ afterEach(() => {
 describe('ChatPage', () => {
   it('shows the banner with agents, skills count and /help while the log is empty', async () => {
     setup()
-    render(<ChatPage />)
+    render(<ChatPage />, { wrapper: OverviewProvider })
     const banner = screen.getByTestId('chat-banner')
     expect(within(banner).getByLabelText('BOB-HARNESS')).toBeInTheDocument()
     await waitFor(() => expect(banner).toHaveTextContent('hermes'))
@@ -93,7 +94,7 @@ describe('ChatPage', () => {
 
   it('the log is a monospace role=log with #chat-log', () => {
     setup()
-    render(<ChatPage />)
+    render(<ChatPage />, { wrapper: OverviewProvider })
     const log = screen.getByRole('log')
     expect(log.id).toBe('chat-log')
     expect(log.className).toContain('font-mono')
@@ -101,7 +102,7 @@ describe('ChatPage', () => {
 
   it('renders typed blocks with .ts .tag .body as text only', async () => {
     setup({ ...ROUTE, route: { agent: 'hermes', task_title: '<script>alert(1)</script>' } })
-    render(<ChatPage />)
+    render(<ChatPage />, { wrapper: OverviewProvider })
     await send('<b>hi</b>')
     const blocks = await screen.findAllByTestId('msg')
     expect(blocks).toHaveLength(2)
@@ -118,7 +119,7 @@ describe('ChatPage', () => {
 
   it('status line: ready, session label with state, stream state, session count', async () => {
     setup()
-    render(<ChatPage />)
+    render(<ChatPage />, { wrapper: OverviewProvider })
     const status = screen.getByTestId('status-line')
     expect(status).toHaveTextContent('ready')
     // the dim │ separators are decoration: hidden from assistive tech
@@ -139,7 +140,7 @@ describe('ChatPage', () => {
 
   it('prompt: ❯ prefix, Enter sends and clears, empty is ignored, ↑ recalls', async () => {
     const fetchFn = setup()
-    render(<ChatPage />)
+    render(<ChatPage />, { wrapper: OverviewProvider })
     expect(screen.getByTestId('prompt')).toHaveTextContent('❯')
     expect(prompt().id).toBe('chat-text')
     expect(prompt().placeholder).toMatch(/^Ask me anything/)
@@ -155,7 +156,7 @@ describe('ChatPage', () => {
 
   it('fallback banner shows and its reset hides it', async () => {
     setup({ ...ROUTE, fallback: true })
-    render(<ChatPage />)
+    render(<ChatPage />, { wrapper: OverviewProvider })
     expect(screen.queryByTestId('fallback-banner')).toBeNull()
     const user = await send('hi')
     const banner = await screen.findByTestId('fallback-banner')
@@ -169,7 +170,7 @@ describe('ChatPage', () => {
     const user = userEvent.setup()
     const writeText = vi.fn(async () => {})
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
-    render(<ChatPage />)
+    render(<ChatPage />, { wrapper: OverviewProvider })
     const copy = screen.getByTestId('copy-last-response')
     expect(copy).toBeDisabled()
     await user.type(prompt(), 'hi{Enter}')
@@ -184,7 +185,7 @@ describe('ChatPage', () => {
 
   it('auto-scrolls the log to the bottom on new blocks', async () => {
     setup()
-    render(<ChatPage />)
+    render(<ChatPage />, { wrapper: OverviewProvider })
     const log = screen.getByRole('log')
     Object.defineProperty(log, 'scrollHeight', { value: 1234, configurable: true })
     await send('hi')
@@ -217,7 +218,7 @@ describe('ChatPage', () => {
         return Response.json(OVERVIEW_WITH_AGENTS)
       }),
     )
-    render(<ChatPage />)
+    render(<ChatPage />, { wrapper: OverviewProvider })
     await send('/session BBBBBBBB')
     await waitFor(() => expect(prompt()).toHaveAttribute('readonly'))
     await act(async () => release())
@@ -226,7 +227,7 @@ describe('ChatPage', () => {
 
   it('refreshes the sessions panel when the pinned session changes state', async () => {
     const fetchFn = setup()
-    render(<ChatPage />)
+    render(<ChatPage />, { wrapper: OverviewProvider })
     const sessionCalls = () => fetchFn.mock.calls.filter(([u]) => u === '/api/sessions').length
     await send('hi')
     await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
@@ -237,7 +238,7 @@ describe('ChatPage', () => {
 
   it('a11y: no aria-live on the log, banner outside it, aria-busy + hidden streaming block', async () => {
     setup()
-    render(<ChatPage />)
+    render(<ChatPage />, { wrapper: OverviewProvider })
     const log = screen.getByRole('log')
     expect(log).not.toHaveAttribute('aria-live')
     expect(log).not.toContainElement(screen.getByTestId('chat-banner'))
@@ -266,7 +267,7 @@ describe('ChatPage', () => {
       '/api/session/BBBBBBBB?tail=500': { events: [] },
     })
     const user = userEvent.setup()
-    render(<ChatPage />)
+    render(<ChatPage />, { wrapper: OverviewProvider })
     const rows = await screen.findAllByTestId('session-row')
     await user.click(rows[1])
     await user.click(await screen.findByTestId('continue-confirm'))
@@ -288,7 +289,7 @@ describe('ChatPage', () => {
         return Promise.resolve(Response.json(OVERVIEW_WITH_AGENTS))
       }),
     )
-    render(<ChatPage />)
+    render(<ChatPage />, { wrapper: OverviewProvider })
     await send('/session BBBBBBBB')
     expect(prompt()).toHaveAttribute('readonly')
     await act(async () =>
@@ -349,7 +350,7 @@ describe('ChatPage', () => {
       },
     })
     const user = userEvent.setup()
-    render(<ChatPage />)
+    render(<ChatPage />, { wrapper: OverviewProvider })
     const rows = await screen.findAllByTestId('session-row')
     expect(within(rows[0]).getByTestId('session-running')).toHaveTextContent('running')
     await user.click(rows[0])
@@ -385,7 +386,7 @@ describe('ChatPage', () => {
 
   it('a 409 shows the server detail', async () => {
     setup(() => ({ status: 409, body: { detail: 'session busy: agent_running (run owned by the task loop)' } }))
-    render(<ChatPage />)
+    render(<ChatPage />, { wrapper: OverviewProvider })
     await send('hi')
     await waitFor(() =>
       expect(screen.getByRole('log')).toHaveTextContent('session busy: agent_running (run owned by the task loop)'),
@@ -393,11 +394,43 @@ describe('ChatPage', () => {
     expect(screen.getByRole('log')).not.toHaveTextContent('request failed')
   })
 
+  it('refreshes the shared overview when the session enters and leaves a run', async () => {
+    const fetchFn = setup()
+    render(<ChatPage />, { wrapper: OverviewProvider })
+    const overviewCalls = () => fetchFn.mock.calls.filter(([u]) => u === '/api/overview').length
+    await waitFor(() => expect(overviewCalls()).toBe(1)) // the provider's own first poll only
+    await send('hi')
+    await waitFor(() => expect(overviewCalls()).toBe(2)) // entered agent_running
+    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
+    act(() => FakeEventSource.instances[0].emit('session.status', { new: 'relaying' }))
+    await new Promise((r) => setTimeout(r, 20))
+    expect(overviewCalls()).toBe(2) // still busy: no refresh
+    act(() => FakeEventSource.instances[0].emit('session.status', { new: 'idle' }))
+    await waitFor(() => expect(overviewCalls()).toBe(3))
+  })
+
+  it('the stopped final is a neutral [stopped] block, not an error', async () => {
+    setup()
+    render(<ChatPage />, { wrapper: OverviewProvider })
+    await send('hi')
+    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
+    act(() =>
+      FakeEventSource.instances[0].emit('reply.final', {
+        text: '[stopped] stopped by user',
+        meta: { failed: true, stopped: true },
+      }),
+    )
+    const block = screen.getAllByTestId('msg').at(-1)
+    expect(block?.dataset.type).toBe('stopped')
+    expect(block).toHaveTextContent('[stopped] stopped by user')
+    expect(screen.getByRole('log').querySelector('.msg-error')).toBeNull()
+  })
+
   it('clears the copied-state timer on unmount', async () => {
     setup()
     const user = userEvent.setup()
     Object.defineProperty(navigator, 'clipboard', { value: { writeText: vi.fn(async () => {}) }, configurable: true })
-    const { unmount } = render(<ChatPage />)
+    const { unmount } = render(<ChatPage />, { wrapper: OverviewProvider })
     await user.type(prompt(), 'hi{Enter}')
     await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
     act(() => FakeEventSource.instances[0].emit('reply.final', { text: 'x', meta: {} }))
@@ -410,7 +443,7 @@ describe('ChatPage', () => {
 
   it('has the chat column and the sessions panel side by side', () => {
     setup()
-    render(<ChatPage />)
+    render(<ChatPage />, { wrapper: OverviewProvider })
     const column = screen.getByTestId('chat-column')
     expect(column.className).toContain('flex-1')
     expect(column.className).toContain('min-w-0')

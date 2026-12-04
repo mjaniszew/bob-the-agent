@@ -7,12 +7,12 @@ import { RunBanner } from '@/chat/RunBanner'
 import { type SessionRow, SessionsPanel } from '@/chat/SessionsPanel'
 import { StatusLine } from '@/chat/StatusLine'
 import { type InputIO, useChatSession } from '@/chat/useChatSession'
+import { BUSY_SESSION_STATES } from '@/chat/chatReducer'
 import { apiGet } from '@/lib/api'
-import type { Overview } from '@/lib/overview'
+import { useOverview } from '@/lib/OverviewContext'
 import { usePolling } from '@/lib/usePolling'
 
 const fetchSessions = () => apiGet<SessionRow[]>('/api/sessions')
-const fetchOverview = () => apiGet<Overview>('/api/overview')
 
 /**
  * Chat = a web CLI (task 28 D6): a monospace terminal column that fills all
@@ -23,7 +23,7 @@ export function ChatPage() {
   const chat = useChatSession()
   const { state } = chat
   const sessions = usePolling(fetchSessions, 5_000)
-  const overview = usePolling(fetchOverview, 30_000)
+  const overview = useOverview()
   const logRef = useRef<HTMLDivElement>(null)
   const [copied, setCopied] = useState(false)
   const refreshSessions = sessions.refresh
@@ -40,6 +40,18 @@ export function ChatPage() {
   useEffect(() => {
     if (state.sessionId) void refreshSessions()
   }, [state.sessionId, state.sessionState, refreshSessions])
+
+  // The sidebar's active-session count follows a run starting/ending (the
+  // shared overview poll is only every 10 s).
+  const busy = state.sessionState !== null && BUSY_SESSION_STATES.has(state.sessionState)
+  const refreshOverview = overview.refresh
+  const wasBusy = useRef(false)
+  useEffect(() => {
+    if (busy !== wasBusy.current) {
+      wasBusy.current = busy
+      void refreshOverview()
+    }
+  }, [busy, refreshOverview])
 
   const streaming = state.blocks.some((b) => b.type === 'streaming')
   const lastResponse = [...state.blocks].reverse().find((b) => b.type === 'response')
@@ -122,6 +134,7 @@ export function ChatPage() {
         currentId={state.sessionId}
         onRefresh={() => void sessions.refresh()}
         onNewChat={() => void chat.newChat()}
+        locked={chat.locked}
         onContinue={(id) => void chat.continueSession(id)}
         onContinueFocus={() => document.getElementById('chat-text')?.focus()}
       />

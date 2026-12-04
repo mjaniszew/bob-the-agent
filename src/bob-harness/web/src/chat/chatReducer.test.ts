@@ -480,10 +480,24 @@ describe('chatReducer — running sessions', () => {
     expect(s.fallbackBanner).toBe(false)
   })
 
-  it('a stopped final clears the run', () => {
+  it('a stopped final clears the run and renders as a neutral [stopped] block', () => {
     const s = run([resumed(), final('[stopped] stopped by user', { failed: true, stopped: true })])
     expect(s.run).toBeNull()
-    expect(lines(s).at(-1)).toBe('[error] [stopped] stopped by user')
+    expect(lines(s).at(-1)).toBe('[stopped] stopped by user')
+    expect(s.blocks.at(-1)?.type).toBe('stopped')
+    expect(types(s)).not.toContain('error')
+  })
+
+  it('a replayed stopped final is the same neutral block', () => {
+    const s = run([
+      command({ command: 'session', text: 'resumed session BBBBBBBB', session_id: 'BBBBBBBB' }),
+      {
+        type: 'replayLoaded',
+        events: [{ kind: 'agent_final', data: { text: '[stopped] stopped by user', meta: { failed: true, stopped: true } } }],
+      },
+    ])
+    expect(lines(s).at(-1)).toBe('[stopped] stopped by user')
+    expect(s.blocks.at(-1)?.type).toBe('stopped')
   })
 
   it('runRefreshed replaces the snapshot of the pinned session only', () => {

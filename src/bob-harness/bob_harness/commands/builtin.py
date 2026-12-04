@@ -157,6 +157,8 @@ def _render_event(event: dict) -> str:
     meta = data.get("meta")
     meta = meta if isinstance(meta, dict) else {}
     text = str(data.get("text", ""))
+    if meta.get("stopped"):  # a user stop is not a failure (checked first)
+        return text if text.startswith("[stopped]") else f"[stopped] {text or 'stopped by user'}"
     if meta.get("failed"):
         return f"[error] {text}"
     # UI improvement 3: show only the user-facing part when the final carries

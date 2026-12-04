@@ -135,6 +135,12 @@ def test_render_final_empty_reply() -> None:
     assert render_final(_FOOTER, None) == "(empty reply)"
 
 
+def test_render_final_stopped_is_not_a_failure() -> None:
+    meta = {"failed": True, "stopped": True}
+    assert render_final("[stopped] stopped by user", meta) == "⏹️ [stopped] stopped by user"
+    assert render_final("", meta) == "⏹️ [stopped] stopped by user"
+
+
 def test_render_final_failed() -> None:
     assert render_final("[run failed] boom", {"failed": True}) == "⚠️ run failed: boom"
     assert render_final("timeout after 30s", {"failed": True}) == "⚠️ run failed: timeout after 30s"

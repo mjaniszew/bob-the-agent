@@ -622,3 +622,54 @@ describe('useChatSession — running sessions', () => {
     await waitFor(() => expect(result.current.state.run).toMatchObject({ agent: null, elapsed_s: 1 }))
   })
 })
+
+describe('useChatSession — run snapshot refresh', () => {
+  const RUN = {
+    agent: 'opencode', pipeline: null, surface: 'web', started_at: null,
+    elapsed_s: 5, last_status: '[status] step 1', queued: 0, owned: true,
+  }
+  const ANSWER = {
+    command: 'session', ok: true, text: 'resumed session BBBBBBBB — T (agent_running)',
+    session_id: 'BBBBBBBB', new_session: false, data: { state: 'agent_running', run: RUN },
+  }
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('keeps polling while running even after a status line (a lost final cannot leave the banner up)', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const fetchFn = mockFetch({
+      'POST /api/chat': ANSWER,
+      '/api/session/BBBBBBBB?tail=500': { events: [] },
+      '/api/session/BBBBBBBB?tail=1': { session_id: 'BBBBBBBB', state: 'idle', events: [], run: null },
+    })
+    const { result } = renderHook(() => useChatSession())
+    await act(() => result.current.continueSession('BBBBBBBB'))
+    expect(result.current.state.run?.last_status).toBe('[status] step 1')
+    await act(async () => {
+      vi.advanceTimersByTime(15_000)
+    })
+    await waitFor(() => expect(result.current.state.run).toBeNull())
+    expect(fetchFn.mock.calls.some(([u]) => u === '/api/session/BBBBBBBB?tail=1')).toBe(true)
+  })
+
+  it('refreshes the snapshot when the stream reconnects', async () => {
+    const fetchFn = mockFetch({
+      'POST /api/chat': ANSWER,
+      '/api/session/BBBBBBBB?tail=500': { events: [] },
+      '/api/session/BBBBBBBB?tail=1': { session_id: 'BBBBBBBB', state: 'idle', events: [], run: null },
+    })
+    const { result } = renderHook(() => useChatSession())
+    await act(() => result.current.continueSession('BBBBBBBB'))
+    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
+    const es = FakeEventSource.instances[0]
+    const polls = () => fetchFn.mock.calls.filter(([u]) => u === '/api/session/BBBBBBBB?tail=1').length
+    act(() => es.open())
+    expect(polls()).toBe(0) // the first open is not a reconnect
+    act(() => es.fail(FakeEventSource.CONNECTING))
+    act(() => es.open())
+    await waitFor(() => expect(polls()).toBe(1))
+    await waitFor(() => expect(result.current.state.run).toBeNull())
+  })
+})

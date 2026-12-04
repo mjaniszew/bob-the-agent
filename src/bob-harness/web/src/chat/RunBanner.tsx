@@ -24,13 +24,11 @@ export interface RunBannerProps {
 
 const defaultClock = () => performance.now()
 
-/** `agent running: <agent> (pipeline <p>) · <elapsed> · last: <status>` */
-function runText(run: RunSnapshot, elapsed: number): string {
+/** `agent running: <agent> (pipeline <p>)` */
+function agentText(run: RunSnapshot): string {
   let what = `agent running: ${run.agent ?? 'routing…'}`
   if (run.agent && run.pipeline) what += ` (pipeline ${run.pipeline})`
-  const parts = [what, formatDuration(elapsed)]
-  if (run.last_status) parts.push(`last: ${run.last_status}`)
-  return parts.join(' · ')
+  return what
 }
 
 /**
@@ -42,6 +40,12 @@ function runText(run: RunSnapshot, elapsed: number): string {
 export function RunBanner({ run, receivedAt, onStop, clock = defaultClock }: RunBannerProps) {
   const [now, setNow] = useState(clock)
   const [confirming, setConfirming] = useState(false)
+  // A new snapshot re-reads the clock at once (no stale `now` until the tick).
+  const [seenAt, setSeenAt] = useState(receivedAt)
+  if (seenAt !== receivedAt) {
+    setSeenAt(receivedAt)
+    setNow(clock())
+  }
   const live = run !== null
   useEffect(() => {
     if (!live) return
@@ -54,14 +58,18 @@ export function RunBanner({ run, receivedAt, onStop, clock = defaultClock }: Run
   return (
     <div
       data-testid="run-banner"
-      role="status"
       className="flex items-center gap-3 rounded-sm border border-status-warn/60 px-3 py-1.5 text-xs text-foreground/90"
     >
       <span aria-hidden className="animate-pulse text-status-warn">
         ●
       </span>
-      <span data-testid="run-banner-text" className="min-w-0 flex-1 truncate">
-        {runText(run, elapsed)}
+      {/* Announced: agent + last status; the ticking elapsed time is not live. */}
+      <span data-testid="run-banner-text" role="status" className="min-w-0 flex-1 truncate">
+        {agentText(run)} ·{' '}
+        <span data-testid="run-elapsed" aria-live="off">
+          {formatDuration(elapsed)}
+        </span>
+        {run.last_status ? ` · last: ${run.last_status}` : ''}
       </span>
       {run.owned !== false && (
         <button

@@ -111,6 +111,8 @@ export function useChatSession(): ChatSession {
   const [restoring, setRestoring] = useState(() => readPinned() !== null)
   // The live stream; `stop()` closes it and mutes its late events.
   const stream = useRef<{ sid: string; stop: () => void } | null>(null)
+  // Immediate run-snapshot refresh (set while the run poll below is active).
+  const refreshRun = useRef<(() => void) | null>(null)
 
   // One EventSource per pinned session; closed on change/unmount.
   useEffect(() => {
@@ -129,11 +131,20 @@ export function useChatSession(): ChatSession {
       if (typeof payload.new === 'string') dispatch({ type: 'sessionStatus', state: payload.new })
     })
     on('heartbeat', () => dispatch({ type: 'streamState', status: 'alive' }))
+    // After a reconnect, events of the gap are lost (no bus replay): re-read
+    // the run snapshot so a missed final/state change cannot stick.
+    let dropped = false
     source.onopen = () => {
-      if (active) dispatch({ type: 'streamState', status: 'live' })
+      if (!active) return
+      dispatch({ type: 'streamState', status: 'live' })
+      if (dropped) {
+        dropped = false
+        refreshRun.current?.()
+      }
     }
     source.onerror = () => {
       if (!active) return
+      dropped = true
       // CONNECTING = the browser retries by itself; CLOSED = it gave up.
       dispatch({
         type: 'streamState',
@@ -196,14 +207,15 @@ export function useChatSession(): ChatSession {
     }
   }, [])
 
-  // The run snapshot: while the pinned session is busy and no `[status]`
-  // line has arrived (e.g. a run started by another surface, or a queued
-  // follow-up turn), refresh it from `GET /api/session/<id>?tail=1` every
-  // RUN_POLL_MS — right away when no snapshot is known at all.
+  // The run snapshot: while the pinned session is busy or has a run, refresh
+  // it from `GET /api/session/<id>?tail=1` every RUN_POLL_MS (covers runs of
+  // other surfaces, queued follow-up turns, and a final lost while the stream
+  // was down — the banner can never stay up forever); right away when no
+  // snapshot is known at all, and after a stream reconnect.
   const pinnedSid = state.sessionId
   const busy = state.sessionState !== null && BUSY_SESSION_STATES.has(state.sessionState)
   const runMissing = busy && state.run === null
-  const needsRun = pinnedSid !== null && (busy || state.run !== null) && !state.run?.last_status
+  const needsRun = pinnedSid !== null && (busy || state.run !== null)
   useEffect(() => {
     if (!needsRun || !pinnedSid) return
     let active = true
@@ -223,9 +235,12 @@ export function useChatSession(): ChatSession {
     }
     if (runMissing) void refresh()
     const timer = setInterval(() => void refresh(), RUN_POLL_MS)
+    const kick = () => void refresh()
+    refreshRun.current = kick
     return () => {
       active = false
       clearInterval(timer)
+      if (refreshRun.current === kick) refreshRun.current = null
     }
   }, [pinnedSid, needsRun, runMissing])
 

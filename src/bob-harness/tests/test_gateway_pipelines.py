@@ -508,33 +508,49 @@ def test_pipeline_for_opencode_follow_up_needs_change_or_substantial_text(
 # fix-blocked-sessions Task 7: registry status + /stop through a pipeline
 # ----------------------------------------------------------------------
 def test_pipeline_status_updates_registry(cfg: HarnessConfig) -> None:
+    """A milestone [status] line lands in the registry snapshot and run.json.
+    The adapter is gated after the status event (no timing race with the
+    run finishing and removing run.json)."""
+    import asyncio
+    import threading
     import time
 
     milestone = "[status] phase plan finished in 5s"
-    app, _ad, _bus, manager = make_app(
-        cfg,
-        events=[
-            StreamEvent(kind="system", text=milestone),
-            StreamEvent(kind="chunk", text="x"),
-            StreamEvent(kind="final", final_text="done"),
-        ],
-        delay_s=0.4,
-    )
+    seen_status = threading.Event()
+    release = threading.Event()
+
+    class GatedStatusAdapter:
+        def __init__(self) -> None:
+            self.specs: list = []
+
+        async def run(self, spec):
+            self.specs.append(spec)
+            yield StreamEvent(kind="system", text=milestone)
+            seen_status.set()
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+            yield StreamEvent(kind="final", final_text="done")
+
+    adapter = GatedStatusAdapter()
+    app, _ad, _bus, manager = make_app(cfg, adapters={"opencode": adapter, "hermes": adapter})
     with TestClient(app) as client:
-        sid = client.post("/api/chat", json={"text": "code it"}, headers=HEADERS).json()[
-            "session_id"
-        ]
-        deadline = time.monotonic() + 5
-        seen = None
-        while time.monotonic() < deadline:
+        try:
+            sid = client.post("/api/chat", json={"text": "code it"}, headers=HEADERS).json()[
+                "session_id"
+            ]
+            assert seen_status.wait(5)
+            # the gateway notes the status after the adapter yielded it; the
+            # run is held, so this converges (bounded) and cannot race the end
+            deadline = time.monotonic() + 5
             snap = manager.runs.snapshot(sid)
-            if snap is not None and snap["last_status"]:
-                seen = snap["last_status"]
-                break
-            time.sleep(0.02)
-        assert seen == milestone
-        run_json = json.loads(Path(cfg.storage.data_dir, "sessions", sid, "run.json").read_text())
-        assert run_json["last_status"] == milestone
+            while (snap is None or snap["last_status"] != milestone) and time.monotonic() < deadline:
+                time.sleep(0.01)
+                snap = manager.runs.snapshot(sid)
+            assert snap is not None and snap["last_status"] == milestone
+            run_path = Path(cfg.storage.data_dir, "sessions", sid, "run.json")
+            assert json.loads(run_path.read_text())["last_status"] == milestone
+        finally:
+            release.set()
         assert wait_idle(client, sid) == "idle"
 
 
