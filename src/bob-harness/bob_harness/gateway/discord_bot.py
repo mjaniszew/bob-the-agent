@@ -19,6 +19,10 @@ Parity notes (deliberate, documented):
   carrying a truthy ``session_ref`` is recorded via
   ``Session.set_agent_ref`` (the R7 turn loop owns the session; the gateway
   closure does not, but the hermes/opencode adapters emit refs).
+- Live runs (fix-blocked-sessions) mirror the gateway: each turn is tracked
+  in the shared ``manager.runs`` registry; a message to a running session is
+  queued and flushed as the next turn; ``/stop`` cancels the run; a busy
+  session without an entry is owned by the task loop (refused honestly).
 - ``_assemble_prompt`` duplicates the gateway helper (memory digests when
   ``route.need_context``, skill bodies for ``route.skill_hints``, input last);
   R12 may extract a shared builder.
@@ -44,6 +48,7 @@ text)``, ``await edit_message(message, text)``, ``get_channel(id)``,
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -109,6 +114,9 @@ _HOME_CHANNEL_ENVS: tuple[str, ...] = ("BOB_HARNESS_DISCORD_HOME_CHANNEL", "DISC
 GATE_ANSWER_PATTERN: re.Pattern[str] = re.compile(r"^answer\s+T(\S+)\s+(.+)$")
 HOME_CHANNEL_ENVS = _HOME_CHANNEL_ENVS
 _ALLOWED_STATES = ACCEPTS_USER_MESSAGE  # shared with the web chat gate
+# Private pump-queue item (never published on the bus): drop a stale
+# session->channel mapping after the run's final was delivered (R7).
+_UNMAP_TOPIC = "discord.unmap"
 
 
 Reply = Callable[[str], Awaitable[None]]
@@ -224,8 +232,9 @@ class DiscordBot:
         Public, documented, test-friendly surface: the pump still needs a few
         scheduling ticks to drain its queue after the last turn task exits.
         """
-        if self._turn_tasks:
+        while self._turn_tasks:  # a run may spawn a flush turn: drain until quiet
             await asyncio.gather(*list(self._turn_tasks), return_exceptions=False)
+            await asyncio.sleep(0)  # let the done callbacks discard finished tasks
         for _ in range(4):
             await asyncio.sleep(0)
 
@@ -358,6 +367,12 @@ class DiscordBot:
             return None
 
     async def _handle_chat(self, message: object) -> None:
+        """One chat message. A session with a live gateway run (a registry
+        entry: running, routing placeholder or flush continuation) queues the
+        message as the next turn (D1/R2); a busy session without one is owned
+        by the task loop and is refused (D6). Otherwise a placeholder entry is
+        registered (R3) — no await between the busy check and that — and the
+        turn starts."""
         text = str(getattr(message, "content", "") or "")
         channel = message.channel
         try:
@@ -367,74 +382,243 @@ class DiscordBot:
         except ValueError as exc:
             self._log.warning("discord chat: session resolve failed: %s", exc)
             return
-        if session.state not in _ALLOWED_STATES:
+        runs = self._manager.runs
+        if runs.active(session.id) or session.state not in _ALLOWED_STATES:
+            position = runs.enqueue(session.id, text)
+            if position is None:
+                await self._send(
+                    channel,
+                    f"session busy: {session.state} (run owned by the task loop)"
+                    " — /new to start a fresh conversation",
+                )
+                return
+            try:
+                await session.append_event(
+                    "user", {"text": text, "source": "discord", "queued": True}
+                )
+            except OSError as exc:  # the message is queued in memory regardless
+                self._log.warning("session %s queued line not written: %s", session.id, exc)
             await self._send(
-                channel, f"session busy ({session.state}) — /new to start a fresh conversation"
+                channel,
+                f"queued ({position}) — runs when the current agent run finishes"
+                " · /stop to interrupt",
             )
             return
+        runs.register_pending(session.id, surface="discord")
         fresh = self._transcript_length(session) == 0
-        await session.append_event("user", {"text": text, "source": "discord"})
+        try:
+            await session.append_event("user", {"text": text, "source": "discord"})
+        except BaseException:
+            runs.finish(session.id, None)  # any failure drops the placeholder
+            raise
         self._session_channels[session.id] = channel.id
-        if session.state != "routing":
-            await self._manager.move(session, "routing")
-        pre_len = self._transcript_length(session)
-        route = await self._get_brain().route_async(
-            text, session=session, session_manager=self._manager
-        )
-        if self._just_fell_back(session, pre_len):
+        await self._start_turn(session, text, fresh=fresh)
+
+    async def _start_turn(self, session: Session, text: str, *, fresh: bool = False) -> None:
+        """Route + spawn one chat turn for ``text`` (the ``user`` line is
+        already on the transcript). The caller holds the session's registry
+        entry (placeholder from :meth:`_handle_chat`, or a flush
+        continuation); every early exit drops it (``finish(sid, None)``) and
+        moves a mid-turn session to ``failed``; a ``/stop`` that landed on it
+        before the spawn ends the turn ``failed`` with a stopped final (R3).
+        Mirrors the gateway's ``_start_turn``."""
+        runs = self._manager.runs
+        try:
+            if session.state != "routing":
+                await self._manager.move(session, "routing")
+            pre_len = self._transcript_length(session)
+            route = await self._get_brain().route_async(
+                text, session=session, session_manager=self._manager
+            )
+            if self._just_fell_back(session, pre_len):
+                await self._bus.publish(
+                    "reply.chunk",
+                    {
+                        "session_id": session.id,
+                        "seq": None,
+                        "text": "routed by fallback rules",
+                        "source": "system",
+                    },
+                )
+            reason = runs.cancel_reason(session.id)
+            if reason is not None:
+                await self._stop_before_spawn(session, route.agent, reason)
+                return
+            try:
+                # Shared with the web gateway: single run or PipelineRunner
+                # (router pipeline field / coding-session follow-up).
+                run = dispatch(
+                    self._cfg,
+                    session,
+                    route,
+                    text,
+                    resolve_adapter=self._resolve_adapter,  # type: ignore[arg-type]
+                    single_prompt=lambda r: self._assemble_prompt(session, r, text),
+                )
+            except Exception as exc:  # noqa: BLE001 — resolve failures are honest 503-parity
+                await self._bus.publish(
+                    "reply.final",
+                    {
+                        "session_id": session.id,
+                        "text": f"[run failed] no adapter wired for {route.agent} ({exc})",
+                        "meta": {"failed": True},
+                    },
+                )
+                await self._abort_turn(session, exc)
+                return
+            route = run.route
             await self._bus.publish(
                 "reply.chunk",
                 {
                     "session_id": session.id,
-                    "seq": None,
-                    "text": "routed by fallback rules",
-                    "source": "system",
+                    "seq": 0,
+                    "text": format_route_line(route, run.pipeline),
+                    "source": "router",
                 },
             )
-        try:
-            # Shared with the web gateway: single run or PipelineRunner
-            # (router pipeline field / coding-session follow-up).
-            run = dispatch(
-                self._cfg,
+            router_data = {"agent": route.agent, "task_title": route.task_title}
+            if run.pipeline:
+                router_data["pipeline"] = run.pipeline
+            await session.append_event("router", router_data)
+            if (fresh or session.title is None) and route.task_title:
+                session.rename(route.task_title[:_TITLE_MAX])
+            await self._manager.move(session, "agent_running")
+            reason = runs.cancel_reason(session.id)
+            if reason is not None:
+                await self._stop_before_spawn(session, route.agent, reason)
+                return
+            self._spawn(
                 session,
                 route,
-                text,
-                resolve_adapter=self._resolve_adapter,  # type: ignore[arg-type]
-                single_prompt=lambda r: self._assemble_prompt(session, r, text),
+                run.spec,
+                run.adapter,
+                None if run.pipeline else ref_key(self._cfg, route),
+                pipeline=run.pipeline,
             )
-        except Exception as exc:  # noqa: BLE001 — resolve failures are honest 503-parity
-            await self._bus.publish(
-                "reply.final",
-                {
-                    "session_id": session.id,
-                    "text": f"[run failed] no adapter wired for {route.agent} ({exc})",
-                    "meta": {"failed": True},
-                },
+        except BaseException as exc:
+            # Early exit: never leave the session stuck mid-turn (a busy state
+            # without an entry reads as "owned by the task loop") — except at
+            # shutdown (a cancel without a stop reason). Then drop the entry.
+            shutdown = (
+                isinstance(exc, asyncio.CancelledError)
+                and runs.cancel_reason(session.id) is None
             )
-            return
-        route = run.route
+            if shutdown:
+                runs.finish(session.id, None)
+            else:
+                await self._abort_turn(session, exc)
+            raise
+
+    async def _abort_turn(self, session: Session, exc: BaseException) -> None:
+        """Best effort: a mid-turn session moves to ``failed`` (accepts the
+        next message); the task-less entry is always dropped."""
+        try:
+            if session.state in ("routing", "agent_running"):
+                try:
+                    await self._manager.move(session, "failed")
+                except Exception as move_exc:  # noqa: BLE001 — best effort
+                    self._log.warning(
+                        "session %s not moved to failed after %r: %s", session.id, exc, move_exc
+                    )
+        finally:
+            self._manager.runs.finish(session.id, None)
+
+    async def _write_stopped(self, session: Session, agent: str | None, reason: str) -> None:
+        """The ``[stopped] <reason>`` final of a run stopped before its task ran."""
+        text = f"[stopped] {reason}"
+        meta = with_split(
+            {"agent": agent, "cost": None, "duration_s": 0.0, "failed": True, "stopped": True},
+            text,
+        )
         await self._bus.publish(
-            "reply.chunk",
-            {
-                "session_id": session.id,
-                "seq": 0,
-                "text": format_route_line(route, run.pipeline),
-                "source": "router",
-            },
+            "reply.final", {"session_id": session.id, "text": text, "meta": meta}
         )
-        router_data = {"agent": route.agent, "task_title": route.task_title}
-        if run.pipeline:
-            router_data["pipeline"] = run.pipeline
-        await session.append_event("router", router_data)
-        if (fresh or session.title is None) and route.task_title:
-            session.rename(route.task_title[:_TITLE_MAX])
-        await self._manager.move(session, "agent_running")
-        key = None if run.pipeline else ref_key(self._cfg, route)
+        await session.append_event("agent_final", {"text": text, "meta": meta})
+
+    async def _stop_before_spawn(self, session: Session, agent: str | None, reason: str) -> None:
+        """R3: a ``/stop`` landed on the placeholder entry (routing window):
+        no adapter run; the turn ends ``failed`` and the entry is dropped."""
+        try:
+            await self._write_stopped(session, agent, reason)
+            try:
+                await self._manager.move(session, "failed")
+            except SessionFSMError as exc:
+                self._log.warning("session %s stop before spawn: %s", session.id, exc)
+        finally:
+            self._manager.runs.finish(session.id, None)
+
+    def _spawn(
+        self,
+        session: Session,
+        route: Route,
+        spec: RunSpec,
+        adapter: object,
+        key: str | None,
+        *,
+        pipeline: str | None = None,
+    ) -> None:
+        """Start the run task and attach it to the session's registry entry."""
         task = asyncio.get_running_loop().create_task(
-            self._run_agent(session, route, run.spec, run.adapter, key)
+            self._run_agent(session, route, spec, adapter, key)
         )
+        self._track(task)
+        task.add_done_callback(lambda done: self._reap_unstarted(session, route, done))
+        self._manager.runs.attach(session.id, task, agent=route.agent, pipeline=pipeline)
+
+    def _track(self, task: asyncio.Task[None]) -> None:
         self._turn_tasks.add(task)
         task.add_done_callback(self._turn_tasks.discard)
+
+    def _reap_unstarted(self, session: Session, route: Route, task: asyncio.Task) -> None:
+        """Done callback: a task cancelled before its first step never ran
+        its ``finally``, so its entry is still attached. Drop it and, for a
+        user stop, settle the session ``failed`` with the stopped final."""
+        if not task.cancelled():
+            return
+        reason = self._manager.runs.cancel_reason(session.id)
+        if self._manager.runs.finish(session.id, task) is None:
+            return  # the run's own finally already settled it
+        self._log.warning("session %s run cancelled before it started", session.id)
+        if reason is None or self._stopping:
+            return
+        self._track(
+            asyncio.get_running_loop().create_task(
+                self._settle_unstarted(session, route, reason)
+            )
+        )
+
+    async def _settle_unstarted(self, session: Session, route: Route, reason: str) -> None:
+        await self._write_stopped(session, route.agent, reason)
+        try:
+            await self._manager.move(session, "failed")
+        except SessionFSMError as exc:
+            self._log.warning("session %s unstarted run not settled: %s", session.id, exc)
+
+    def _spawn_flush(self, session: Session, text: str) -> None:
+        """Run the queued messages as the next turn (their ``user`` lines were
+        written at queue time). The continuation entry stays registered, so
+        messages arriving meanwhile queue onto it."""
+
+        async def _flush() -> None:
+            try:
+                await self._start_turn(session, text)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — honest terminal, never crash
+                self._log.exception("queued turn for session %s not started", session.id)
+                final = f"[run failed] queued messages not run: {exc}"
+                meta = with_split({"agent": None, "cost": None, "failed": True}, final)
+                try:
+                    await self._bus.publish(
+                        "reply.final", {"session_id": session.id, "text": final, "meta": meta}
+                    )
+                    await session.append_event("agent_final", {"text": final, "meta": meta})
+                except Exception as note_exc:  # noqa: BLE001 — best effort
+                    self._log.warning(
+                        "session %s flush failure not recorded: %s", session.id, note_exc
+                    )
+
+        self._track(asyncio.get_running_loop().create_task(_flush()))
 
     def _resolve_adapter(self, agent: str) -> object:
         """Gateway adapter seam: cached per agent; mapping/factory/registry."""
@@ -464,9 +648,18 @@ class DiscordBot:
         """Mirror of the gateway relay loop (chunk/tool/status/final/failed +
         FSM): session refs from any event under ``key`` (``None`` for
         pipelines, which record per-phase refs), ``[status]`` lines relayed as
-        ``source="status"`` chunks + ``system`` transcript notes."""
+        ``source="status"`` chunks + ``system`` transcript notes.
+
+        The run is tracked in ``manager.runs`` (attached by :meth:`_spawn`):
+        status lines update it; the first final marks it settling; a
+        ``/stop`` cancels the task, which closes the adapter stream
+        (``aclosing``: the process-group kill runs before the cancel returns)
+        and writes ``[stopped] <reason>``. A cancel without a stop reason
+        (shutdown) propagates. The ``finally`` settles the run (queue flush)
+        and drops a stale channel mapping (R7)."""
         started = time.perf_counter()
         seq = 0
+        runs = self._manager.runs
 
         async def _chunk(event_text: str) -> None:
             nonlocal seq
@@ -479,7 +672,8 @@ class DiscordBot:
                 "agent_chunk", {"seq": seq, "text": event_text, "source": "agent"}
             )
 
-        async def _final(final_text: str, *, failed: bool) -> None:
+        async def _final(final_text: str, *, failed: bool, stopped: bool = False) -> None:
+            runs.mark_settling(session.id)  # before any await: a stop now answers "finishing"
             meta: dict = {
                 "agent": route.agent,
                 "cost": None,
@@ -487,6 +681,8 @@ class DiscordBot:
             }
             if failed:
                 meta["failed"] = True
+            if stopped:
+                meta["stopped"] = True
             # UI improvement 3 parity: persist the same split as a web run
             # (the text sent to Discord stays the full final_text).
             meta = with_split(meta, final_text)
@@ -496,42 +692,141 @@ class DiscordBot:
             await session.append_event("agent_final", {"text": final_text, "meta": meta})
 
         terminal_seen = False
+        shutdown = False
         try:
-            async for event in adapter.run(spec):  # type: ignore[attr-defined]
-                if key is not None and event.session_ref:
-                    await remember_ref(session, key, event.session_ref)
-                status = status_text(event)
-                if status is not None:
-                    await relay_status(self._bus, session, status)
-                    continue
-                if event.kind == "chunk":
-                    await _chunk(event.text or "")
-                elif event.kind == "tool":
-                    brief = event.tool_brief or event.tool_name or "?"
-                    await _chunk(f"[tool] {brief}")
-                elif event.kind == "final":
-                    await _final(event.final_text or "", failed=False)
-                    terminal_seen = True
-                    break
-                elif event.kind == "failed":
-                    await _final(f"[run failed] {event.error or 'unknown error'}", failed=True)
-                    terminal_seen = True
-                    break
-                elif event.kind in ("started", "system"):
-                    continue
+            stream = adapter.run(spec)  # type: ignore[attr-defined]
+            closing = (
+                contextlib.aclosing(stream)
+                if hasattr(stream, "aclose")
+                else contextlib.nullcontext(stream)
+            )
+            async with closing:
+                async for event in stream:
+                    if key is not None and event.session_ref:
+                        await remember_ref(session, key, event.session_ref)
+                    status = status_text(event)
+                    if status is not None:
+                        await relay_status(self._bus, session, status)
+                        runs.note_status(session.id, status)
+                        continue
+                    if event.kind == "chunk":
+                        await _chunk(event.text or "")
+                    elif event.kind == "tool":
+                        brief = event.tool_brief or event.tool_name or "?"
+                        await _chunk(f"[tool] {brief}")
+                    elif event.kind == "final":
+                        terminal_seen = True
+                        await _final(event.final_text or "", failed=False)
+                        break
+                    elif event.kind == "failed":
+                        terminal_seen = True
+                        await _final(
+                            f"[run failed] {event.error or 'unknown error'}", failed=True
+                        )
+                        break
+                    elif event.kind in ("started", "system"):
+                        continue
             if not terminal_seen:
                 await _final("[run failed] adapter stream ended without a final event", failed=True)
         except asyncio.CancelledError:
-            raise
+            reason = runs.cancel_reason(session.id)
+            if reason is None:
+                shutdown = True
+                raise  # shutdown: unchanged
+            current = asyncio.current_task()
+            if current is not None:
+                current.uncancel()  # R8: a user stop is handled, not propagated
+            await _final(f"[stopped] {reason}", failed=True, stopped=True)
         except Exception as exc:  # noqa: BLE001 — honest terminal, never crash
             self._log.exception("agent run failed for session %s", session.id)
             await _final(f"[run failed] internal error: {exc}", failed=True)
         finally:
             try:
-                await self._manager.move(session, "relaying")
-                await self._manager.move(session, "idle")
-            except SessionFSMError as exc:
-                self._log.warning("session %s post-run moves skipped: %s", session.id, exc)
+                await self._settle_run(session, shutdown=shutdown)
+            finally:
+                if not runs.active(session.id):
+                    self._release_channel(session)
+
+    async def _post_run_moves(self, session: Session) -> None:
+        try:
+            await self._manager.move(session, "relaying")
+            await self._manager.move(session, "idle")
+        except SessionFSMError as exc:
+            self._log.warning("session %s post-run moves skipped: %s", session.id, exc)
+
+    async def _settle_run(self, session: Session, *, shutdown: bool) -> None:
+        """End of a run (R1/R2/R4), mirroring the gateway: take the queue
+        while still busy, move ``relaying`` -> ``idle`` (shielded), take what
+        queued meanwhile, then either keep the entry as a continuation and
+        start the flush turn (queue non-empty, session idle, no shutdown) or
+        drop the entry owned by this task in the innermost ``finally``."""
+        runs = self._manager.runs
+        task = asyncio.current_task()
+        flushing = False
+        try:
+            queued = runs.take_queue(session.id)
+            await asyncio.shield(self._post_run_moves(session))
+            queued += runs.take_queue(session.id)
+            if queued:
+                if shutdown or self._stopping:
+                    self._log.info(
+                        "session %s: %d queued message(s) dropped at shutdown",
+                        session.id, len(queued),
+                    )
+                elif session.state != "idle":
+                    self._log.warning(
+                        "session %s ended %s: %d queued message(s) dropped",
+                        session.id, session.state, len(queued),
+                    )
+                    await self._announce_dropped(session, len(queued))
+                else:
+                    runs.continue_(session.id)
+                    flushing = True
+                    self._spawn_flush(session, "\n\n".join(queued))
+        finally:
+            if not flushing:
+                runs.finish(session.id, task)
+
+    async def _announce_dropped(self, session: Session, count: int) -> None:
+        """Tell the channel (and the transcript) that queued messages were
+        dropped because the run did not end cleanly; best effort."""
+        note = f"[harness] dropped {count} queued message(s) — the run did not end cleanly"
+        try:
+            await session.append_event("system", {"note": note})
+        except Exception as exc:  # noqa: BLE001 — never break the settle
+            self._log.warning("session %s drop note not written: %s", session.id, exc)
+        channel_id = self._channel_for(session.id)
+        channel = await self._resolve_channel(channel_id) if channel_id is not None else None
+        if channel is not None:
+            await self._send(channel, note)
+
+    def _release_channel(self, session: Session) -> None:
+        """R7: once a run is over, drop ``_session_channels[sid]`` when the
+        session is no longer bound to that channel (switched away / ``/new``
+        while running). Routed through the bot's own sink queue so the pump
+        delivers the run's final (published earlier) before the unmap."""
+        channel_id = self._session_channels.get(session.id)
+        if channel_id is None or session.channel == f"discord:{channel_id}":
+            return
+        payload = {"session_id": session.id, "channel": channel_id}
+        if self._bus_queue is not None and not self._stopping:
+            try:
+                self._bus_queue.put_nowait((_UNMAP_TOPIC, payload))
+                return
+            except asyncio.QueueFull:
+                pass
+        self._unmap(payload)
+
+    def _unmap(self, payload: Mapping) -> None:
+        session_id = str(payload.get("session_id") or "")
+        channel_id = payload.get("channel")
+        if self._session_channels.get(session_id) != channel_id:
+            return  # remapped meanwhile
+        if self._manager.runs.active(session_id):
+            return  # a new run (flush) still streams here
+        if self._meta_channel(session_id) == f"discord:{channel_id}":
+            return  # bound back to this channel
+        self._session_channels.pop(session_id, None)
 
     def _assemble_prompt(self, session: Session, route: Route, text: str) -> str:
         """Gateway-parity prompt build (deliberate duplication — see module
@@ -588,21 +883,24 @@ class DiscordBot:
         outlive the busy state while queued messages are flushed)."""
         return session.state in BUSY_STATES or self._manager.runs.active(session.id)
 
+    def _meta_channel(self, session_id: str) -> str | None:
+        """The ``channel`` field of the session's meta.json (None if unreadable)."""
+        try:
+            meta_path = self._manager.sessions_root / session_id / "meta.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        channel = meta.get("channel") if isinstance(meta, dict) else None
+        return channel if isinstance(channel, str) else None
+
     def _channel_for(self, session_id: str) -> int | None:
         """Discord channel id for a session: the live map first, else the
         session's ``discord:<id>`` meta channel (non-discord channels -> None)."""
         mapped = self._session_channels.get(session_id)
         if mapped is not None:
             return mapped
-        try:
-            meta_path = self._manager.sessions_root / session_id / "meta.json"
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        if not isinstance(meta, dict):
-            return None
-        channel = meta.get("channel")
-        if isinstance(channel, str) and channel.startswith("discord:"):
+        channel = self._meta_channel(session_id)
+        if channel is not None and channel.startswith("discord:"):
             try:
                 return int(channel[len("discord:") :])
             except ValueError:
@@ -756,6 +1054,7 @@ class DiscordBot:
             history_limit=_COMMAND_HISTORY_LIMIT,
             # allow-all (no allowlist) is untrusted: Discord sessions only
             trusted=bool(users or roles),
+            runs=self._manager.runs,
         )
         try:
             result = await self._commands.dispatch(text, ctx)
@@ -925,6 +1224,8 @@ class DiscordBot:
                             failed=bool(meta.get("failed")),
                             meta=meta,
                         )
+                elif topic == _UNMAP_TOPIC:
+                    self._unmap(payload)
                 elif topic in ("gate.opened", "gate.notify"):
                     await self._notice(f"⏸ task {payload.get('task_id')}: {payload.get('question')}")
                 elif topic == "task.state":

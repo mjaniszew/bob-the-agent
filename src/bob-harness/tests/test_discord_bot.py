@@ -53,6 +53,42 @@ class ScriptedAdapter:
             yield event
 
 
+class GatedAdapter:
+    """Event-gated adapter (no timing): each run yields one milestone
+    ``[status]`` line, signals ``entered(i)``, waits until the test calls
+    ``release(i)``, then a final ``done <i>``. ``closed`` records every run
+    whose generator was closed (stand-in for the process-group kill)."""
+
+    STATUS = "[status] phase plan started"
+
+    def __init__(self) -> None:
+        self.specs: list[RunSpec] = []
+        self.closed: list[int] = []
+        self._gates: dict[int, asyncio.Event] = {}
+        self._entered: dict[int, asyncio.Event] = {}
+
+    @staticmethod
+    def _event(table: dict[int, asyncio.Event], index: int) -> asyncio.Event:
+        return table.setdefault(index, asyncio.Event())
+
+    def release(self, index: int = 0) -> None:
+        self._event(self._gates, index).set()
+
+    async def entered(self, index: int = 0) -> None:
+        await asyncio.wait_for(self._event(self._entered, index).wait(), 5)
+
+    async def run(self, spec: RunSpec) -> AsyncIterator[StreamEvent]:
+        index = len(self.specs)
+        self.specs.append(spec)
+        try:
+            yield StreamEvent(kind="system", text=self.STATUS)
+            self._event(self._entered, index).set()
+            await self._event(self._gates, index).wait()
+            yield StreamEvent(kind="final", final_text=f"done {index}")
+        finally:
+            self.closed.append(index)
+
+
 def transcript_records(cfg: HarnessConfig, session_id: str) -> list[dict]:
     return read_jsonl(
         Path(cfg.storage.data_dir) / "sessions" / session_id / "transcript.jsonl"
@@ -95,6 +131,7 @@ async def _make_bot(
     delay_s: float = 0.15,
     guild_channel_id: int = 5100,
     commands: CommandRegistry | None = None,
+    adapter: object | None = None,
 ) -> tuple[DiscordBot, Bus, SessionManager, ScriptedAdapter, FakeBotClient]:
     """Fresh bot over the R-3 seams: fake router model + scripted adapter +
     FakeBotClient (six-method shim). cfg.discord is model_copy'd per test;
@@ -115,7 +152,7 @@ async def _make_bot(
     brain = RouterBrain(cfg, model=make_fake_model(outputs or [
         {"agent": "opencode", "task_title": "discord turn"}
     ]))
-    adapter = ScriptedAdapter(
+    adapter = adapter if adapter is not None else ScriptedAdapter(
         events
         if events is not None
         else [
@@ -1845,3 +1882,170 @@ async def test_clear_long_lead_is_split_for_discord(
     assert len(replies) >= 3
     assert all(len(part) <= 1900 for part in replies)
     assert replies[-1] == "🆕 conversation started"
+
+
+# ----------------------------------------------------------------------
+# fix-blocked-sessions Task 10: run registry, /stop, queued messages
+# ----------------------------------------------------------------------
+_QUEUED_1 = "queued (1) — runs when the current agent run finishes · /stop to interrupt"
+
+
+async def _gated_bot(cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch, **kwargs: object):
+    gated = GatedAdapter()
+    bot, bus, manager, _scripted, client = await _make_bot(
+        cfg, monkeypatch, chunk_ms=1.0, adapter=gated, **kwargs
+    )
+    return bot, bus, manager, gated, client
+
+
+async def _send(bot: DiscordBot, client: FakeBotClient, text: str, cid: int = 5100) -> None:
+    await bot.on_message(
+        make_message(client, text, channel=client.channels[cid], user=FakeMember(5101, roles=[]))
+    )
+
+
+def _shown(client: FakeBotClient, cid: int) -> list[str]:
+    """Everything the bot put in channel ``cid`` (sends + edits)."""
+    edits = [text for msg, text in client.edits if msg.channel.id == cid]
+    return list(client.sent_to.get(cid, [])) + edits
+
+
+async def test_discord_run_registered_and_status_noted(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, gated, _client = await _gated_bot(cfg, monkeypatch)
+    await _send(bot, _client, "long job")
+    await gated.entered(0)
+    session = manager.find_by_channel("discord:5100")
+    snapshot = manager.runs.snapshot(session.id)
+    assert snapshot is not None
+    assert snapshot["agent"] == "opencode" and snapshot["surface"] == "discord"
+    assert snapshot["last_status"] == GatedAdapter.STATUS
+    gated.release(0)
+    await bot.wait_turns()
+    assert manager.runs.active(session.id) is False
+    assert session.state == "idle"
+
+
+async def test_discord_stop_interrupts_run(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, gated, client = await _gated_bot(cfg, monkeypatch)
+    await _send(bot, client, "long job")
+    await gated.entered(0)
+    session = manager.find_by_channel("discord:5100")
+    await _send(bot, client, "/stop")
+    assert gated.closed == [0]  # the adapter was reaped before the reply
+    assert client.sent_to[5100][-1] == f"stopped the running agent in session {session.id}"
+    await bot.wait_turns()
+    await settle(1.0)
+    assert any("stopped by user" in text for text in _shown(client, 5100))
+    finals = [r for r in transcript_records(cfg, session.id) if r["kind"] == "agent_final"]
+    assert [final["data"]["text"] for final in finals] == ["[stopped] stopped by user"]
+    assert session.state == "idle"
+    assert manager.runs.active(session.id) is False
+
+
+async def test_discord_message_while_busy_is_queued_then_runs(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, gated, client = await _gated_bot(cfg, monkeypatch)
+    await _send(bot, client, "long job")
+    await gated.entered(0)
+    session = manager.find_by_channel("discord:5100")
+    await _send(bot, client, "also add tests")
+    assert client.sent_to[5100][-1] == _QUEUED_1
+    users = [r for r in transcript_records(cfg, session.id) if r["kind"] == "user"]
+    assert users[-1]["data"] == {"text": "also add tests", "source": "discord", "queued": True}
+    assert len(gated.specs) == 1
+    gated.release(0)
+    await gated.entered(1)  # the queued message runs as the next turn
+    gated.release(1)
+    await bot.wait_turns()
+    await settle(1.0)
+    assert len(gated.specs) == 2
+    assert "also add tests" in gated.specs[1].prompt
+    assert session.state == "idle" and manager.runs.active(session.id) is False
+    finals = [r["data"]["text"] for r in transcript_records(cfg, session.id)
+              if r["kind"] == "agent_final"]
+    assert finals == ["done 0", "done 1"]
+    shown = _shown(client, 5100)
+    assert "done 0" in shown and "done 1" in shown
+
+
+async def test_discord_stop_drops_queue(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, gated, client = await _gated_bot(cfg, monkeypatch)
+    await _send(bot, client, "long job")
+    await gated.entered(0)
+    session = manager.find_by_channel("discord:5100")
+    await _send(bot, client, "also add tests")
+    await _send(bot, client, "/stop")
+    assert client.sent_to[5100][-1] == (
+        f"stopped the running agent in session {session.id}\n"
+        'dropped 1 queued message: "also add tests"'
+    )
+    await bot.wait_turns()
+    assert len(gated.specs) == 1
+    assert session.state == "idle" and manager.runs.active(session.id) is False
+
+
+async def test_discord_busy_unowned_session_reply(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, gated, client = await _gated_bot(cfg, monkeypatch)
+    session = await manager.get_or_create(channel_handle="discord:5100")
+    await session.append_event("user", {"text": "task loop work", "source": "task"})
+    await manager.move(session, "routing")
+    await manager.move(session, "agent_running")  # no registry entry: task loop
+    before = len(transcript_records(cfg, session.id))
+    await _send(bot, client, "how is it going?")
+    assert client.sent_to[5100][-1] == (
+        "session busy: agent_running (run owned by the task loop)"
+        " — /new to start a fresh conversation"
+    )
+    assert len(transcript_records(cfg, session.id)) == before
+    await _send(bot, client, "/stop")
+    assert client.sent_to[5100][-1] == (
+        "this run is owned by the task loop — not stoppable from chat"
+    )
+    assert gated.specs == [] and bot.turn_tasks == ()
+
+
+async def test_discord_shutdown_with_queue_does_not_flush(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, gated, client = await _gated_bot(cfg, monkeypatch)
+    await _send(bot, client, "long job")
+    await gated.entered(0)
+    session = manager.find_by_channel("discord:5100")
+    await _send(bot, client, "also add tests")
+    await bot.stop()
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert gated.closed == [0]
+    assert len(gated.specs) == 1  # no flush turn at shutdown
+    assert manager.runs.active(session.id) is False
+    assert bot.turn_tasks == ()
+
+
+async def test_discord_stale_channel_map_popped_after_run(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R7: /new (no threads) while running unbinds the running session; its
+    final still reaches the channel, then the stale map entry is dropped."""
+    bot, _bus, manager, gated, client = await _gated_bot(cfg, monkeypatch, allow_threads=False)
+    await _send(bot, client, "long job")
+    await gated.entered(0)
+    running = manager.find_by_channel("discord:5100")
+    await _send(bot, client, "/new")
+    assert bot._session_channels[running.id] == 5100
+    gated.release(0)
+    await bot.wait_turns()
+    await settle(1.0)
+    assert "done 0" in _shown(client, 5100)  # delivered before the unmap
+    assert running.id not in bot._session_channels
+    fresh = manager.find_by_channel("discord:5100")
+    assert fresh is not None and fresh.id != running.id
+    assert bot._session_channels[fresh.id] == 5100
