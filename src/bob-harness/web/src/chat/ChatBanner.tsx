@@ -45,7 +45,7 @@ export function ChatBanner({ overview, sessionId }: { overview?: Overview; sessi
         {ART}
       </pre>
       <p className="mt-1 text-xs text-muted-foreground">
-        the bob agent harness · one chat for hermes and opencode
+        One harness to rule them all - Minimal questions, maximum autonomy, full send
       </p>
       <div className="mt-4 max-w-4xl rounded-sm border border-foreground/30 px-5 py-4 text-xs leading-relaxed">
         <p className="mb-3 text-center font-semibold text-foreground">
