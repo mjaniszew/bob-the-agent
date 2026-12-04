@@ -1,0 +1,11 @@
+↻ Resumed session 20261130_212004_fd251f "Friendly greeting to Bob" (1 user
+message, 2 total messages)
+Your first message was: "hi bob"
+Resume this session with:
+  hermes --resume 20261130_212004_fd251f -p simple
+  hermes -c "Friendly greeting to Bob" -p simple
+
+Session:        20261130_212004_fd251f
+Title:          Friendly greeting to Bob
+Duration:       3s
+Messages:       4 (2 user, 0 tool calls)

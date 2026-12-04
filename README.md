@@ -1,18 +1,18 @@
 # Bob The Agent
 ![Bob The Agent](img/bob-logo-sm.png)
 
-A containerized multi-agent system that runs 24/7 autonomously via Docker Compose. Built with the Hermes Agent framework and Ollama for LLM inference — all specialized agents run as Hermes profiles inside a single container.
+A containerized autonomous agent that runs 24/7 via Docker Compose. A Python bob-harness long-runner provides the FastAPI gateway, Discord bot, task loop and scheduler, while researcher/simple Hermes profiles and Ollama (LLM inference) run in the same stack.
 
 ## Features
 
-- **Multi-Agent Architecture** — Specialized agents (orchestrator, researcher, simple tasks, coder) as Hermes profiles in a single container
+- **Multi-Agent Architecture** — Researcher and simple task agents as Hermes profiles alongside the bob-harness long-runner in a single container
 - **Autonomous Operation** — Runs tasks without user interaction via Discord or CLI
 - **Local & Cloud Models** — Uses Ollama for both local and cloud model inference
 - **Web Search** — Built-in SearXNG metasearch engine (free, no API keys needed)
-- **Skills** — X.com search, Grok search, AWS S3, data extraction, math operations, profile delegation
+- **Skills** — X.com search, Grok search, AWS S3, data extraction, math operations, profile delegation (task 22: fixed all four skills' broken frontmatter YAML — they now load)
 - **Discord Bot** — Chat with your agent through Discord
-- **Delegation** — Main agent delegates specialized tasks to the researcher, simple, and coder profiles in-process (no messaging transport)
-- **Coding Agent** — Dedicated coder profile with a two-layer architecture: Hermes supervising OpenCode CLI for software engineering tasks
+- **Delegation** — bob-harness delegates specialized tasks to the researcher and simple profiles in-process (no messaging transport)
+- **bob-harness Long-Runner** — Python long-runner — FastAPI gateway on 8181, Discord bot, task loop, in-loop APScheduler; OpenCode invoked directly for coding tasks
 - **Docker** — Easy deployment with Docker Compose
 
 ## Quick Start
@@ -80,12 +80,25 @@ docker exec bob-the-agent-ollama ollama pull kimi-k2.7-code:cloud
 # Check all containers are running
 docker compose ps
 
-# Check main agent health
-curl http://localhost:8642/health
+# Check bob-harness gateway health (loopback-bound by default; the UI at / needs a login)
+curl http://localhost:8181/healthz
 
 # Check Ollama
 curl http://localhost:11434/api/tags
 ```
+
+### Host smoke verification
+
+Run the smoke script on the **Docker host** (not inside a container):
+
+```bash
+./scripts/host-smoke.sh                 # full run
+./scripts/host-smoke.sh --skip-build    # re-run without rebuilding the image
+```
+
+It performs six checks: image build, `docker compose up -d`, a poll of `http://127.0.0.1:8181/login` (plus a check that `/` redirects to it) for up to ~35 minutes (first boot may pull/bootstrap a model), the `starting bob-harness (python -m bob_harness.supervisor)` startup marker in the container logs, an in-container `import bob_harness`, and `docker compose ps` showing all four services Up. Record results in [tests/SMOKE_LOG.md](tests/SMOKE_LOG.md).
+
+> The `poc` branch is a proof-of-concept. It is **not pushed to any remote** — all work lives on the local `poc` branch only.
 
 ### 6. Configure Discord Bot (Optional)
 
@@ -103,6 +116,77 @@ docker exec -it bob-the-agent hermes pairing approve discord TOKEN
 
 See [Discord Setup](docs/DISCORD_SETUP.md) for detailed instructions.
 
+## Gateway web UI
+
+Open `http://127.0.0.1:8181`. You are sent to the login page; sign in with `BOB_HARNESS_UI_USERNAME` / `BOB_HARNESS_UI_PASSWORD`. A 30-day session cookie keeps you signed in; **Log out** at the bottom of the left menu ends the session.
+
+The UI is a React dashboard (task 28). The left menu (collapsible to icons) has five pages:
+
+- **Home:** gateway status, counts of sessions, tasks, jobs and skills, the configured agents, router calls today and system usage (load, memory, disk, process RSS, uptime).
+- **Chat:** a terminal-style chat with a status line (`● ready │ session <id> │ stream: live │ N sessions`) and a `❯` prompt. The sessions panel on the right (collapsible) has **New chat** and lists recent sessions; click one and confirm **Continue** to resume it.
+- **Tasks:** the task queue with a state filter; click a row for details. Tasks waiting for input have an answer box.
+- **Jobs:** scheduled jobs; click a row for the schedule, next run, payload summary and last runs.
+- **Skills:** searchable list of installed skills.
+
+**Theme:** the selector in the left menu switches between **system** (the default; follows your OS light/dark setting, live), **light** and **dark** (neutral grays). The choice is stored per browser in the `bob_harness_theme` cookie for 1 year, survives reloads and logout, and the login page follows it too. The menu and sessions-panel collapse states are kept in the browser's `localStorage`.
+
+In the chat, the input clears on every send and your message is echoed as `[you] ...`. If a send fails, the text is put back so nothing is lost. Every chat entry is a block with an `HH:MM:SS` timestamp and a type tag. Tags use shades of gray; only errors are red:
+
+| Tag | Meaning |
+|-----|---------|
+| `[you]` | Your message |
+| `[routed to <agent>]` | Router decision (once per turn) |
+| `[response]` | The agent's answer, without the hermes footer |
+| `[info]` | Hermes session footer (resume command, session id, ...), monospace block |
+| `[tool]` | Activity such as `┊ ...` tool progress and `↻ Resumed session ...` |
+| `[status]` | Progress of long multi-phase runs |
+| `[error]` | Failed run or request (red) |
+| `[harness]` | Command output and notices |
+| `[stopped]` | The run was stopped with `/stop` (not an error) |
+
+Discord shows only the `[response]` part: a `⏳ working on: <title>` placeholder that is edited into the answer, with no route line, footer or activity (see [docs/DISCORD_SETUP.md](docs/DISCORD_SETUP.md#how-replies-look-in-discord)).
+
+Streaming chunks appear in a transient block that the final reply replaces, so nothing is duplicated. `session.status` changes show in the status line, not in the log. `/session` replays history in the same format.
+
+```
+15:25:49 [routed to hermes] Casual greeting
+15:25:53 [response] Yo! 👋 What can I help you with …
+15:25:53 [info]
+         Resume this session with:
+           hermes --resume 20261130_152549_924281 -p simple
+         Session:        20261130_152549_924281
+         …
+```
+
+### Harness commands
+
+The harness handles slash commands itself, before routing; they are never sent to the router or an agent.
+
+| Command | Usage | What it does | Surfaces |
+|---------|-------|--------------|----------|
+| help | `/help` | List the commands available on this surface | web, Discord, terminal |
+| sessions | `/sessions` | List recent sessions, newest first (max 20; `*` marks the current one) | web, Discord, terminal |
+| session | `/session "<id>"` | Resume a session by id (quotes optional, case-insensitive) and show its recent history | web, Discord, terminal |
+| new | `/new` | Start a fresh conversation | web, Discord |
+| clear | `/clear [id\|status]` | Delete a session by id, every session in a status (idle, archived, failed, …), or — without an argument — the current one, then start fresh like /new. Busy (mid-run) sessions are never deleted | web, Discord, terminal (terminal: id/status only) |
+| status | `/status` | Harness status report (plus an `agent running: …` line when the current session is running) | web, Discord, terminal |
+| stop | `/stop` | Stop the agent running in the current session (kills its process, drops queued messages) | web, Discord (terminal: `run /stop from the web UI or Discord`) |
+
+- Running sessions can be resumed from any surface: `/session` shows the history plus `agent running: <agent> for <elapsed> · last: <status>`. A message sent while the agent runs is queued (`queued (1) — runs when the current agent run finishes · /stop to interrupt`); all queued messages run as one follow-up turn when the run ends. `/stop` kills the agent's process, drops the queue and ends the run with `[stopped] stopped by user`. The web chat shows a run banner with a **Stop** button and keeps the pinned session across page switches. Runs owned by the task loop/scheduler can be read (`agent running (task loop/scheduler)`) but not stopped or messaged from chat. Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#running-sessions).
+- Command-shaped but unknown text (`/foo`) returns `unknown command /foo — try /help`; it is never routed to an agent.
+- Text like `/etc/hosts what is this` is not command-shaped (a single name token follows the `/`), so it goes to the agent as usual.
+- Handlers are read-only except `/clear`; the surface applies the result. Web: the page pins the resumed session. Discord: `/session` rebinds the channel to that session; without a user/role allowlist `/sessions` and `/session` only see Discord sessions. Terminal: read-only, history is only printed. Archived sessions cannot be resumed.
+- `/clear` permanently deletes `sessions/<ID>/` (meta, transcript, pipeline state). Result files under `/app/results` and project workdirs under `/app/projects` are kept. A status name wins over an id (`/clear archived` is the status, not session `ARCHIVED`); statuses are `agent_failed`, `archived`, `created`, `failed`, `idle`. Busy sessions (`routing`, `agent_running`, `relaying`) are never deleted: `/clear <id>` replies `session ABCD2345 is busy (agent_running) — try again when the run finishes`, a bulk clear skips them and says so (`cleared 2 idle sessions: AAAA2222, BBBB3333 (1 busy, skipped)`). Clearing the current session starts a fresh one like `/new` (Discord opens a new thread). Without a Discord user/role allowlist, Discord `/clear` only touches Discord sessions. The terminal has no current session, so a bare `/clear` there is a usage error.
+- A web page pinned to a session cleared from another surface: the next `/clear` there replies `session ABCD2345 no longer exists — nothing to clear` and unpins it; a normal message instead gets `unknown session id` — send `/new` or reload the page.
+- Discord: bob-harness registers the Discord commands as slash (application) commands on startup, replacing the application's previous global command list (e.g. legacy Hermes commands). `BOB_HARNESS_DISCORD_SYNC_COMMANDS=false` skips this; see `docs/DISCORD_SETUP.md`.
+
+Examples:
+
+- Web chat: type `/sessions`, then `/session "ABCD2345"` in the chat box.
+- Discord: pick `/session` and fill in `id: ABCD2345` (or send `/session "ABCD2345"` as text); the channel continues that session from now on.
+- Terminal: `docker exec bob-the-agent bob-harness sessions` and `docker exec bob-the-agent bob-harness session ABCD2345` (leading `/` optional; exit code 0 ok, 1 error).
+- Clearing: `/clear` (the current session), `/clear idle` (every idle session), `/clear "ABCD2345"` (one session); terminal: `docker exec bob-the-agent bob-harness clear archived`.
+
 ## Architecture
 
 ```
@@ -117,15 +201,16 @@ See [Discord Setup](docs/DISCORD_SETUP.md) for detailed instructions.
 │  ┌─────┴──────────────────────────────────────────────┐         │
 │  │  agent (single container)                           │         │
 │  │                                                     │         │
-│  │  main profile (:8642)                               │         │
-│  │  Orchestrator + Discord bot                         │         │
+│  │  bob-harness (:8181)                                    │         │
+│  │  FastAPI gateway + Discord bot                      │         │
+│  │  task loop + APScheduler                            │         │
 │  │                                                     │         │
 │  │  secondary profiles (multiplexed gateway):          │         │
-│  │  ┌──────────┐ ┌────────┐ ┌──────────┐              │         │
-│  │  │researcher│ │ simple │ │  coder   │              │         │
-│  │  │ Research │ │ Simple │ │ Hermes + │              │         │
-│  │  │          │ │ Tasks  │ │ OpenCode │              │         │
-│  │  └──────────┘ └────────┘ └──────────┘              │         │
+│  │  ┌──────────┐ ┌────────┐                           │         │
+│  │  │researcher│ │ simple │                           │         │
+│  │  │ Research │ │ Simple │                           │         │
+│  │  │          │ │ Tasks  │                           │         │
+│  │  └──────────┘ └────────┘                           │         │
 │  └────────────────────────────────────────────────────┘         │
 │                                                                  │
 │  ┌─────────────┐  ┌─────────┐  Web Search + Cache              │
@@ -141,17 +226,35 @@ See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for detailed diagrams and documentat
 
 ### Environment Variables
 
+The bob-harness gateway listens on `8181` (bound to `127.0.0.1` by default). It replaces the old main-profile `:8642` gateway; there is no `8080` gateway.
+
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `LOG_LEVEL` | Logging level | `info` |
 | `DISCORD_BOT_TOKEN` | Discord bot token | - |
 | `SEARXNG_BASE_URL` | SearXNG base url | `http://searxng:8888` |
+| `BOB_HARNESS_API_KEY` | Required; API key securing the bob-harness gateway (fail-fast). Generate one with: `openssl rand -hex 32` | (unset = startup FATAL) |
+| `BOB_HARNESS_UI_USERNAME` | Web UI login username | `admin` |
+| `BOB_HARNESS_UI_PASSWORD` | Web UI login password (plain value in `.env`, compared server-side only). Empty = browser login disabled (API key, Discord and CLI keep working) | (unset = login disabled) |
+| `BOB_HARNESS_ROUTER_BASE_URL` | OpenAI-compatible router endpoint | `http://ollama:11434/v1` |
+| `BOB_HARNESS_ROUTER_MODEL` | Router model | `glm-5.3-flash:cloud` |
+| `BOB_HARNESS_DATA_DIR` | bob-harness state dir (in-container) | `/opt/data/bob-harness` |
+| `BOB_HARNESS_WORKDIR` | bob-harness working directory (in-container) | `/app/projects` |
+| `BOB_HARNESS_DISCORD_HOME_CHANNEL` | Pinned Discord notices/home channel for the bot | (unset) |
+| `BOB_HARNESS_DISCORD_SYNC_COMMANDS` | Register the harness commands as the bot's Discord slash commands on start (replaces the app's previous global list); `false` to skip | `true` |
+| `LOGFIRE_TOKEN` | Optional Logfire ingest token for bob-harness observability (telemetry export token). Enablement is gated by `logfire.enabled` in the bob-harness config (`/opt/data/bob-harness/config.yaml`, template default `true`) | (unset = no remote export) |
 | `USER_X_COM_API_TOKEN` | X.com API token | - |
 | `USER_XAI_SEARCH_API_KEY` | xAI API key for Grok search | - |
 | `USER_AWS_S3_BUCKET` | AWS S3 Bucket | - |
 | `USER_AWS_S3_REGION` | AWS S3 Region | - |
 | `USER_AWS_S3_ACCESS_KEY_ID` | AWS Access Key | - |
 | `USER_AWS_S3_SECRET_ACCESS_KEY` | AWS Secret Key | - |
+
+> **bob-harness API key:** an empty `BOB_HARNESS_API_KEY` fails bob-harness at startup (`config.py` fail-fast; task 22: bob-harness is exec-ed directly by bootstrap — there is no supervisord layer). Generate one with `openssl rand -hex 32` and put it in `.env`. ⚠️ Task 23 renamed the env vars: if your existing `.env` uses the old `HARNESS_*` names, rename them (e.g. `HARNESS_API_KEY` → `BOB_HARNESS_API_KEY`) before the first boot on this image.
+>
+> **Web UI login:** set `BOB_HARNESS_UI_PASSWORD` (and optionally `BOB_HARNESS_UI_USERNAME`) in `.env`, then `docker compose up -d agent`. An empty password only disables the browser login (a startup WARNING is logged); the `X-API-Key` header keeps working for scripts. The password is never sent to the browser, never put in the cookie and never passed to agent processes. Generate one with `openssl rand -base64 24`. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md#web-ui-login).
+
+> **Discord:** the bot requires BOTH privileged intents enabled in the Discord developer portal (Bot → Privileged Gateway Intents): **MESSAGE CONTENT INTENT** and **SERVER MEMBERS INTENT**. `discord_bot.py` requests both; without the portal-side toggles the connect fails with an actionable error in the bob-harness logs. `DISCORD_ALLOWED_USERS`/`DISCORD_ALLOWED_ROLES` are the optional allowlists (unset = allow-all).
 
 ### Agent Configuration
 
@@ -161,15 +264,15 @@ Each profile has its own configuration in `src/agents/{name}/hermes.partial.yml`
 
 | Path | Purpose |
 |------|---------|
-| `./volumes/agent` | Single agent workspace: main profile at the root, researcher/simple/coder under `profiles/` |
-| `./volumes/projects` | Shared project workspace (git repos for coder) |
+| `./volumes/agent` | Single agent workspace: profiles under `profiles/` are researcher/simple only |
+| `./volumes/projects` | Shared project workspace (git repos for coding tasks) |
 | `./volumes/results` | Task output files |
 
 ## Skills
 
 Built-in skills for:
-- in-process delegation to the researcher/simple/coder profiles
-- OpenCode CLI integration (coder profile coding engine)
+- in-process delegation to the researcher/simple profiles
+- OpenCode CLI integration (invoked directly for coding tasks)
 - SearXNG web search capabilities
 - x-com(Twitter) searching directly
 - grok (xAI) search as an x-com fallback
@@ -194,11 +297,11 @@ bob-the-agent/
 ├── dockerfiles/
 │   └── Dockerfile.hermes     # Hermes Agent container
 ├── src/
-│   ├── agents/               # Agent definitions (main, researcher, simple, coder)
-│   │   ├── main/             # Main orchestrator
+│   ├── bob-harness/          # Python harness (gateway, router, Discord bot, task loop)
+│   │   └── web/              # React web dashboard source (Vite + Tailwind + shadcn/ui)
+│   ├── agents/               # Agent definitions (researcher, simple)
 │   │   ├── researcher/       # Research specialist
-│   │   ├── simple/           # Simple task handler
-│   │   └── coder/            # Coding specialist (Hermes + OpenCode CLI)
+│   │   └── simple/           # Simple task handler
 │   ├── config/               # Hermes and SearXNG configuration
 │   ├── scripts/              # Container setup scripts
 │   └── skills/               # Standalone skills, invoked directly per their SKILL.md
@@ -219,9 +322,19 @@ DOCKER_TESTS=1 npx jest --runInBand --config tests/jest.config.js tests/docker-c
 # (slow on CPU-only local inference — prefer verifying with cloud models)
 ```
 
+Web dashboard (no Node needed on the host; `scripts/web.sh` runs `node:24.23.0-alpine` in Docker and keeps `node_modules` in the `bob-web-node-modules` volume):
+
+```bash
+scripts/web.sh test            # Vitest unit/component tests (web/src/**/*.test.ts(x))
+scripts/web.sh test src/chat   # a subset
+scripts/web.sh build           # build into src/bob-harness/bob_harness/gateway/static/app/ (gitignored)
+```
+
+The Python suite (including the Playwright browser tests in `src/bob-harness/tests/ui_browser/`, which need `scripts/web.sh build` first) runs in the image via `scripts/dev-incontainer-tests.sh`.
+
 ### Building from Source
 
-All agent services share a single `bob-the-agent:latest` image:
+All agent services share a single `bob-the-agent:latest` image. The Dockerfile builds the web dashboard in a separate Node stage (the first build pulls `node:24.23.0-alpine`) and copies only the built files into the image:
 
 ```bash
 # Build the image

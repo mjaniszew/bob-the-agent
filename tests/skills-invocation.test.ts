@@ -12,6 +12,12 @@ import { join, relative } from 'path';
 import { execFileSync } from 'child_process';
 
 const REPO_ROOT = join(__dirname, '..');
+// Runtime (final) stage of a multi-stage Dockerfile: from the last FROM line.
+// The node web-build stage may run `npm run build`; the runtime stage may not.
+const runtimeStage = (df: string): string => {
+  const idx = [...df.matchAll(/^FROM\s/gm)].pop()?.index ?? 0;
+  return df.slice(idx);
+};
 const skillsDir = (...p: string[]) => join(REPO_ROOT, 'src', 'skills', ...p);
 
 const TS_SKILLS = [
@@ -110,7 +116,7 @@ describe('runner absence contract', () => {
   });
 
   it('Dockerfile.hermes runs no npm build under /app/skills', () => {
-    const df = readFileSync(join(REPO_ROOT, 'dockerfiles', 'Dockerfile.hermes'), 'utf8');
+    const df = runtimeStage(readFileSync(join(REPO_ROOT, 'dockerfiles', 'Dockerfile.hermes'), 'utf8'));
     expect(df).not.toContain('WORKDIR /app/skills');
     expect(df).not.toContain('npm run build');
   });
@@ -128,7 +134,7 @@ describe('Dockerfile per-skill install contract', () => {
   });
 
   it('has no tsc build layer for skills (no WORKDIR/npm build/dist refs)', () => {
-    const df = dockerfile();
+    const df = runtimeStage(dockerfile());
     expect(df).not.toContain('WORKDIR /app/skills');
     expect(df).not.toContain('npm run build');
     expect(df).not.toContain('/app/skills/dist');

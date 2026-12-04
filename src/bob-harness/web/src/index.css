@@ -1,0 +1,185 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+@import "@fontsource-variable/geist";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+    --font-heading: var(--font-sans);
+    --font-sans: 'Geist Variable', sans-serif;
+    --font-mono: ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+    --color-status-ok: var(--status-ok);
+    --color-status-warn: var(--status-warn);
+    --color-status-error: var(--status-error);
+    --color-sidebar-ring: var(--sidebar-ring);
+    --color-sidebar-border: var(--sidebar-border);
+    --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+    --color-sidebar-accent: var(--sidebar-accent);
+    --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+    --color-sidebar-primary: var(--sidebar-primary);
+    --color-sidebar-foreground: var(--sidebar-foreground);
+    --color-sidebar: var(--sidebar);
+    --color-chart-5: var(--chart-5);
+    --color-chart-4: var(--chart-4);
+    --color-chart-3: var(--chart-3);
+    --color-chart-2: var(--chart-2);
+    --color-chart-1: var(--chart-1);
+    --color-ring: var(--ring);
+    --color-input: var(--input);
+    --color-border: var(--border);
+    --color-destructive: var(--destructive);
+    --color-accent-foreground: var(--accent-foreground);
+    --color-accent: var(--accent);
+    --color-muted-foreground: var(--muted-foreground);
+    --color-muted: var(--muted);
+    --color-secondary-foreground: var(--secondary-foreground);
+    --color-secondary: var(--secondary);
+    --color-primary-foreground: var(--primary-foreground);
+    --color-primary: var(--primary);
+    --color-popover-foreground: var(--popover-foreground);
+    --color-popover: var(--popover);
+    --color-card-foreground: var(--card-foreground);
+    --color-card: var(--card);
+    --color-foreground: var(--foreground);
+    --color-background: var(--background);
+    --radius-sm: calc(var(--radius) * 0.6);
+    --radius-md: calc(var(--radius) * 0.8);
+    --radius-lg: var(--radius);
+    --radius-xl: calc(var(--radius) * 1.4);
+    --radius-2xl: calc(var(--radius) * 1.8);
+    --radius-3xl: calc(var(--radius) * 2.2);
+    --radius-4xl: calc(var(--radius) * 2.6);
+}
+
+:root {
+    /* Light: white / zinc grays (task 28 D5). Colour only for meaning. */
+    color-scheme: light;
+    --background: #ffffff;
+    --foreground: #1b1b1f;
+    --card: #ffffff;
+    --card-foreground: #1b1b1f;
+    --popover: #ffffff;
+    --popover-foreground: #1b1b1f;
+    --primary: #27272a;
+    --primary-foreground: #fafafa;
+    --secondary: #f4f4f5;
+    --secondary-foreground: #27272a;
+    --muted: #f4f4f5;
+    --muted-foreground: #71717a;
+    --accent: #f4f4f5;
+    --accent-foreground: #27272a;
+    --destructive: #b91c1c;
+    --border: #e4e4e7;
+    --input: #e4e4e7;
+    --ring: #a1a1aa;
+    --chart-1: #d4d4d8;
+    --chart-2: #a1a1aa;
+    --chart-3: #71717a;
+    --chart-4: #52525b;
+    --chart-5: #3f3f46;
+    --radius: 0.5rem;
+    --sidebar: #fafafa;
+    --sidebar-foreground: #27272a;
+    --sidebar-primary: #27272a;
+    --sidebar-primary-foreground: #fafafa;
+    --sidebar-accent: #ececee;
+    --sidebar-accent-foreground: #18181b;
+    --sidebar-border: #e4e4e7;
+    --sidebar-ring: #a1a1aa;
+    /* status colours (meaning only) */
+    --status-ok: #15803d;
+    --status-warn: #b45309;
+    --status-error: #b91c1c;
+    /* chat block tags: distinct grays (colour only for errors) */
+    --chat-ts: #74747c;
+    --chat-user: #09090b;
+    --chat-router: #71717a;
+    --chat-response: #27272a;
+    --chat-info: #52525b;
+    --chat-info-bg: #f4f4f5;
+    --chat-tool: #8b8b93;
+    --chat-harness: #5f5f68;
+    --chat-rule: #f0f0f2;
+}
+
+.dark {
+    /* Dark: today's task-27 grays (bg #1f2125, fg #d6d7db), panes a step lighter. */
+    color-scheme: dark;
+    --background: #1f2125;
+    --foreground: #d6d7db;
+    --card: #25272c;
+    --card-foreground: #d6d7db;
+    --popover: #25272c;
+    --popover-foreground: #d6d7db;
+    --primary: #d6d7db;
+    --primary-foreground: #1f2125;
+    --secondary: #2c2f34;
+    --secondary-foreground: #d6d7db;
+    --muted: #2c2f34;
+    --muted-foreground: #9a9ca3;
+    --accent: #2f3238;
+    --accent-foreground: #e4e5e8;
+    --destructive: #e08585;
+    --border: #34363c;
+    --input: #3d4047;
+    --ring: #5d626b;
+    --chart-1: #d6d7db;
+    --chart-2: #9a9ca3;
+    --chart-3: #6f727a;
+    --chart-4: #4a4d55;
+    --chart-5: #34363c;
+    --sidebar: #25272c;
+    --sidebar-foreground: #c4c6cb;
+    --sidebar-primary: #d6d7db;
+    --sidebar-primary-foreground: #1f2125;
+    --sidebar-accent: #2f3238;
+    --sidebar-accent-foreground: #e4e5e8;
+    --sidebar-border: #34363c;
+    --sidebar-ring: #5d626b;
+    --status-ok: #7cbf95;
+    --status-warn: #d9a464;
+    --status-error: #e08585;
+    --chat-ts: #6f727a;
+    --chat-user: #f0f1f3;
+    --chat-router: #8b8e96;
+    --chat-response: #d6d7db;
+    --chat-info: #b0b3ba;
+    --chat-info-bg: #25272c;
+    --chat-tool: #7a7d85;
+    --chat-harness: #a8abb2;
+    --chat-rule: #2a2c31;
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+    }
+  body {
+    @apply bg-background text-foreground;
+    }
+  html {
+    @apply font-sans;
+    }
+}
+
+/* Chat typed blocks (task 28 D6; ported from the htmx page). */
+@layer components {
+  .chat-log .msg { padding: 2px 0 4px; border-bottom: 1px solid var(--chat-rule); }
+  .chat-log .msg .ts { color: var(--chat-ts); font-size: 11px; margin-right: 2px; }
+  .chat-log .msg .tag { font-weight: 600; margin-right: 2px; }
+  .chat-log .msg .body { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .chat-log .msg pre.body { display: block; margin: 2px 0 0; font: inherit; font-size: 12px; }
+  .chat-log .msg-user .tag, .chat-log .msg-user .body { color: var(--chat-user); }
+  .chat-log .msg-router .tag, .chat-log .msg-router .body { color: var(--chat-router); }
+  .chat-log .msg-response .tag { color: var(--chat-response); }
+  .chat-log .msg-response .body { color: var(--chat-response); }
+  .chat-log .msg-info { background: var(--chat-info-bg); border-left: 3px solid var(--chat-router); padding-left: 6px; }
+  .chat-log .msg-info .tag, .chat-log .msg-info .body { color: var(--chat-info); }
+  .chat-log .msg-tool .tag, .chat-log .msg-tool .body { color: var(--chat-tool); font-size: 12px; }
+  .chat-log .msg-status .tag, .chat-log .msg-status .body { color: var(--chat-harness); font-style: italic; }
+  .chat-log .msg-streaming { color: var(--chat-tool); font-style: italic; }
+  .chat-log .msg-harness .tag, .chat-log .msg-harness .body { color: var(--chat-harness); }
+  .chat-log .msg-stopped .tag, .chat-log .msg-stopped .body { color: var(--chat-harness); }
+  .chat-log .msg-error .tag, .chat-log .msg-error .body { color: var(--status-error); }
+}

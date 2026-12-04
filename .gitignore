@@ -1,3 +1,6 @@
+#system files
+.DS_Store
+
 # Logs
 logs
 *.log
@@ -141,3 +144,12 @@ vite.config.ts.timestamp-*
 docs/tasks/*
 docs/plans/*
 volumes
+
+# Agents
+tmp/
+Claude outputs/
+# Python bytecode
+__pycache__/
+*.pyc
+# Web dashboard build output (scripts/web.sh build / Dockerfile web stage)
+src/bob-harness/bob_harness/gateway/static/app/

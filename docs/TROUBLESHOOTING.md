@@ -158,7 +158,7 @@
 1. Never run `hermes -p main ...` inside the container — the gateway already owns the `main` profile; delegate to the secondary profiles (`researcher`, `simple`, `coder`) instead
 2. If the lock is orphaned (e.g. after a crash), remove the stale lock file and restart:
    ```bash
-   docker exec bob-the-agent rm -f /opt/data/profiles/<name>/gateway.lock
+   docker exec bob-the-agent rm -f /opt/data/hermes/profiles/<name>/gateway.lock
    docker compose restart agent
    ```
 
@@ -189,6 +189,35 @@
    docker compose start agent
    ```
 5. The one-time `config.yaml.pre-reconcile.bak` snapshot (taken before the first reconcile of a migrated config) can be restored if a reconcile went wrong
+
+#### bob-harness YAML-only Settings Ignored (logfire, rate limits, scheduler)
+
+**Symptoms**: the harness boots fine, but YAML-only settings in `/opt/data/bob-harness/config.yaml` appear to have no effect (e.g. Logfire instrumentation not active despite `logfire.enabled: true`, rate limits/scheduler jobs back at default values)
+
+**Cause**: the container env is missing `BOB_HARNESS_CONFIG: /opt/data/bob-harness/config.yaml`. Then `load_config()` looks for `./config.yaml` in the CWD (`/app`), finds none, and **silently** falls back to built-in defaults — no hard error, every YAML-only setting is discarded. Only flat `BOB_HARNESS_*` env vars still apply. Fixed in commit `ec2dd44` via the compose env; older images may still lack it.
+
+**Solutions**:
+1. Verify the env is passed through:
+   ```bash
+   docker exec bob-the-agent printenv BOB_HARNESS_CONFIG   # expect /opt/data/bob-harness/config.yaml
+   ```
+2. Verify the bob-harness actually logged a config load from that path at boot:
+   ```bash
+   docker compose logs agent | grep -i "config"
+   ```
+3. Recreate the container after updating `compose.yaml` (env changes need a recreate, not a restart):
+   ```bash
+   docker compose up -d --force-recreate agent
+   ```
+
+#### Logfire Not Exporting
+
+**Symptoms**: `logfire.enabled: true` in the harness config, "Logfire enabled" in the bob-harness logs, but no traces appear in the Logfire UI
+
+**Solutions**:
+1. Check `LOGFIRE_TOKEN` is set in your `.env` (see `.env.template`) and reaches the container: `docker exec bob-the-agent printenv LOGFIRE_TOKEN` — the token is the ingest credential; without it nothing is exported
+2. Check for `Failed to configure Logfire:` errors in the bob-harness logs — supervisor instrumentation is best-effort by design: it logs and continues rather than failing the boot
+3. Traces from the router brain appear as agents named `route_agent` / `analyze_agent` (service name `bob-harness`); confirm you are looking at the right service in the Logfire UI
 
 #### Specific Profile Issues
 
@@ -230,7 +259,7 @@ ls -la volumes/agent/profiles/<name>/
 **Solutions**:
 1. Check if the config file exists:
    ```bash
-   docker exec bob-the-agent cat /opt/data/.config/opencode/opencode.jsonc
+   docker exec bob-the-agent cat /opt/data/opencode/opencode.jsonc
    ```
 2. Check if the template exists:
    ```bash
@@ -238,7 +267,7 @@ ls -la volumes/agent/profiles/<name>/
    ```
 3. Remove existing config and restart to force regeneration:
    ```bash
-   docker exec bob-the-agent rm -f /opt/data/.config/opencode/opencode.jsonc
+   docker exec bob-the-agent rm -f /opt/data/opencode/opencode.jsonc
    docker compose restart agent
    ```
 
@@ -304,6 +333,32 @@ ls -la volumes/agent/profiles/<name>/
    docker exec bob-the-agent-valkey valkey-cli ping
    ```
 
+#### Web UI login: "not configured" or always "Invalid username or password"
+
+**Symptoms**: `/login` says "Web UI login is not configured", or every sign-in is rejected.
+
+**Solution**: Set `BOB_HARNESS_UI_USERNAME` / `BOB_HARNESS_UI_PASSWORD` in `.env` (compose passes both through; an empty password disables the login), then recreate the container so `.env` is re-read: `docker compose up -d agent`. Check the values inside the container without printing the password: `docker exec bob-the-agent sh -c 'test -n "$BOB_HARNESS_UI_PASSWORD" && echo password-set; echo "$BOB_HARNESS_UI_USERNAME"'`. Scripts can still use the `X-API-Key` header.
+
+#### Web UI Says 503 `web UI not built`
+
+**Symptoms**: `http://127.0.0.1:8181/` (or `/login`, `/chat`, …) answers `503` with `web UI not built — run scripts/web.sh build`.
+
+**Cause**: the React bundle (`bob_harness/gateway/static/app/index.html`) is missing. The image builds it in its Node stage, so this usually means a gateway run from a source checkout (tests, dev) or an image built before task 28.
+
+**Solution**: in a source checkout run `scripts/web.sh build`; no restart needed, the bundle is looked up per request. For the container, rebuild the image (`docker build -t bob-the-agent:latest -f dockerfiles/Dockerfile.hermes .`) and run `docker compose up -d agent`. If the Node stage fails, check that Docker can pull `node:24.23.0-alpine`.
+
+#### Web UI Shows A Blank Page After An Update
+
+**Symptoms**: an empty white/dark page, or a console error about a missing `/assets/index-….js`.
+
+**Cause**: the browser still runs an old page that points at bundle files from the previous build. `index.html` is sent with `Cache-Control: no-store`, so a reload normally fixes it.
+
+**Solution**: hard-refresh (Ctrl+Shift+R / Cmd+Shift+R). If that does not help, check that the asset loads: `curl -sI http://127.0.0.1:8181/assets/<file>.js` should be `200`.
+
+#### Web UI Layout Stuck (Menu Or Sessions Panel Always Collapsed)
+
+The left menu and the chat sessions panel remember their collapsed state in the browser's `localStorage` (`bob.sidebar`, `bob.sessionsPanel`). Use the toggle buttons, or clear them in the browser dev tools console: `localStorage.removeItem('bob.sidebar'); localStorage.removeItem('bob.sessionsPanel')`, then reload. These keys are layout preferences only; the theme is stored in the `bob_harness_theme` cookie.
+
 ### Discord Bot Issues
 
 #### Bot Offline
@@ -320,13 +375,57 @@ ls -la volumes/agent/profiles/<name>/
 
 #### Commands Not Working
 
-**Symptoms**: Bot doesn't respond to commands
+**Symptoms**: Picking a slash command shows "The application did not respond", or the `/` menu lists old Hermes commands (`/model`, `/yolo`, `/resume`, ...)
+
+**Cause**: the bot application's global slash commands are stale (registered by the legacy Hermes Discord gateway) and nothing answers them. bob-harness replaces them with its own commands (`/help /sessions /session /new /clear /status /stop`) on every start.
 
 **Solutions**:
-1. Check that Discord toolset is enabled in the agent's config
-2. Re-invite bot with correct permissions
-3. Verify `DISCORD_BOT_TOKEN` in `.env`
-4. Check Discord Developer Portal for errors
+1. Check the sync in the logs:
+   ```bash
+   docker compose logs agent | grep -i "slash command"
+   ```
+   Expect `discord slash commands synced: clear, help, new, session, sessions, status, stop`. `sync failed` usually means the bot was invited without the `applications.commands` scope — re-invite it with that scope.
+2. Make sure `BOB_HARNESS_DISCORD_SYNC_COMMANDS` is not `false` in `.env` (default `true`), then `docker compose restart agent`.
+3. Reload the Discord client (Ctrl/Cmd+R) — it caches the command list.
+4. Each handled command logs `command /<name> surface=discord ok=<bool>`; a missing line means the interaction never reached bob-harness (check `DISCORD_BOT_TOKEN` and the allowlist).
+5. Without `DISCORD_ALLOWED_USERS`/`DISCORD_ALLOWED_ROLES`, `/sessions`, `/session` and `/clear` only list/resume/delete Discord sessions (web sessions stay hidden) — by design.
+
+#### Commands Typed As Text
+
+Text messages starting with a registered command (e.g. `/sessions` sent as a plain message) are handled by the same harness command layer; any other `/word` gets "unknown command — try /help" and is never sent to an agent. Text like `/etc/hosts what is this?` is not command-shaped and goes to the agent as usual.
+
+#### Running Session: `queued`, `[stopped]`, `run owned by the task loop/scheduler`
+
+Older builds refused to resume a session while its agent was running (`busy (agent_running) — try again when the run finishes`) and the web chat answered such messages with a 409. That is gone: running sessions can be resumed, questioned and stopped from every surface (see [ARCHITECTURE.md → Running sessions](ARCHITECTURE.md#running-sessions)).
+
+- **`queued (1) — runs when the current agent run finishes · /stop to interrupt`**: your message arrived while the agent was still running. It is kept and, together with any other queued messages, runs as one follow-up turn when the run ends. To change course instead, `/stop` and then send the new instruction.
+- **`[harness] dropped N queued message(s) — the run did not end cleanly`**: the run ended in a failed state, so the queued follow-up was not started. Send the message again. Queued messages are also dropped (logged only) when the container shuts down.
+- **`[stopped] stopped by user`** (Discord: `⏹️ [stopped] stopped by user`): the run was interrupted with `/stop` (or the web **Stop** button). The agent's process group was killed and queued messages were dropped; the reply lists them (`dropped 1 queued message: "…"`). The session accepts the next message. Check that nothing survived: `docker exec bob-the-agent sh -c 'ps -eo pid,args | grep -E "[o]pencode|[h]ermes"'`.
+- **`the run in session ABCD2345 is already finishing`**: the agent had already produced its final answer when `/stop` arrived; nothing was cancelled.
+- **`nothing running in session ABCD2345`**: the run ended before `/stop` arrived.
+- **`session busy: agent_running (run owned by the task loop/scheduler)`** (web 409; Discord adds ` — /new to start a fresh conversation`) and **`this run is owned by the task loop/scheduler — not stoppable from chat`**: the session is being run by the task loop or scheduler, not by a chat turn. It can be resumed and read, but messages cannot be queued and it cannot be stopped from chat. The web chat shows a read-only `agent running (task loop/scheduler)` banner without Stop. Wait for the task to finish, or start a fresh conversation with `/new`.
+- **`/stop is not available in terminal — run /stop from the web UI or Discord`**: the terminal CLI is a separate process with no handle on the run; `docker exec bob-the-agent bob-harness session <id>` still shows its progress (from `sessions/<ID>/run.json`).
+- **Web banner stays after the run ended**: the page refreshes the run every 15 s and after a stream reconnect; reload the page if it persists. A `run.json` left by a crashed process is removed at the next start.
+
+#### `/clear` Says Busy
+
+**Symptoms**: `session ABCD2345 is busy (agent_running) — try again when the run finishes`, `cannot clear busy sessions (relaying) — wait for the runs to finish`, or a bulk clear ending in `(N busy, skipped)`
+
+**Cause**: sessions in `routing`, `agent_running` or `relaying` are mid-run and are never deleted. **Solution**: wait for the run to finish (`/sessions` shows the state), then run `/clear` again.
+
+#### Web Says `unknown session id` After A Clear
+
+**Symptoms**: the web chat answers a normal message with `unknown session id`
+
+**Cause**: the page is still pinned to a session that was cleared from another surface (Discord or `docker exec bob-the-agent bob-harness clear …`). **Solution**: send `/new` (or `/clear`, which replies `session ABCD2345 no longer exists — nothing to clear` and unpins it) or reload the page.
+
+#### `/clear` Says `could not delete session …`
+
+**Symptoms**: `could not delete session ABCD2345: <reason>` (e.g. `Permission denied`)
+
+**Cause**: a filesystem error while moving `sessions/<ID>/` into the trash folder `/opt/data/bob-harness/state/trash/` (permissions, read-only or full volume). The move is atomic, so nothing was deleted: the session is still listed and usable. **Solution**: check the data volume (`docker exec bob-the-agent ls -la /opt/data/bob-harness/sessions/ABCD2345 /opt/data/bob-harness/state`), fix permissions/space, and run `/clear ABCD2345` again.
+
+If the move succeeded but cleaning up the trash copy failed, `/clear` still reports success and the logs show a `could not clean up /opt/data/bob-harness/state/trash/ABCD2345-<hex>` warning. That leftover folder is no longer a session (boot replay and `/sessions` never see it) and can be removed by hand: `docker exec bob-the-agent rm -rf /opt/data/bob-harness/state/trash/ABCD2345-<hex>`.
 
 ### Network Issues
 
