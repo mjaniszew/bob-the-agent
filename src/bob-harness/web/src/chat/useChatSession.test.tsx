@@ -154,7 +154,7 @@ describe('useChatSession', () => {
     const empty = io('keep me')
     await act(() => result.current.send('keep me', empty))
     expect(empty.value).toBe('keep me')
-    expect(lines(result)).toEqual(['[you] keep me', '[error] request failed: 404'])
+    expect(lines(result)).toEqual(['[you] keep me', '[error] unknown session id'])
 
     const typed: InputIO & { value: string } = io('old')
     const send = result.current.send('old', typed)
@@ -452,5 +452,173 @@ describe('useChatSession — pinned session survives navigation', () => {
     await waitFor(() => expect(sessionStorage.getItem('bob.chatSession')).toBe('AAAAAAAA'))
     await act(() => result.current.newChat())
     expect(sessionStorage.getItem('bob.chatSession')).toBeNull()
+  })
+})
+
+describe('useChatSession — running sessions', () => {
+  const RUN = {
+    agent: 'opencode',
+    pipeline: 'coding',
+    surface: 'web',
+    started_at: '2026-12-04T10:00:00Z',
+    elapsed_s: 240,
+    last_status: null,
+    queued: 0,
+    owned: true,
+  }
+  const BUSY_ANSWER = {
+    command: 'session',
+    ok: true,
+    text: 'resumed session BBBBBBBB — T (agent_running)\nagent running: opencode for 4m',
+    session_id: 'BBBBBBBB',
+    new_session: false,
+    data: { state: 'agent_running', run: RUN },
+  }
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('a 409 shows the server detail, not "request failed: 409"', async () => {
+    mockFetch({
+      'POST /api/chat': () => ({
+        status: 409,
+        body: { detail: 'session busy: agent_running (run owned by the task loop)' },
+      }),
+    })
+    const { result } = renderHook(() => useChatSession())
+    await act(() => result.current.send('x', io()))
+    expect(lines(result).at(-1)).toBe('[error] session busy: agent_running (run owned by the task loop)')
+  })
+
+  it('resuming a running session keeps its run and the prompt stays usable', async () => {
+    mockFetch({
+      'POST /api/chat': BUSY_ANSWER,
+      '/api/session/BBBBBBBB?tail=500': { events: [{ kind: 'user', data: { text: 'build it' } }] },
+    })
+    const { result } = renderHook(() => useChatSession())
+    await act(() => result.current.continueSession('BBBBBBBB'))
+    expect(result.current.state.run).toMatchObject({ agent: 'opencode', elapsed_s: 240 })
+    expect(result.current.locked).toBe(false)
+    expect(lines(result)).toEqual([
+      '[harness] resumed session BBBBBBBB — T (agent_running)',
+      '[you] build it',
+    ])
+  })
+
+  it('a message to the running session shows the queued notice', async () => {
+    let n = 0
+    mockFetch({
+      'POST /api/chat': () =>
+        n++ === 0 ? { body: BUSY_ANSWER } : { body: { queued: true, position: 1, session_id: 'BBBBBBBB' } },
+      '/api/session/BBBBBBBB?tail=500': { events: [] },
+    })
+    const { result } = renderHook(() => useChatSession())
+    await act(() => result.current.continueSession('BBBBBBBB'))
+    await act(() => result.current.send('also add tests', io()))
+    expect(lines(result).slice(-2)).toEqual([
+      '[you] also add tests',
+      '[harness] queued (1) — runs when the current agent run finishes',
+    ])
+  })
+
+  it('stop() posts /stop for the pinned session without echoing it', async () => {
+    let n = 0
+    const fetchFn = mockFetch({
+      'POST /api/chat': () =>
+        n++ === 0
+          ? { body: BUSY_ANSWER }
+          : {
+              body: {
+                command: 'stop',
+                ok: true,
+                text: 'stopped the running agent in session BBBBBBBB',
+                session_id: 'BBBBBBBB',
+                new_session: false,
+                data: {},
+              },
+            },
+      '/api/session/BBBBBBBB?tail=500': { events: [] },
+    })
+    const { result } = renderHook(() => useChatSession())
+    await act(() => result.current.continueSession('BBBBBBBB'))
+    await act(() => result.current.stop())
+    expect(JSON.parse(String(fetchFn.mock.calls.at(-1)?.[1]?.body))).toEqual({
+      text: '/stop',
+      session_id: 'BBBBBBBB',
+    })
+    expect(lines(result).at(-1)).toBe('[harness] stopped the running agent in session BBBBBBBB')
+    expect(lines(result)).not.toContain('[you] /stop')
+  })
+
+  it('the mount restore carries the run snapshot', async () => {
+    sessionStorage.setItem('bob.chatSession', 'BBBBBBBB')
+    mockFetch({
+      '/api/session/BBBBBBBB?tail=500': { session_id: 'BBBBBBBB', title: 'T', state: 'agent_running', events: [], run: RUN },
+    })
+    const { result } = renderHook(() => useChatSession())
+    await waitFor(() => expect(result.current.state.run).toMatchObject({ agent: 'opencode' }))
+  })
+
+  it('polls /api/session/<id>?tail=1 every 15s while the run has no status, until it ends', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    let state = 'agent_running'
+    let lastStatus: string | null = null
+    const fetchFn = mockFetch({
+      'POST /api/chat': BUSY_ANSWER,
+      '/api/session/BBBBBBBB?tail=500': { events: [] },
+      '/api/session/BBBBBBBB?tail=1': () => ({
+        body: {
+          session_id: 'BBBBBBBB',
+          state,
+          events: [],
+          run: state === 'idle' ? null : { ...RUN, elapsed_s: 600, last_status: lastStatus },
+        },
+      }),
+    })
+    const polls = () => fetchFn.mock.calls.filter(([u]) => u === '/api/session/BBBBBBBB?tail=1').length
+    const { result, unmount } = renderHook(() => useChatSession())
+    await act(() => result.current.continueSession('BBBBBBBB'))
+    expect(polls()).toBe(0)
+    await act(async () => {
+      vi.advanceTimersByTime(15_000)
+    })
+    await waitFor(() => expect(polls()).toBe(1))
+    await waitFor(() => expect(result.current.state.run?.elapsed_s).toBe(600))
+    state = 'idle'
+    await act(async () => {
+      vi.advanceTimersByTime(15_000)
+    })
+    await waitFor(() => expect(result.current.state.run).toBeNull())
+    expect(result.current.state.sessionState).toBe('idle')
+    await act(async () => {
+      vi.advanceTimersByTime(60_000)
+    })
+    expect(polls()).toBe(2) // stopped once idle
+    lastStatus = 'x'
+    unmount()
+  })
+
+  it('a session that turns busy without a known run fetches its snapshot right away', async () => {
+    const fetchFn = mockFetch({
+      'POST /api/chat': ROUTE,
+      '/api/session/AAAAAAAA?tail=1': {
+        session_id: 'AAAAAAAA',
+        state: 'routing',
+        events: [],
+        run: { ...RUN, agent: null, pipeline: null, elapsed_s: 1 },
+      },
+    })
+    const { result } = renderHook(() => useChatSession())
+    await act(() => result.current.send('hi', io()))
+    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
+    const es = FakeEventSource.instances[0]
+    act(() => es.emit('session.status', { new: 'idle' }))
+    expect(result.current.state.run).toBeNull()
+    act(() => es.emit('session.status', { new: 'routing' })) // a queued follow-up turn starts
+    await waitFor(() =>
+      expect(fetchFn.mock.calls.some(([u]) => u === '/api/session/AAAAAAAA?tail=1')).toBe(true),
+    )
+    await waitFor(() => expect(result.current.state.run).toMatchObject({ agent: null, elapsed_s: 1 }))
   })
 })

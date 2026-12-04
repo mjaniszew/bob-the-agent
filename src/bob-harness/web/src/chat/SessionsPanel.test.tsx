@@ -8,7 +8,7 @@ const XSS = '<img src=x onerror=alert(1)>'
 
 const ROWS: SessionRow[] = [
   { session_id: 'AAAAAAAA', state: 'idle', title: 'Old one', created: null, updated: '2026-12-01T12:00:00Z', archived: false },
-  { session_id: 'BBBBBBBB', state: 'agent_running', title: 'Newest', created: null, updated: '2026-12-03T11:50:00Z', archived: false },
+  { session_id: 'BBBBBBBB', state: 'agent_running', title: 'Newest', created: null, updated: '2026-12-03T11:50:00Z', archived: false, running: true, stoppable: true },
   { session_id: 'CCCCCCCC', state: 'idle', title: null, created: null, updated: '2026-12-03T07:00:00Z', archived: false },
 ]
 
@@ -39,6 +39,14 @@ describe('SessionsPanel', () => {
     expect(rows[0]).toHaveTextContent('agent_running')
     expect(rows[2]).toHaveTextContent('2d ago')
     expect(screen.getByText('Sessions')).toBeInTheDocument()
+  })
+
+  it('a running row shows a running badge; idle rows do not', () => {
+    setup()
+    const rows = screen.getAllByTestId('session-row')
+    expect(within(rows[0]).getByTestId('session-running')).toHaveTextContent('running')
+    expect(within(rows[1]).queryByTestId('session-running')).toBeNull()
+    expect(within(rows[2]).queryByTestId('session-running')).toBeNull()
   })
 
   it('highlights the current session', () => {

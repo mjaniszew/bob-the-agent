@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
 import { ApiError, UnauthorizedError, apiGet, apiPost } from '@/lib/api'
 import {
+  BUSY_SESSION_STATES,
   type ChatAnswer,
+  type RunSnapshot,
   type ChatState,
   type StreamPayload,
   type TranscriptEvent,
@@ -27,6 +29,8 @@ export interface ChatSession {
   continueSession(id: string): Promise<void>
   /** `/new` (unpin: the next message starts a fresh session). */
   newChat(): Promise<void>
+  /** `/stop` the pinned session's running agent (not echoed). */
+  stop(): Promise<void>
   dismissBanner(): void
 }
 
@@ -58,6 +62,19 @@ interface SessionDetail {
   title?: string | null
   state?: string | null
   events?: TranscriptEvent[]
+  run?: RunSnapshot | null
+}
+
+/** Poll interval for the run snapshot while no `[status]` line arrives. */
+export const RUN_POLL_MS = 15_000
+
+/** An error line: the server's `detail` when it has a short one. */
+function failure(err: unknown): { status: number | string; detail?: string } {
+  if (!(err instanceof ApiError)) return { status: 'network' }
+  const detail = err.detail.trim()
+  return detail && detail.length <= 300 && !detail.startsWith('<')
+    ? { status: err.status, detail }
+    : { status: err.status }
 }
 
 function parse(ev: MessageEvent): StreamPayload {
@@ -160,6 +177,7 @@ export function useChatSession(): ChatSession {
           sessionId: sid,
           sessionState: typeof data?.state === 'string' ? data.state : null,
           title: typeof data?.title === 'string' ? data.title : null,
+          run: data?.run ?? null,
         })
         dispatch({ type: 'replayLoaded', events: data?.events ?? [] })
       } catch (err) {
@@ -177,6 +195,39 @@ export function useChatSession(): ChatSession {
       active = false
     }
   }, [])
+
+  // The run snapshot: while the pinned session is busy and no `[status]`
+  // line has arrived (e.g. a run started by another surface, or a queued
+  // follow-up turn), refresh it from `GET /api/session/<id>?tail=1` every
+  // RUN_POLL_MS — right away when no snapshot is known at all.
+  const pinnedSid = state.sessionId
+  const busy = state.sessionState !== null && BUSY_SESSION_STATES.has(state.sessionState)
+  const runMissing = busy && state.run === null
+  const needsRun = pinnedSid !== null && (busy || state.run !== null) && !state.run?.last_status
+  useEffect(() => {
+    if (!needsRun || !pinnedSid) return
+    let active = true
+    const refresh = async () => {
+      try {
+        const data = await apiGet<SessionDetail>(`/api/session/${encodeURIComponent(pinnedSid)}?tail=1`)
+        if (!active) return
+        dispatch({
+          type: 'runRefreshed',
+          sessionId: pinnedSid,
+          sessionState: typeof data?.state === 'string' ? data.state : null,
+          run: data?.run ?? null,
+        })
+      } catch {
+        // the next tick retries (a 401 already went to /login)
+      }
+    }
+    if (runMissing) void refresh()
+    const timer = setInterval(() => void refresh(), RUN_POLL_MS)
+    return () => {
+      active = false
+      clearInterval(timer)
+    }
+  }, [pinnedSid, needsRun, runMissing])
 
   const replay = useCallback(async (sid: string) => {
     try {
@@ -211,7 +262,7 @@ export function useChatSession(): ChatSession {
         } catch (err) {
           restore()
           if (err instanceof UnauthorizedError) return // api.ts already went to /login
-          dispatch({ type: 'requestFailed', status: err instanceof ApiError ? err.status : 'network' })
+          dispatch({ type: 'requestFailed', ...failure(err) })
           return
         }
         // Leaving the pinned session: close its stream NOW so no late event
@@ -233,7 +284,16 @@ export function useChatSession(): ChatSession {
   const send = useCallback((text: string, input?: InputIO) => post(text, true, input), [post])
   const continueSession = useCallback((id: string) => post(`/session "${id}"`, false), [post])
   const newChat = useCallback(() => post('/new', false), [post])
+  const stop = useCallback(() => post('/stop', false), [post])
   const dismissBanner = useCallback(() => dispatch({ type: 'bannerDismissed' }), [])
 
-  return { state, locked: switching || restoring || state.replaying, send, continueSession, newChat, dismissBanner }
+  return {
+    state,
+    locked: switching || restoring || state.replaying,
+    send,
+    continueSession,
+    newChat,
+    stop,
+    dismissBanner,
+  }
 }

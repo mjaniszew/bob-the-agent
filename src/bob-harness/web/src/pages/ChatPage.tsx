@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { ChatBanner } from '@/chat/ChatBanner'
 import { ChatLog } from '@/chat/ChatLog'
 import { PromptInput } from '@/chat/PromptInput'
+import { RunBanner } from '@/chat/RunBanner'
 import { type SessionRow, SessionsPanel } from '@/chat/SessionsPanel'
 import { StatusLine } from '@/chat/StatusLine'
 import { type InputIO, useChatSession } from '@/chat/useChatSession'
@@ -97,6 +98,7 @@ export function ChatPage() {
         >
           <ChatLog blocks={state.blocks} />
         </div>
+        <RunBanner run={state.run} receivedAt={state.runReceivedAt} onStop={() => void chat.stop()} />
         <StatusLine state={state} sessions={sessions.data?.length} />
         <div className="flex items-center gap-3">
           <div className="min-w-0 flex-1">

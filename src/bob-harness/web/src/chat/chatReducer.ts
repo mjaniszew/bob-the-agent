@@ -16,6 +16,11 @@
  * - A successful `/session` switch clears the log, shows the command's first
  *   line and replays the history right after it (`replayLoaded`); live
  *   blocks that arrived meanwhile stay after the history.
+ * - A running session (fix-blocked-sessions) carries a `run` snapshot (from
+ *   `/session`, the mount restore, a poll, or synthesized from this page's
+ *   own route answer): status ticks update its `last_status`, a non-busy
+ *   session state or a stopped final clears it. A message sent while it runs
+ *   is queued by the server and answered with a `[harness] queued (n)` line.
  */
 
 export type BlockType =
@@ -41,6 +46,19 @@ export interface Block {
 /** Session states of a run in flight (the status line shows "working"). */
 export const BUSY_SESSION_STATES: ReadonlySet<string> = new Set(['routing', 'agent_running', 'relaying'])
 
+/** A live agent run (`RunRegistry` snapshot / `run.json`). */
+export interface RunSnapshot {
+  agent: string | null
+  pipeline: string | null
+  surface?: string | null
+  started_at?: string | null
+  elapsed_s: number
+  last_status: string | null
+  queued?: number
+  /** false: owned by the task loop (not stoppable, not queueable). */
+  owned?: boolean
+}
+
 export type StreamStatus = 'off' | 'connecting' | 'live' | 'alive' | 'interrupted' | 'closed'
 
 export interface ChatState {
@@ -55,6 +73,10 @@ export interface ChatState {
   /** The `/session` header the history replay is inserted after. */
   replayAnchorId: number | null
   nextId: number
+  /** The pinned session's live run (null: none known / not running). */
+  run: RunSnapshot | null
+  /** `performance.now()` when `run` was received (elapsed = elapsed_s + delta). */
+  runReceivedAt: number
 }
 
 export interface StreamPayload {
@@ -74,16 +96,25 @@ export type ChatAnswer = Record<string, unknown>
 
 export type ChatAction =
   | { type: 'userSent'; text: string; ts?: string }
-  | { type: 'chatAnswered'; json: ChatAnswer; ts?: string }
+  | { type: 'chatAnswered'; json: ChatAnswer; ts?: string; at?: number }
   | { type: 'chunk'; payload: StreamPayload; ts?: string }
   | { type: 'final'; payload: StreamPayload; ts?: string }
   | { type: 'sessionStatus'; state: string }
   | { type: 'streamState'; status: StreamStatus }
   | { type: 'replayStarted' }
-  | { type: 'restored'; sessionId: string; sessionState: string | null; title: string | null; ts?: string }
+  | {
+      type: 'restored'
+      sessionId: string
+      sessionState: string | null
+      title: string | null
+      run?: RunSnapshot | null
+      ts?: string
+      at?: number
+    }
+  | { type: 'runRefreshed'; sessionId: string; sessionState: string | null; run: RunSnapshot | null; at?: number }
   | { type: 'replayLoaded'; events: TranscriptEvent[] }
   | { type: 'replayFailed'; message: string; ts?: string }
-  | { type: 'requestFailed'; status: number | string; ts?: string }
+  | { type: 'requestFailed'; status: number | string; detail?: string; ts?: string }
   | { type: 'reset' }
   | { type: 'bannerDismissed' }
 
@@ -100,7 +131,30 @@ export const initialChatState: ChatState = {
   pendingUserId: null,
   replayAnchorId: null,
   nextId: 1,
+  run: null,
+  runReceivedAt: 0,
 }
+
+const clock = () => (typeof performance !== 'undefined' ? performance.now() : Date.now())
+
+function asRun(value: unknown): RunSnapshot | null {
+  if (!value || typeof value !== 'object') return null
+  const raw = value as Record<string, unknown>
+  return {
+    ...(raw as Partial<RunSnapshot>),
+    agent: typeof raw.agent === 'string' ? raw.agent : null,
+    pipeline: typeof raw.pipeline === 'string' ? raw.pipeline : null,
+    elapsed_s: typeof raw.elapsed_s === 'number' ? raw.elapsed_s : 0,
+    last_status: typeof raw.last_status === 'string' ? raw.last_status : null,
+  }
+}
+
+function withRun(state: ChatState, run: RunSnapshot | null, at: number): ChatState {
+  return { ...state, run, runReceivedAt: run ? at : state.runReceivedAt }
+}
+
+const isBusy = (sessionState: string | null) =>
+  sessionState !== null && BUSY_SESSION_STATES.has(sessionState)
 
 type Draft = Omit<Block, 'id'>
 
@@ -206,7 +260,7 @@ function pin(state: ChatState, sessionId: string, sessionState: string | null): 
   }
 }
 
-function answerCommand(state: ChatState, json: ChatAnswer, ts: string): ChatState {
+function answerCommand(state: ChatState, json: ChatAnswer, ts: string, at: number): ChatState {
   const ok = json.ok === true
   const text = str(json.text)
   const target = typeof json.session_id === 'string' && json.session_id ? json.session_id : null
@@ -237,16 +291,33 @@ function answerCommand(state: ChatState, json: ChatAnswer, ts: string): ChatStat
       sessionState: null,
       streamStatus: 'off',
       pendingUserId: null,
+      run: null,
     }
   }
   if (target) {
     const data = (json.data ?? {}) as Record<string, unknown>
-    return pin(next, target, typeof data.state === 'string' ? data.state : next.sessionState)
+    const pinned = pin(next, target, typeof data.state === 'string' ? data.state : next.sessionState)
+    if (ok && json.command === 'session') return withRun(pinned, asRun(data.run), at)
+    return pinned
   }
   return next
 }
 
-function answerRoute(state: ChatState, json: ChatAnswer, ts: string): ChatState {
+function answerQueued(state: ChatState, json: ChatAnswer, ts: string): ChatState {
+  const position = typeof json.position === 'number' ? json.position : null
+  const next = append(
+    { ...state, pendingUserId: null },
+    {
+      type: 'harness',
+      tag: '[harness]',
+      body: `queued${position === null ? '' : ` (${position})`} — runs when the current agent run finishes`,
+      ts,
+    },
+  )
+  return next.run && position !== null ? { ...next, run: { ...next.run, queued: position } } : next
+}
+
+function answerRoute(state: ChatState, json: ChatAnswer, ts: string, at: number): ChatState {
   const route = (json.route ?? {}) as Record<string, unknown>
   const after = indexOf(state, state.pendingUserId)
   let [next, routeId] = insert(state, routeDraft(route, ts), after >= 0 ? after + 1 : null)
@@ -259,16 +330,39 @@ function answerRoute(state: ChatState, json: ChatAnswer, ts: string): ChatState 
   }
   next = { ...next, pendingUserId: null }
   const sid = typeof json.session_id === 'string' && json.session_id ? json.session_id : null
-  return sid ? pin(next, sid, typeof json.state === 'string' ? json.state : null) : next
+  if (!sid) return next
+  const sessionState = typeof json.state === 'string' ? json.state : null
+  next = pin(next, sid, sessionState)
+  if (!isBusy(sessionState)) return next
+  // This page started the run: a fresh snapshot until the server sends one.
+  return withRun(
+    next,
+    {
+      agent: route.agent ? str(route.agent) : null,
+      pipeline: route.pipeline ? str(route.pipeline) : null,
+      elapsed_s: 0,
+      last_status: null,
+      queued: 0,
+      owned: true,
+    },
+    at,
+  )
 }
 
 function onChunk(state: ChatState, payload: StreamPayload, ts: string): ChatState {
   const live: ChatState = { ...state, streamStatus: 'live' }
   const text = str(payload.text)
   if (payload.source === 'status') {
-    return append(live, { type: 'status', tag: '[status]', body: statusBody(text), ts })
+    const withStatus = live.run ? { ...live, run: { ...live.run, last_status: text } } : live
+    return append(withStatus, { type: 'status', tag: '[status]', body: statusBody(text), ts })
   }
-  if (payload.source === 'system') return { ...live, fallbackBanner: true }
+  if (payload.source === 'system') {
+    // The queued notice already came with the POST answer.
+    if (text.startsWith('queued')) return live
+    if (!text || text.includes('fallback')) return { ...live, fallbackBanner: true }
+    const body = text.startsWith('[harness] ') ? text.slice(10) : text
+    return append(live, { type: 'harness', tag: '[harness]', body, ts })
+  }
   if (payload.source === 'router') return live
   if (text.startsWith('[tool] ')) {
     return append(live, { type: 'tool', tag: '[tool]', body: text.slice(7), ts })
@@ -283,7 +377,8 @@ function onChunk(state: ChatState, payload: StreamPayload, ts: string): ChatStat
 function onFinal(state: ChatState, payload: StreamPayload, ts: string): ChatState {
   let next: ChatState = { ...state, blocks: state.blocks.filter((b) => b.type !== 'streaming') }
   for (const draft of finalDrafts(payload, ts)) next = append(next, draft)
-  return next
+  const meta = (payload.meta ?? {}) as Record<string, unknown>
+  return meta.stopped === true ? { ...next, run: null } : next
 }
 
 function onReplay(state: ChatState, events: TranscriptEvent[]): ChatState {
@@ -302,7 +397,9 @@ function onReplay(state: ChatState, events: TranscriptEvent[]): ChatState {
 export function chatReducer(state: ChatState, action: ChatAction): ChatState {
   switch (action.type) {
     case 'userSent': {
-      const base = action.text.startsWith('/') ? state : retireStreaming(state)
+      // A message to a running session is queued: its stream keeps going.
+      const keep = action.text.startsWith('/') || state.run !== null || isBusy(state.sessionState)
+      const base = keep ? state : retireStreaming(state)
       const [next, id] = insert(base, {
         type: 'user',
         tag: '[you]',
@@ -313,16 +410,31 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
     }
     case 'chatAnswered': {
       const ts = action.ts ?? now()
+      const at = action.at ?? clock()
+      if (action.json.queued === true) return answerQueued(state, action.json, ts)
       return typeof action.json.command === 'string'
-        ? answerCommand(state, action.json, ts)
-        : answerRoute(state, action.json, ts)
+        ? answerCommand(state, action.json, ts, at)
+        : answerRoute(state, action.json, ts, at)
     }
     case 'chunk':
       return onChunk(state, action.payload, action.ts ?? now())
     case 'final':
       return onFinal(state, action.payload, action.ts ?? now())
     case 'sessionStatus':
-      return { ...state, sessionState: action.state }
+      return {
+        ...state,
+        sessionState: action.state,
+        run: isBusy(action.state) ? state.run : null,
+      }
+    case 'runRefreshed': {
+      if (action.sessionId !== state.sessionId) return state
+      const busy = isBusy(action.sessionState)
+      return withRun(
+        { ...state, sessionState: action.sessionState ?? state.sessionState },
+        busy ? asRun(action.run) : null,
+        action.at ?? clock(),
+      )
+    }
     case 'streamState':
       return { ...state, streamStatus: action.status }
     case 'replayStarted':
@@ -341,7 +453,12 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
           ts: action.ts ?? now(),
         },
       )
-      return pin({ ...withHeader, replaying: true, replayAnchorId: headerId }, action.sessionId, action.sessionState)
+      const pinned = pin(
+        { ...withHeader, replaying: true, replayAnchorId: headerId },
+        action.sessionId,
+        action.sessionState,
+      )
+      return withRun(pinned, isBusy(action.sessionState) ? asRun(action.run) : null, action.at ?? clock())
     }
     case 'replayFailed':
       return append(
@@ -351,7 +468,12 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
     case 'requestFailed':
       return append(
         { ...state, pendingUserId: null },
-        { type: 'error', tag: '[error]', body: `request failed: ${action.status}`, ts: action.ts ?? now() },
+        {
+          type: 'error',
+          tag: '[error]',
+          body: action.detail ? action.detail : `request failed: ${action.status}`,
+          ts: action.ts ?? now(),
+        },
       )
     case 'reset':
       return initialChatState

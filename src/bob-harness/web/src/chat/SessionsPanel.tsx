@@ -22,6 +22,10 @@ export interface SessionRow {
   created: string | null
   updated: string | null
   archived: boolean
+  /** The session is mid-run (state routing/agent_running/relaying). */
+  running?: boolean
+  /** Its run is owned by the gateway (`/stop` works). */
+  stoppable?: boolean
 }
 
 export interface SessionsPanelProps {
@@ -151,8 +155,21 @@ export function SessionsPanel({
                 )}
                 onClick={() => setPending(row)}
               >
-                <span data-testid="session-title" className="block truncate text-foreground/90">
-                  {label(row)}
+                <span className="flex items-center gap-2">
+                  <span data-testid="session-title" className="min-w-0 flex-1 truncate text-foreground/90">
+                    {label(row)}
+                  </span>
+                  {row.running && (
+                    <span
+                      data-testid="session-running"
+                      className="inline-flex h-4 shrink-0 items-center gap-1 rounded-sm border border-status-warn/60 px-1 text-[10px] leading-none text-status-warn"
+                    >
+                      <span aria-hidden className="animate-pulse">
+                        ●
+                      </span>
+                      running
+                    </span>
+                  )}
                 </span>
                 <span className="block truncate text-[11px] text-muted-foreground">
                   {relativeTime(row.updated, now)} · {row.state ?? 'unknown'}

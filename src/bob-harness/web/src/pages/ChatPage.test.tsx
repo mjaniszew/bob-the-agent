@@ -66,6 +66,7 @@ async function send(text: string) {
 
 beforeEach(() => {
   localStorage.clear()
+  sessionStorage.clear()
   FakeEventSource.instances = []
   vi.stubGlobal('EventSource', FakeEventSource)
   vi.stubGlobal('location', { ...window.location, assign: vi.fn() })
@@ -291,9 +292,105 @@ describe('ChatPage', () => {
     await send('/session BBBBBBBB')
     expect(prompt()).toHaveAttribute('readonly')
     await act(async () =>
-      answer(Response.json({ command: 'session', ok: false, text: 'busy', session_id: null, new_session: false, data: {} })),
+      answer(Response.json({ command: 'session', ok: false, text: 'unknown session: BBBBBBBB', session_id: null, new_session: false, data: {} })),
     )
     await waitFor(() => expect(prompt()).not.toHaveAttribute('readonly'))
+  })
+
+  it('continue a busy session: history, run banner, usable prompt, queued notice, Stop', async () => {
+    const RUN = {
+      agent: 'opencode',
+      pipeline: 'coding',
+      surface: 'web',
+      started_at: '2026-12-04T10:00:00Z',
+      elapsed_s: 240,
+      last_status: '[status] step 2/5',
+      queued: 0,
+      owned: true,
+    }
+    const posted: string[] = []
+    const fetchFn = mockFetch({
+      '/api/overview': OVERVIEW_WITH_AGENTS,
+      '/api/sessions': [
+        { ...SESSIONS[0], state: 'agent_running', running: true, stoppable: true },
+        SESSIONS[1],
+      ],
+      'POST /api/chat': (init?: RequestInit) => {
+        const text = JSON.parse(String(init?.body)).text as string
+        posted.push(text)
+        if (text.startsWith('/session')) {
+          return {
+            body: {
+              command: 'session',
+              ok: true,
+              text: 'resumed session AAAAAAAA — one (agent_running)\nagent running: opencode for 4m',
+              session_id: 'AAAAAAAA',
+              new_session: false,
+              data: { state: 'agent_running', run: RUN },
+            },
+          }
+        }
+        if (text === '/stop') {
+          return {
+            body: {
+              command: 'stop',
+              ok: true,
+              text: 'stopped the running agent in session AAAAAAAA',
+              session_id: 'AAAAAAAA',
+              new_session: false,
+              data: {},
+            },
+          }
+        }
+        return { body: { queued: true, position: 1, session_id: 'AAAAAAAA' } }
+      },
+      '/api/session/AAAAAAAA?tail=500': {
+        events: [{ kind: 'user', ts: '2026-12-04T10:00:00Z', data: { text: 'build the thing' } }],
+      },
+    })
+    const user = userEvent.setup()
+    render(<ChatPage />)
+    const rows = await screen.findAllByTestId('session-row')
+    expect(within(rows[0]).getByTestId('session-running')).toHaveTextContent('running')
+    await user.click(rows[0])
+    await user.click(await screen.findByTestId('continue-confirm'))
+    const banner = await screen.findByTestId('run-banner')
+    expect(banner).toHaveTextContent('agent running: opencode (pipeline coding) · 4m')
+    expect(banner).toHaveTextContent('last: [status] step 2/5')
+    await waitFor(() => expect(screen.getByRole('log')).toHaveTextContent('build the thing'))
+    expect(screen.getByRole('log')).not.toHaveTextContent('[error]')
+    await waitFor(() => expect(prompt()).not.toHaveAttribute('readonly'))
+
+    await user.type(prompt(), 'also add tests{Enter}')
+    await waitFor(() =>
+      expect(screen.getByRole('log')).toHaveTextContent(
+        '[harness] queued (1) — runs when the current agent run finishes',
+      ),
+    )
+    expect(posted).toContain('also add tests')
+
+    await user.click(screen.getByTestId('run-stop'))
+    await user.click(await screen.findByTestId('stop-confirm'))
+    await waitFor(() => expect(posted.at(-1)).toBe('/stop'))
+    const stopCall = fetchFn.mock.calls.filter(([u]) => u === '/api/chat').at(-1)
+    expect(JSON.parse(String(stopCall?.[1]?.body)).session_id).toBe('AAAAAAAA')
+    act(() =>
+      FakeEventSource.instances.at(-1)?.emit('reply.final', {
+        text: '[stopped] stopped by user',
+        meta: { failed: true, stopped: true },
+      }),
+    )
+    await waitFor(() => expect(screen.queryByTestId('run-banner')).toBeNull())
+  })
+
+  it('a 409 shows the server detail', async () => {
+    setup(() => ({ status: 409, body: { detail: 'session busy: agent_running (run owned by the task loop)' } }))
+    render(<ChatPage />)
+    await send('hi')
+    await waitFor(() =>
+      expect(screen.getByRole('log')).toHaveTextContent('session busy: agent_running (run owned by the task loop)'),
+    )
+    expect(screen.getByRole('log')).not.toHaveTextContent('request failed')
   })
 
   it('clears the copied-state timer on unmount', async () => {

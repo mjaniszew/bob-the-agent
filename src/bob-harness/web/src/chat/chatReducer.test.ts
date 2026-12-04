@@ -45,6 +45,17 @@ const command = (json: Record<string, unknown>): ChatAction => ({
   json: { ok: true, session_id: null, new_session: false, data: {}, ...json },
 })
 
+const RUN = {
+  agent: 'opencode',
+  pipeline: 'coding',
+  surface: 'web',
+  started_at: '2026-12-04T10:00:00Z',
+  elapsed_s: 240,
+  last_status: null,
+  queued: 0,
+  owned: true,
+}
+
 describe('chatReducer — user turns', () => {
   it('a send renders a [you] block with the text and timestamp', () => {
     const s = run([{ type: 'userSent', text: 'hi bob', ts: TS }])
@@ -57,6 +68,7 @@ describe('chatReducer — user turns', () => {
       { type: 'userSent', text: 'one' },
       route(),
       chunk('partial'),
+      { type: 'sessionStatus', state: 'idle' }, // the run ended, its final was lost
       { type: 'userSent', text: 'two' },
     ])
     expect(types(s)).toEqual(['user', 'router', 'harness', 'user'])
@@ -67,7 +79,13 @@ describe('chatReducer — user turns', () => {
   })
 
   it('a send removes an empty streaming block', () => {
-    const s = run([{ type: 'userSent', text: 'one' }, route(), chunk(''), chunk('')])
+    const s = run([
+      { type: 'userSent', text: 'one' },
+      route(),
+      chunk(''),
+      chunk(''),
+      { type: 'sessionStatus', state: 'idle' },
+    ])
     // an empty chunk still feeds the block ("\n"): build an empty one directly
     const empty: ChatState = {
       ...s,
@@ -291,10 +309,26 @@ describe('chatReducer — harness commands', () => {
 
   it('a refused /session is an [error] and changes nothing', () => {
     const s = run([
-      command({ command: 'session', ok: false, text: 'busy (agent_running)', session_id: null }),
+      command({ command: 'session', ok: false, text: 'unknown session: BBBBBBBB', session_id: null }),
     ])
-    expect(lines(s)).toEqual(['[error] busy (agent_running)'])
+    expect(lines(s)).toEqual(['[error] unknown session: BBBBBBBB'])
     expect(s.replaying).toBe(false)
+    expect(s.run).toBeNull()
+  })
+
+  it('resuming a busy session pins it and keeps its run snapshot', () => {
+    const s = run([
+      command({
+        command: 'session',
+        text: 'resumed session BBBBBBBB — T (agent_running)\nagent running: opencode for 4m',
+        session_id: 'BBBBBBBB',
+        data: { state: 'agent_running', run: RUN },
+      }),
+    ])
+    expect(lines(s)).toEqual(['[harness] resumed session BBBBBBBB — T (agent_running)'])
+    expect(s.sessionId).toBe('BBBBBBBB')
+    expect(s.sessionState).toBe('agent_running')
+    expect(s.run).toEqual(RUN)
   })
 
   it('replayLoaded inserts typed history after the header, before live blocks', () => {
@@ -372,5 +406,122 @@ describe('chatReducer — misc', () => {
       { type: 'userSent', text: 'b' },
     ])
     expect(new Set(s.blocks.map((b) => b.id)).size).toBe(s.blocks.length)
+  })
+})
+
+describe('chatReducer — running sessions', () => {
+  it('a send while the run is live keeps its streaming block (the message is queued)', () => {
+    const s = run([{ type: 'userSent', text: 'one' }, route(), chunk('partial'), { type: 'userSent', text: 'two' }])
+    expect(types(s)).toEqual(['user', 'router', 'streaming', 'user'])
+  })
+
+  const resumed = (extra: Record<string, unknown> = {}) =>
+    command({
+      command: 'session',
+      text: 'resumed session BBBBBBBB — T (agent_running)',
+      session_id: 'BBBBBBBB',
+      data: { state: 'agent_running', run: { ...RUN, ...extra } },
+    })
+
+  it('records when the snapshot was received (banner clock)', () => {
+    const s = chatReducer(initialChatState, { ...resumed(), at: 5000 } as ChatAction)
+    expect(s.runReceivedAt).toBe(5000)
+  })
+
+  it('a route answer of a running turn starts a fresh run snapshot', () => {
+    const s = run([{ type: 'userSent', text: 'hi' }, route({ route: { agent: 'hermes', task_title: 'x', pipeline: 'research' } })])
+    expect(s.run).toMatchObject({ agent: 'hermes', pipeline: 'research', elapsed_s: 0, last_status: null, owned: true })
+  })
+
+  it('sessionStatus to a non-busy state clears the run; a busy one keeps it', () => {
+    const busy = run([resumed(), { type: 'sessionStatus', state: 'relaying' }])
+    expect(busy.run).not.toBeNull()
+    expect(run([{ type: 'sessionStatus', state: 'idle' }], busy).run).toBeNull()
+    expect(run([{ type: 'sessionStatus', state: 'failed' }], busy).run).toBeNull()
+  })
+
+  it('a status chunk updates run.last_status', () => {
+    const s = run([resumed(), chunk('[status] step 2/5', 'status')])
+    expect(s.run?.last_status).toBe('[status] step 2/5')
+    expect(lines(s).at(-1)).toBe('[status] step 2/5')
+  })
+
+  it('a queued answer appends the queued notice and keeps the streaming block', () => {
+    const s = run([
+      resumed(),
+      chunk('partial'),
+      { type: 'userSent', text: 'also do y' },
+      { type: 'chatAnswered', json: { queued: true, position: 2, session_id: 'BBBBBBBB' } },
+    ])
+    expect(lines(s).slice(-2)).toEqual([
+      '[you] also do y',
+      '[harness] queued (2) — runs when the current agent run finishes',
+    ])
+    expect(types(s)).toContain('streaming')
+    expect(s.pendingUserId).toBeNull()
+    expect(s.run?.queued).toBe(2)
+  })
+
+  it('the queued system chunk is not shown again and raises no fallback banner', () => {
+    const s = run([
+      resumed(),
+      chunk('queued (1) — runs when the current agent run finishes · /stop to interrupt', 'system'),
+    ])
+    expect(s.fallbackBanner).toBe(false)
+    expect(lines(s)).toEqual(['[harness] resumed session BBBBBBBB — T (agent_running)'])
+  })
+
+  it('other system notes become [harness] blocks', () => {
+    const s = run([
+      resumed(),
+      chunk('[harness] dropped 1 queued message(s) — the run did not end cleanly', 'system'),
+    ])
+    expect(lines(s).at(-1)).toBe('[harness] dropped 1 queued message(s) — the run did not end cleanly')
+    expect(s.fallbackBanner).toBe(false)
+  })
+
+  it('a stopped final clears the run', () => {
+    const s = run([resumed(), final('[stopped] stopped by user', { failed: true, stopped: true })])
+    expect(s.run).toBeNull()
+    expect(lines(s).at(-1)).toBe('[error] [stopped] stopped by user')
+  })
+
+  it('runRefreshed replaces the snapshot of the pinned session only', () => {
+    const base = run([resumed()])
+    const fresh = { ...RUN, elapsed_s: 900, last_status: '[status] late' }
+    const s = chatReducer(base, { type: 'runRefreshed', sessionId: 'BBBBBBBB', sessionState: 'agent_running', run: fresh, at: 7 })
+    expect(s.run).toEqual(fresh)
+    expect(s.runReceivedAt).toBe(7)
+    const other = chatReducer(base, { type: 'runRefreshed', sessionId: 'CCCCCCCC', sessionState: 'idle', run: null })
+    expect(other.run).toEqual(base.run)
+    const idle = chatReducer(base, { type: 'runRefreshed', sessionId: 'BBBBBBBB', sessionState: 'idle', run: null })
+    expect(idle.run).toBeNull()
+    expect(idle.sessionState).toBe('idle')
+  })
+
+  it('restored carries the run snapshot', () => {
+    const s = chatReducer(initialChatState, {
+      type: 'restored',
+      sessionId: 'BBBBBBBB',
+      sessionState: 'agent_running',
+      title: 'T',
+      run: RUN,
+    })
+    expect(s.run).toEqual(RUN)
+  })
+
+  it('/new clears the run', () => {
+    const s = run([
+      resumed(),
+      command({ command: 'new', text: 'new conversation', new_session: true }),
+    ])
+    expect(s.run).toBeNull()
+  })
+
+  it('requestFailed shows the server detail when there is one', () => {
+    const s = run([
+      { type: 'requestFailed', status: 409, detail: 'session busy: agent_running (run owned by the task loop)' },
+    ])
+    expect(lines(s)).toEqual(['[error] session busy: agent_running (run owned by the task loop)'])
   })
 })
