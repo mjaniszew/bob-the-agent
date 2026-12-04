@@ -1101,14 +1101,15 @@ def test_chat_session_command_resumes_busy_target(tmp_volume: Path, cfg: Harness
         assert body["ok"] is True and body["command"] == "session"
         assert body["session_id"] == sid
         assert body["data"]["state"] in {"routing", "agent_running", "relaying"}
-        assert "run" in body["data"]
+        if body["data"]["state"] == "agent_running":
+            assert body["data"]["run"]["agent"] == "opencode"
         form = client.post("/api/chat", data={"text": f"/session {sid}"}, headers=HEADERS).json()
         assert form["ok"] is True and form["session_id"] == sid
         detail = client.get(f"/api/session/{sid}", headers=HEADERS).json()
         assert "user" in [event["kind"] for event in detail["events"]]
-        assert "run" in detail
+        assert detail["run"] is not None and detail["run"]["agent"] == "opencode"
         rows = {row["session_id"]: row for row in client.get("/api/sessions", headers=HEADERS).json()}
-        assert rows[sid]["running"] is True
+        assert rows[sid]["running"] is True and rows[sid]["stoppable"] is True
         assert wait_idle(client, sid) == "idle"
         idle = client.get(f"/api/session/{sid}", headers=HEADERS).json()
         assert idle["run"] is None
@@ -1139,6 +1140,227 @@ def test_session_run_falls_back_to_run_json_when_unowned(
         assert detail["run"]["agent"] == "hermes"
         rows = {row["session_id"]: row for row in client.get("/api/sessions", headers=HEADERS).json()}
         assert rows[sid]["running"] is True and rows[sid]["stoppable"] is False
+
+
+# ----------------------------------------------------------------------
+# fix-blocked-sessions Task 7: live run registry, /stop
+# ----------------------------------------------------------------------
+def _finals(cfg: HarnessConfig, sid: str) -> list[dict]:
+    return [r["data"] for r in transcript_records(cfg, sid) if r.get("kind") == "agent_final"]
+
+
+def _drain(queue) -> list[tuple[str, dict]]:
+    items = []
+    while not queue.empty():
+        items.append(queue.get_nowait())
+    return items
+
+
+def _start_running(client: TestClient, text: str = "hello") -> str:
+    sid = client.post("/api/chat", json={"text": text}, headers=HEADERS).json()["session_id"]
+    assert _wait_for(lambda: _state(client, sid) == "agent_running")
+    return sid
+
+
+def test_run_registered_while_running(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    del tmp_volume
+    app, _adapter, _bus, manager = make_app(cfg, delay_s=0.5)
+    with TestClient(app) as client:
+        sid = _start_running(client)
+        snapshot = manager.runs.snapshot(sid)
+        assert snapshot is not None and snapshot["agent"] == "opencode"
+        assert snapshot["surface"] == "web"
+        assert (manager.sessions_root / sid / "run.json").is_file()
+        assert wait_idle(client, sid) == "idle"
+        assert _wait_for(lambda: manager.runs.snapshot(sid) is None)
+        assert not (manager.sessions_root / sid / "run.json").exists()
+
+
+def test_stop_command_interrupts_run(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    del tmp_volume
+    app, adapter, bus, manager = make_app(cfg, delay_s=5)
+    queue = bus.subscribe("test-stop")
+    with TestClient(app) as client:
+        sid = _start_running(client)
+        started = time.monotonic()
+        body = client.post("/api/chat", json={"text": "/stop", "session_id": sid}, headers=HEADERS)
+        assert body.status_code == 200
+        assert body.json()["ok"] is True and body.json()["command"] == "stop"
+        assert wait_idle(client, sid, timeout_s=3) == "idle"
+        assert time.monotonic() - started < 3
+        assert manager.runs.snapshot(sid) is None
+    finals = _finals(cfg, sid)
+    assert len(finals) == 1
+    assert finals[0]["text"] == "[stopped] stopped by user"
+    assert finals[0]["meta"]["failed"] is True and finals[0]["meta"]["stopped"] is True
+    published = [payload for topic, payload in _drain(queue) if topic == "reply.final"]
+    assert len(published) == 1 and published[0]["text"] == "[stopped] stopped by user"
+    assert published[0]["meta"]["stopped"] is True
+    assert len(adapter.specs) == 1
+
+
+def test_stop_while_settling_answers_already_finishing(
+    tmp_volume: Path, cfg: HarnessConfig
+) -> None:
+    import threading
+
+    del tmp_volume
+    app, _adapter, bus, _manager = make_app(cfg, delay_s=0.05)
+    entered = threading.Event()
+    original = bus.publish
+
+    async def slow_publish(topic: str, payload: object) -> None:
+        if topic == "reply.final":
+            entered.set()
+            await asyncio.sleep(1.0)
+        await original(topic, payload)
+
+    bus.publish = slow_publish  # type: ignore[method-assign]
+    with TestClient(app) as client:
+        sid = client.post("/api/chat", json={"text": "hello"}, headers=HEADERS).json()[
+            "session_id"
+        ]
+        assert entered.wait(5)
+        body = client.post(
+            "/api/chat", json={"text": "/stop", "session_id": sid}, headers=HEADERS
+        ).json()
+        assert "already finishing" in body["text"]
+        assert wait_idle(client, sid) == "idle"
+    finals = _finals(cfg, sid)
+    assert [final["text"] for final in finals] == ["done"]
+
+
+def test_stop_reaps_adapter_stream_before_reply(
+    tmp_volume: Path, cfg: HarnessConfig, monkeypatch
+) -> None:
+    """R5: a stop landing while the run awaits relay_status closes the adapter
+    stream (its finally = the subprocess kill) before /stop answers."""
+    import threading
+
+    from bob_harness.gateway import app as app_module
+
+    del tmp_volume
+    entered = threading.Event()
+    real_relay = app_module.relay_status
+
+    async def blocking_relay(bus_, session, text):
+        await real_relay(bus_, session, text)
+        entered.set()
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(app_module, "relay_status", blocking_relay)
+    closed: list[bool] = []
+
+    class StatusAdapter:
+        def __init__(self) -> None:
+            self.specs: list[RunSpec] = []
+
+        async def run(self, spec: RunSpec) -> AsyncIterator[StreamEvent]:
+            self.specs.append(spec)
+            try:
+                yield StreamEvent(kind="system", text="[status] phase plan started")
+                await asyncio.sleep(30)
+                yield StreamEvent(kind="final", final_text="never")
+            finally:
+                closed.append(True)
+
+    adapter = StatusAdapter()
+    app, *_ = make_app(cfg, adapters={"opencode": adapter, "hermes": adapter})
+    with TestClient(app) as client:
+        sid = client.post("/api/chat", json={"text": "hello"}, headers=HEADERS).json()[
+            "session_id"
+        ]
+        assert entered.wait(5)
+        body = client.post(
+            "/api/chat", json={"text": "/stop", "session_id": sid}, headers=HEADERS
+        ).json()
+        assert body["ok"] is True
+        assert closed == [True]  # reaped BEFORE the /stop reply
+        assert wait_idle(client, sid, timeout_s=3) == "idle"
+    assert [final["text"] for final in _finals(cfg, sid)] == ["[stopped] stopped by user"]
+
+
+def test_stop_cancelling_unstarted_task_still_settles(
+    tmp_volume: Path, cfg: HarnessConfig
+) -> None:
+    """A stop landing between the spawn and the task's first step (its body
+    and finally never run) still leaves the session usable."""
+    del tmp_volume
+    app, adapter, _bus, manager = make_app(cfg, delay_s=0)
+    original_attach = manager.runs.attach
+
+    def attach_then_stop(session_id, task, **kwargs):
+        info = original_attach(session_id, task, **kwargs)
+        info.cancel_reason = "stopped by user"
+        task.cancel()
+        return info
+
+    manager.runs.attach = attach_then_stop  # type: ignore[method-assign]
+    with TestClient(app) as client:
+        sid = client.post("/api/chat", json={"text": "hello"}, headers=HEADERS).json()[
+            "session_id"
+        ]
+        assert _wait_for(lambda: _state(client, sid) == "failed")
+        assert manager.runs.snapshot(sid) is None
+        manager.runs.attach = original_attach  # type: ignore[method-assign]
+        again = client.post("/api/chat", json={"text": "again", "session_id": sid}, headers=HEADERS)
+        assert again.status_code == 200
+        assert wait_idle(client, sid) == "idle"
+    assert [final["text"] for final in _finals(cfg, sid)] == [
+        "[stopped] stopped by user",
+        "done",
+    ]
+    assert len(adapter.specs) == 1
+
+
+def test_stop_during_routing_spawns_nothing(
+    tmp_volume: Path, cfg: HarnessConfig, monkeypatch
+) -> None:
+    """R3: a /stop on the routing placeholder: no adapter run, a stopped
+    final, and the session accepts the next message."""
+    import threading
+
+    del tmp_volume
+    routing = threading.Event()
+    original_route = RouterBrain.route_async
+    calls = {"n": 0}
+
+    async def slow_route(self, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            routing.set()
+            await asyncio.sleep(0.8)
+        return await original_route(self, *args, **kwargs)
+
+    monkeypatch.setattr(RouterBrain, "route_async", slow_route)
+    app, adapter, _bus, manager = make_app(
+        cfg, outputs=[{"agent": "opencode", "task_title": "t"}] * 2, delay_s=0
+    )
+    with TestClient(app) as client:
+        first: dict = {}
+
+        def post_first() -> None:
+            first["response"] = client.post("/api/chat", json={"text": "hello"}, headers=HEADERS)
+
+        worker = threading.Thread(target=post_first)
+        worker.start()
+        assert routing.wait(5)
+        rows = client.get("/api/sessions", headers=HEADERS).json()
+        assert len(rows) == 1 and rows[0]["state"] == "routing"
+        sid = rows[0]["session_id"]
+        stop = client.post("/api/chat", json={"text": "/stop", "session_id": sid}, headers=HEADERS)
+        assert stop.json()["ok"] is True
+        worker.join(10)
+        assert first["response"].status_code == 200
+        assert first["response"].json()["stopped"] is True
+        assert _state(client, sid) == "failed"
+        assert manager.runs.snapshot(sid) is None
+        assert adapter.specs == []
+        again = client.post("/api/chat", json={"text": "again", "session_id": sid}, headers=HEADERS)
+        assert again.status_code == 200
+        assert wait_idle(client, sid) == "idle"
+    assert [f["text"] for f in _finals(cfg, sid)] == ["[stopped] stopped by user", "done"]
+    assert len(adapter.specs) == 1
 
 
 def test_chat_busy_session_409_writes_no_user_line(tmp_volume: Path, cfg: HarnessConfig) -> None:

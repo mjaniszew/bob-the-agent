@@ -444,6 +444,23 @@ async def test_cancelled_run_kills_child_and_ledgers_error(tmp_path: Path) -> No
     assert row["error"].startswith("cancelled by harness")
 
 
+async def test_closed_stream_kills_child(tmp_path: Path) -> None:
+    """fix-blocked-sessions R5: the gateway closes the stream (aclosing) when a
+    /stop lands while the run is suspended at a yield; the child is killpg'd."""
+    adapter = _adapter(tmp_path)
+    adapter._build_argv = lambda spec, wd: [  # type: ignore[method-assign]
+        "/bin/sh",
+        "-c",
+        "echo not-json; exec /bin/sleep 30",
+    ]
+    agen = adapter.run(RunSpec(prompt="x", workdir=_workdir(tmp_path, "ac"))).__aiter__()
+    first = await asyncio.wait_for(agen.__anext__(), timeout=5)
+    assert first.kind == "system"
+    await asyncio.wait_for(agen.aclose(), timeout=10)
+    row = read_jsonl(tmp_path / "runs_ledger.jsonl")[-1]
+    assert row["exit_code"] in (-15, -9)
+
+
 async def test_f3_garbage_line_relayed_as_system_raw(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

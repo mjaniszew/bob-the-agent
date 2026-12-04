@@ -69,6 +69,7 @@ test_limiter=None, taskloop_=None, scheduler_=None, commands_=None, spa_dir=None
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
 import json
 import logging
@@ -391,6 +392,30 @@ def create_app(
                     return True
         return False
 
+    async def _write_stopped(session: Session, agent: str | None, reason: str) -> None:
+        """The ``[stopped] <reason>`` final of a run stopped before its task
+        ran (routing placeholder, or a task cancelled before its first step)."""
+        text = f"[stopped] {reason}"
+        meta = with_split(
+            {"agent": agent, "cost": None, "duration_s": 0.0, "failed": True, "stopped": True},
+            text,
+        )
+        await bus.publish("reply.final", {"session_id": session.id, "text": text, "meta": meta})
+        await session.append_event("agent_final", {"text": text, "meta": meta})
+
+    async def _stop_before_spawn(session: Session, agent: str | None, reason: str) -> None:
+        """R3: a ``/stop`` landed on the placeholder entry (routing window):
+        no adapter run is spawned; the turn ends ``failed`` (accepts the next
+        message) and the entry is dropped."""
+        try:
+            await _write_stopped(session, agent, reason)
+            try:
+                await manager.move(session, "failed")
+            except SessionFSMError as exc:
+                _LOG.warning("session %s stop before spawn: %s", session.id, exc)
+        finally:
+            manager.runs.finish(session.id, None)
+
     async def _run_agent(
         session: Session, adapter: AgentRun, spec: RunSpec, route: Route, key: str | None
     ) -> None:
@@ -401,9 +426,17 @@ def create_app(
         that fails after ``started`` still records its ref); ``None`` for
         pipeline runs, which record their per-phase refs themselves. Pipeline
         ``[status]`` lines (``system`` events with text) are relayed as
-        ``source="status"`` chunks; milestones are persisted as ``system`` notes."""
+        ``source="status"`` chunks; milestones are persisted as ``system`` notes.
+
+        The run is tracked in ``manager.runs`` (attached by :func:`_spawn`):
+        status lines update it; the first final marks it settling (a ``/stop``
+        then answers "already finishing"); a ``/stop`` cancels the task, which
+        closes the adapter stream (``aclosing``: the process-group kill runs
+        before the cancel returns) and writes ``[stopped] <reason>``. A cancel
+        without a stop reason (shutdown) propagates."""
         started = time.perf_counter()
         seq = 0
+        runs = manager.runs
 
         async def _chunk(text: str) -> None:
             nonlocal seq
@@ -414,7 +447,8 @@ def create_app(
             )
             await session.append_event("agent_chunk", {"seq": seq, "text": text, "source": "agent"})
 
-        async def _final(text: str, *, failed: bool) -> None:
+        async def _final(text: str, *, failed: bool, stopped: bool = False) -> None:
+            runs.mark_settling(session.id)  # before any await: a stop now answers "finishing"
             meta: dict = {
                 "agent": route.agent,
                 "cost": None,
@@ -422,56 +456,121 @@ def create_app(
             }
             if failed:
                 meta["failed"] = True
+            if stopped:
+                meta["stopped"] = True
             meta = with_split(meta, text)
             await bus.publish("reply.final", {"session_id": session.id, "text": text, "meta": meta})
             await session.append_event("agent_final", {"text": text, "meta": meta})
 
         terminal_seen = False
+        shutdown = False
         try:
-            async for event in adapter.run(spec):
-                # P7 impl step (1) + D6: record the adapter's per-agent session
-                # ref (multi-turn continuity) from ANY event that carries it.
-                if key is not None and event.session_ref:
-                    await remember_ref(session, key, event.session_ref)
-                status = status_text(event)
-                if status is not None:
-                    await relay_status(bus, session, status)
-                    continue
-                if event.kind == "chunk":
-                    await _chunk(event.text or "")
-                elif event.kind == "tool":
-                    brief = event.tool_brief or event.tool_name or "?"
-                    await _chunk(f"[tool] {brief}")
-                elif event.kind == "final":
-                    await _final(event.final_text or "", failed=False)
-                    terminal_seen = True
-                    break
-                elif event.kind == "failed":
-                    await _final(f"[run failed] {event.error or 'unknown error'}", failed=True)
-                    terminal_seen = True
-                    break
-                elif event.kind in ("started", "system"):
-                    continue  # not relayed (documented PoC contract)
+            stream = adapter.run(spec)
+            closing = (
+                contextlib.aclosing(stream)
+                if hasattr(stream, "aclose")
+                else contextlib.nullcontext(stream)
+            )
+            async with closing:
+                async for event in stream:
+                    # P7 impl step (1) + D6: record the adapter's per-agent session
+                    # ref (multi-turn continuity) from ANY event that carries it.
+                    if key is not None and event.session_ref:
+                        await remember_ref(session, key, event.session_ref)
+                    status = status_text(event)
+                    if status is not None:
+                        await relay_status(bus, session, status)
+                        runs.note_status(session.id, status)
+                        continue
+                    if event.kind == "chunk":
+                        await _chunk(event.text or "")
+                    elif event.kind == "tool":
+                        brief = event.tool_brief or event.tool_name or "?"
+                        await _chunk(f"[tool] {brief}")
+                    elif event.kind == "final":
+                        terminal_seen = True
+                        await _final(event.final_text or "", failed=False)
+                        break
+                    elif event.kind == "failed":
+                        terminal_seen = True
+                        await _final(f"[run failed] {event.error or 'unknown error'}", failed=True)
+                        break
+                    elif event.kind in ("started", "system"):
+                        continue  # not relayed (documented PoC contract)
             if not terminal_seen:
                 await _final("[run failed] adapter stream ended without a final event", failed=True)
         except asyncio.CancelledError:
-            raise
+            reason = runs.cancel_reason(session.id)
+            if reason is None:
+                shutdown = True
+                raise  # shutdown: unchanged
+            current = asyncio.current_task()
+            if current is not None:
+                current.uncancel()  # R8: a user stop is handled, not propagated
+            await _final(f"[stopped] {reason}", failed=True, stopped=True)
         except Exception as exc:  # noqa: BLE001 — honest terminal, never crash
             _LOG.exception("agent run failed for session %s", session.id)
             await _final(f"[run failed] internal error: {exc}", failed=True)
         finally:
-            try:
-                await manager.move(session, "relaying")
-                await manager.move(session, "idle")
-            except SessionFSMError as exc:
-                _LOG.warning("session %s post-run moves skipped: %s", session.id, exc)
+            await _settle_run(session, shutdown=shutdown)
+
+    async def _post_run_moves(session: Session) -> None:
+        try:
+            await manager.move(session, "relaying")
+            await manager.move(session, "idle")
+        except SessionFSMError as exc:
+            _LOG.warning("session %s post-run moves skipped: %s", session.id, exc)
+
+    async def _settle_run(session: Session, *, shutdown: bool) -> None:
+        """End of a run (R1/R2): move ``relaying`` -> ``idle`` (shielded: a
+        cancel cannot abort it half-way), then drop the registry entry owned
+        by this task — ALWAYS, in the innermost ``finally``."""
+        task = asyncio.current_task()
+        try:
+            await asyncio.shield(_post_run_moves(session))
+        finally:
+            manager.runs.finish(session.id, task)
+
+    def _reap_unstarted(session: Session, route: Route, task: asyncio.Task) -> None:
+        """Done callback: a task cancelled before its first step never ran its
+        body (nor its ``finally``), so its entry is still attached. Drop it
+        and, for a user stop, settle the session ``failed`` with the stopped
+        final."""
+        if not task.cancelled():
+            return
+        reason = manager.runs.cancel_reason(session.id)
+        if manager.runs.finish(session.id, task) is None:
+            return  # the run's own finally already settled it
+        _LOG.warning("session %s run cancelled before it started", session.id)
+        if reason is None or getattr(app.state, "shutting_down", False):
+            return
+        settle = asyncio.get_running_loop().create_task(_settle_unstarted(session, route, reason))
+        app.state.agent_tasks.add(settle)
+        settle.add_done_callback(app.state.agent_tasks.discard)
+
+    async def _settle_unstarted(session: Session, route: Route, reason: str) -> None:
+        await _write_stopped(session, route.agent, reason)
+        try:
+            await manager.move(session, "failed")
+        except SessionFSMError as exc:
+            _LOG.warning("session %s unstarted run not settled: %s", session.id, exc)
 
     def _spawn(
-        session: Session, adapter: AgentRun, spec: RunSpec, route: Route, key: str | None
+        session: Session,
+        adapter: AgentRun,
+        spec: RunSpec,
+        route: Route,
+        key: str | None,
+        *,
+        pipeline: str | None = None,
     ) -> None:
+        """Start the run task and attach it to the session's registry entry
+        (registered by the caller before routing / spawning)."""
         task = asyncio.create_task(_run_agent(session, adapter, spec, route, key))
         app.state.agent_tasks.add(task)
         task.add_done_callback(app.state.agent_tasks.discard)
+        task.add_done_callback(lambda done: _reap_unstarted(session, route, done))
+        manager.runs.attach(session.id, task, agent=route.agent, pipeline=pipeline)
 
     # ------------------------------------------------------------------
     # Unauthenticated routes
@@ -661,62 +760,96 @@ def create_app(
                     await manager.move(session, "routing")
                 except OSError as exc:
                     raise _storage_failure() from exc
-            route = await brain.route_async(text, session=session, session_manager=manager)
         except SessionFSMError as exc:
             raise HTTPException(status_code=409, detail=f"illegal session transition: {exc}") from exc
-
-        fallback_engaged = _just_fell_back(session, pre_len)
-        # 503 honestly BEFORE the route line (dispatch resolves the adapter);
-        # a pipeline turn (router field or coding-session follow-up) gets a
-        # PipelineRunner behind the same AgentRun protocol.
-        run = dispatch(
-            cfg,
-            session,
-            route,
-            text,
-            resolve_adapter=_resolve_adapter,
-            single_prompt=lambda r: _assemble_prompt(session, r, text),
-        )
-        route = run.route
-        route_line = format_route_line(route, run.pipeline)
-        await bus.publish(
-            "reply.chunk",
-            {"session_id": session.id, "seq": 0, "text": route_line, "source": "router"},
-        )
-        router_data = {"agent": route.agent, "task_title": route.task_title}
-        if run.pipeline:
-            router_data["pipeline"] = run.pipeline
+        # R3: the placeholder covers the routing window (a /stop sets its reason).
+        manager.runs.register_pending(session.id, surface="web")
         try:
-            await session.append_event("router", router_data)
-        except OSError as exc:
-            raise _storage_failure() from exc
-        if fallback_engaged:
+            try:
+                route = await brain.route_async(text, session=session, session_manager=manager)
+            except SessionFSMError as exc:
+                raise HTTPException(
+                    status_code=409, detail=f"illegal session transition: {exc}"
+                ) from exc
+            fallback_engaged = _just_fell_back(session, pre_len)
+            reason = manager.runs.cancel_reason(session.id)
+            if reason is not None:
+                await _stop_before_spawn(session, route.agent, reason)
+                return JSONResponse(
+                    {
+                        "session_id": session.id,
+                        "state": session.state,
+                        "route": route.model_dump(),
+                        "fallback": fallback_engaged,
+                        "stopped": True,
+                    }
+                )
+            # 503 honestly BEFORE the route line (dispatch resolves the adapter);
+            # a pipeline turn (router field or coding-session follow-up) gets a
+            # PipelineRunner behind the same AgentRun protocol.
+            run = dispatch(
+                cfg,
+                session,
+                route,
+                text,
+                resolve_adapter=_resolve_adapter,
+                single_prompt=lambda r: _assemble_prompt(session, r, text),
+            )
+            route = run.route
+            route_line = format_route_line(route, run.pipeline)
             await bus.publish(
                 "reply.chunk",
-                {
-                    "session_id": session.id,
-                    "seq": None,
-                    "text": "routed by fallback rules",
-                    "source": "system",
-                },
+                {"session_id": session.id, "seq": 0, "text": route_line, "source": "router"},
             )
-        if created_new and route.task_title:
+            router_data = {"agent": route.agent, "task_title": route.task_title}
+            if run.pipeline:
+                router_data["pipeline"] = run.pipeline
             try:
-                session.rename(route.task_title[:_TITLE_MAX])
+                await session.append_event("router", router_data)
             except OSError as exc:
                 raise _storage_failure() from exc
-        try:
-            await manager.move(session, "agent_running")
-        except OSError as exc:
-            raise _storage_failure() from exc
-
-        _spawn(
-            session,
-            run.adapter,
-            run.spec,
-            route,
-            None if run.pipeline else ref_key(cfg, route),
-        )
+            if fallback_engaged:
+                await bus.publish(
+                    "reply.chunk",
+                    {
+                        "session_id": session.id,
+                        "seq": None,
+                        "text": "routed by fallback rules",
+                        "source": "system",
+                    },
+                )
+            if created_new and route.task_title:
+                try:
+                    session.rename(route.task_title[:_TITLE_MAX])
+                except OSError as exc:
+                    raise _storage_failure() from exc
+            try:
+                await manager.move(session, "agent_running")
+            except OSError as exc:
+                raise _storage_failure() from exc
+            reason = manager.runs.cancel_reason(session.id)
+            if reason is not None:
+                await _stop_before_spawn(session, route.agent, reason)
+                return JSONResponse(
+                    {
+                        "session_id": session.id,
+                        "state": session.state,
+                        "route": route.model_dump(),
+                        "fallback": fallback_engaged,
+                        "stopped": True,
+                    }
+                )
+            _spawn(
+                session,
+                run.adapter,
+                run.spec,
+                route,
+                None if run.pipeline else ref_key(cfg, route),
+                pipeline=run.pipeline,
+            )
+        except BaseException:
+            manager.runs.finish(session.id, None)  # early exit: drop the placeholder
+            raise
 
         return JSONResponse(
             {
@@ -1178,6 +1311,7 @@ def create_app(
             resume_ref=lookup_agent_ref(cfg, child.agents_refs, route.agent, route.profile),
             timeout_s=getattr(cfg.agents, route.agent).timeout_s,
         )
+        manager.runs.register_pending(child.id, surface="web")
         _spawn(child, adapter, spec, route, ref_key(cfg, route))
         return JSONResponse(
             {

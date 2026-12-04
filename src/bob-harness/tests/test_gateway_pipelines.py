@@ -502,3 +502,82 @@ def test_pipeline_for_opencode_follow_up_needs_change_or_substantial_text(
     assert pipeline_for(cfg, session, opencode, long_text) == "coding"
     assert pipeline_for(cfg, session, opencode, "add a dark mode button") == "coding"
     assert pipeline_for(cfg, session, hermes, long_text) is None
+
+
+# ----------------------------------------------------------------------
+# fix-blocked-sessions Task 7: registry status + /stop through a pipeline
+# ----------------------------------------------------------------------
+def test_pipeline_status_updates_registry(cfg: HarnessConfig) -> None:
+    import time
+
+    milestone = "[status] phase plan finished in 5s"
+    app, _ad, _bus, manager = make_app(
+        cfg,
+        events=[
+            StreamEvent(kind="system", text=milestone),
+            StreamEvent(kind="chunk", text="x"),
+            StreamEvent(kind="final", final_text="done"),
+        ],
+        delay_s=0.4,
+    )
+    with TestClient(app) as client:
+        sid = client.post("/api/chat", json={"text": "code it"}, headers=HEADERS).json()[
+            "session_id"
+        ]
+        deadline = time.monotonic() + 5
+        seen = None
+        while time.monotonic() < deadline:
+            snap = manager.runs.snapshot(sid)
+            if snap is not None and snap["last_status"]:
+                seen = snap["last_status"]
+                break
+            time.sleep(0.02)
+        assert seen == milestone
+        run_json = json.loads(Path(cfg.storage.data_dir, "sessions", sid, "run.json").read_text())
+        assert run_json["last_status"] == milestone
+        assert wait_idle(client, sid) == "idle"
+
+
+def test_stop_cancels_real_pipeline_and_reaps_phase(cfg: HarnessConfig, tmp_path: Path) -> None:
+    """R5: /stop through _run_agent over a real PipelineRunner (+ watchdog)
+    marks the pipeline run cancelled and closes the phase stream."""
+    import time
+
+    cfg.agents.opencode.workdir_root = str(tmp_path / "projects")
+    cfg.pipelines.results_root = str(tmp_path / "results")
+    closed: list[str] = []
+
+    class ReapedPhaseAdapter(PhaseAdapter):
+        async def run(self, spec):
+            try:
+                async for event in super().run(spec):
+                    yield event
+            finally:
+                closed.append(spec.agent or spec.profile)
+
+    ad = ReapedPhaseAdapter(
+        {"plan": PLAN, "code-reviewer": "NO_ISSUES", "build": "done"}, hang_first=True
+    )
+    app, _a, _bus, manager = make_app(
+        cfg,
+        outputs=[{"agent": "opencode", "task_title": "news app"}],
+        adapters={"opencode": ad, "hermes": ad},
+    )
+    with TestClient(app) as client:
+        body = client.post("/api/chat", json={"text": SCENARIO1}, headers=HEADERS).json()
+        assert body["route"]["pipeline"] == "coding"
+        sid = body["session_id"]
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not ad.specs:
+            time.sleep(0.02)
+        assert ad.specs
+        time.sleep(0.1)
+        stop = client.post("/api/chat", json={"text": "/stop", "session_id": sid}, headers=HEADERS)
+        assert stop.json()["ok"] is True
+        assert closed == ["plan"]
+        assert wait_idle(client, sid, timeout_s=5) == "idle"
+        data = client.get(f"/api/session/{sid}?tail=500", headers=HEADERS).json()
+    assert data["pipeline"]["runs"][-1]["status"] == "cancelled"
+    finals = [e for e in data["events"] if e["kind"] == "agent_final"]
+    assert [f["data"]["text"] for f in finals] == ["[stopped] stopped by user"]
+    assert manager.runs.snapshot(sid) is None
