@@ -142,6 +142,7 @@ In the chat, the input clears on every send and your message is echoed as `[you]
 | `[status]` | Progress of long multi-phase runs |
 | `[error]` | Failed run or request (red) |
 | `[harness]` | Command output and notices |
+| `[stopped]` | The run was stopped with `/stop` (not an error) |
 
 Discord shows only the `[response]` part: a `⏳ working on: <title>` placeholder that is edited into the answer, with no route line, footer or activity (see [docs/DISCORD_SETUP.md](docs/DISCORD_SETUP.md#how-replies-look-in-discord)).
 
@@ -168,11 +169,13 @@ The harness handles slash commands itself, before routing; they are never sent t
 | session | `/session "<id>"` | Resume a session by id (quotes optional, case-insensitive) and show its recent history | web, Discord, terminal |
 | new | `/new` | Start a fresh conversation | web, Discord |
 | clear | `/clear [id\|status]` | Delete a session by id, every session in a status (idle, archived, failed, …), or — without an argument — the current one, then start fresh like /new. Busy (mid-run) sessions are never deleted | web, Discord, terminal (terminal: id/status only) |
-| status | `/status` | Harness status report | web, Discord, terminal |
+| status | `/status` | Harness status report (plus an `agent running: …` line when the current session is running) | web, Discord, terminal |
+| stop | `/stop` | Stop the agent running in the current session (kills its process, drops queued messages) | web, Discord (terminal: `run /stop from the web UI or Discord`) |
 
+- Running sessions can be resumed from any surface: `/session` shows the history plus `agent running: <agent> for <elapsed> · last: <status>`. A message sent while the agent runs is queued (`queued (1) — runs when the current agent run finishes · /stop to interrupt`); all queued messages run as one follow-up turn when the run ends. `/stop` kills the agent's process, drops the queue and ends the run with `[stopped] stopped by user`. The web chat shows a run banner with a **Stop** button and keeps the pinned session across page switches. Runs owned by the task loop can be read but not stopped or messaged from chat. Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#running-sessions).
 - Command-shaped but unknown text (`/foo`) returns `unknown command /foo — try /help`; it is never routed to an agent.
 - Text like `/etc/hosts what is this` is not command-shaped (a single name token follows the `/`), so it goes to the agent as usual.
-- Handlers are read-only except `/clear`; the surface applies the result. Web: the page pins the resumed session (refused while the target is busy). Discord: `/session` rebinds the channel to that session (refused while either session is busy); without a user/role allowlist `/sessions` and `/session` only see Discord sessions. Terminal: read-only, history is only printed. Archived sessions cannot be resumed.
+- Handlers are read-only except `/clear`; the surface applies the result. Web: the page pins the resumed session. Discord: `/session` rebinds the channel to that session; without a user/role allowlist `/sessions` and `/session` only see Discord sessions. Terminal: read-only, history is only printed. Archived sessions cannot be resumed.
 - `/clear` permanently deletes `sessions/<ID>/` (meta, transcript, pipeline state). Result files under `/app/results` and project workdirs under `/app/projects` are kept. A status name wins over an id (`/clear archived` is the status, not session `ARCHIVED`); statuses are `agent_failed`, `archived`, `created`, `failed`, `idle`. Busy sessions (`routing`, `agent_running`, `relaying`) are never deleted: `/clear <id>` replies `session ABCD2345 is busy (agent_running) — try again when the run finishes`, a bulk clear skips them and says so (`cleared 2 idle sessions: AAAA2222, BBBB3333 (1 busy, skipped)`). Clearing the current session starts a fresh one like `/new` (Discord opens a new thread). Without a Discord user/role allowlist, Discord `/clear` only touches Discord sessions. The terminal has no current session, so a bare `/clear` there is a usage error.
 - A web page pinned to a session cleared from another surface: the next `/clear` there replies `session ABCD2345 no longer exists — nothing to clear` and unpins it; a normal message instead gets `unknown session id` — send `/new` or reload the page.
 - Discord: bob-harness registers the Discord commands as slash (application) commands on startup, replacing the application's previous global command list (e.g. legacy Hermes commands). `BOB_HARNESS_DISCORD_SYNC_COMMANDS=false` skips this; see `docs/DISCORD_SETUP.md`.

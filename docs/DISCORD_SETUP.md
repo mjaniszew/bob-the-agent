@@ -96,22 +96,31 @@ The bot handles these itself (never sent to an agent):
 | `/help` | List available commands |
 | `/sessions` | List recent sessions, newest first |
 | `/session "<id>"` | Resume a session by id |
-| `/new` | Start a fresh conversation (archives the current one, opens a new thread) |
+| `/new` | Start a fresh conversation (archives the current one, opens a new thread; a running session is not archived and keeps streaming where it started) |
 | `/clear [id\|status]` | Delete a session by id, every session in a status (`idle`, `archived`, `failed`, …), or the current one (no argument). Busy sessions are never deleted |
-| `/status` | Harness status report |
+| `/status` | Harness status report (plus an `agent running: …` line when this channel's session is running) |
+| `/stop` | Stop the agent running in this channel's session and drop its queued messages |
 
-These are registered as Discord **slash (application) commands** by bob-harness itself: on the first connect after startup the bot overwrites the application's global command list with exactly `/help`, `/sessions`, `/session`, `/new`, `/clear` and `/status` (log line `discord slash commands synced: clear, help, new, session, sessions, status`). This replaces any stale commands an earlier gateway registered for the same application (e.g. the legacy Hermes list with `/yolo`, `/model`, ...). Picking a slash command in Discord sends an interaction; the harness answers it with the same command layer (allowlist included; a user who is not allowed gets an ephemeral `not allowed`). `/session` takes the id as its `id` option; `/clear` has an optional `target` option (session id or status; empty = the current session). Typing the command as plain text (`/session "ABCD2345"`) still works too.
+These are registered as Discord **slash (application) commands** by bob-harness itself: on the first connect after startup the bot overwrites the application's global command list with exactly `/help`, `/sessions`, `/session`, `/new`, `/clear`, `/status` and `/stop` (log line `discord slash commands synced: clear, help, new, session, sessions, status, stop`). This replaces any stale commands an earlier gateway registered for the same application (e.g. the legacy Hermes list with `/yolo`, `/model`, ...). Picking a slash command in Discord sends an interaction; the harness answers it with the same command layer (allowlist included; a user who is not allowed gets an ephemeral `not allowed`). `/session` takes the id as its `id` option; `/clear` has an optional `target` option (session id or status; empty = the current session). Typing the command as plain text (`/session "ABCD2345"`) still works too.
 
 - The global commands are re-synced (bulk overwrite) on every bob-harness start; this is idempotent (the same list is written each time), and `BOB_HARNESS_DISCORD_SYNC_COMMANDS=false` disables it.
 - Set `BOB_HARNESS_DISCORD_SYNC_COMMANDS=false` (or `0` / `no`) to skip the sync and leave the application's commands untouched; default is to sync. A failed sync is logged (`discord slash command sync failed: ...`) and the bot keeps running.
 - Discord clients cache command suggestions: after a sync, reload the client (Ctrl/Cmd+R) if old commands still show up.
 - Each command is logged as `command /<name> surface=discord ok=<bool>`.
 
-`/session "<id>"` makes this channel continue that session, including sessions started on the web. It is refused while either the channel's current session or the target is busy. Unknown commands such as `/foo` reply `unknown command /foo — try /help`.
+`/session "<id>"` makes this channel continue that session, including sessions started on the web. This also works while either session is running: a running target shows its history plus an `agent running: <agent> for <elapsed> · last: <status>` line, and a running session you switch away from keeps posting its remaining output to the channel where it started. Unknown commands such as `/foo` reply `unknown command /foo — try /help`.
 
 Without a user/role allowlist (`DISCORD_ALLOWED_USERS` / `DISCORD_ALLOWED_ROLES`), /sessions and /session only see Discord sessions: web, task and other sessions are neither listed nor resumable (they read as `unknown session`). Configure an allowlist to resume web sessions from Discord. The same rule applies to `/clear`: without an allowlist it only deletes Discord sessions.
 
 `/clear` permanently deletes the session's `sessions/<ID>/` directory (result files and project workdirs are kept). Clearing the channel's current session posts the result line (`cleared session ABCD2345 — <title>`) and then opens a fresh thread like `/new` (nothing is archived; the deleted session is gone). A busy session is refused: `session ABCD2345 is busy (agent_running) — try again when the run finishes`.
+
+#### Running sessions: queue, progress, stop
+
+- A message sent while the session's agent is still running is not refused: it is queued (`queued (1) — runs when the current agent run finishes · /stop to interrupt`). When the run ends, all queued messages run together as one follow-up turn.
+- `/status` (or `/session "<id>"`) shows how long the agent has been running and its last progress line.
+- `/stop` interrupts the agent (its process is killed) and drops queued messages: `stopped the running agent in session ABCD2345` (plus `dropped 1 queued message: "…"`). The run ends with `⏹️ [stopped] stopped by user`, and the session accepts your next message. If the agent was already delivering its answer, `/stop` replies `the run in session ABCD2345 is already finishing`.
+- `/new` while the session is running opens a fresh thread without archiving the running session; its output keeps arriving in the original channel.
+- Sessions run by the task loop or scheduler can be resumed and read, but not stopped or messaged from chat: `/stop` replies `this run is owned by the task loop — not stoppable from chat`, a message replies `session busy: agent_running (run owned by the task loop) — /new to start a fresh conversation`.
 
 ### How replies look in Discord
 

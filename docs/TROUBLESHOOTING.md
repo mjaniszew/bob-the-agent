@@ -377,14 +377,14 @@ The left menu and the chat sessions panel remember their collapsed state in the 
 
 **Symptoms**: Picking a slash command shows "The application did not respond", or the `/` menu lists old Hermes commands (`/model`, `/yolo`, `/resume`, ...)
 
-**Cause**: the bot application's global slash commands are stale (registered by the legacy Hermes Discord gateway) and nothing answers them. bob-harness replaces them with its own commands (`/help /sessions /session /new /clear /status`) on every start.
+**Cause**: the bot application's global slash commands are stale (registered by the legacy Hermes Discord gateway) and nothing answers them. bob-harness replaces them with its own commands (`/help /sessions /session /new /clear /status /stop`) on every start.
 
 **Solutions**:
 1. Check the sync in the logs:
    ```bash
    docker compose logs agent | grep -i "slash command"
    ```
-   Expect `discord slash commands synced: clear, help, new, session, sessions, status`. `sync failed` usually means the bot was invited without the `applications.commands` scope — re-invite it with that scope.
+   Expect `discord slash commands synced: clear, help, new, session, sessions, status, stop`. `sync failed` usually means the bot was invited without the `applications.commands` scope — re-invite it with that scope.
 2. Make sure `BOB_HARNESS_DISCORD_SYNC_COMMANDS` is not `false` in `.env` (default `true`), then `docker compose restart agent`.
 3. Reload the Discord client (Ctrl/Cmd+R) — it caches the command list.
 4. Each handled command logs `command /<name> surface=discord ok=<bool>`; a missing line means the interaction never reached bob-harness (check `DISCORD_BOT_TOKEN` and the allowlist).
@@ -393,6 +393,19 @@ The left menu and the chat sessions panel remember their collapsed state in the 
 #### Commands Typed As Text
 
 Text messages starting with a registered command (e.g. `/sessions` sent as a plain message) are handled by the same harness command layer; any other `/word` gets "unknown command — try /help" and is never sent to an agent. Text like `/etc/hosts what is this?` is not command-shaped and goes to the agent as usual.
+
+#### Running Session: `queued`, `[stopped]`, `run owned by the task loop`
+
+Older builds refused to resume a session while its agent was running (`busy (agent_running) — try again when the run finishes`) and the web chat answered such messages with a 409. That is gone: running sessions can be resumed, questioned and stopped from every surface (see [ARCHITECTURE.md → Running sessions](ARCHITECTURE.md#running-sessions)).
+
+- **`queued (1) — runs when the current agent run finishes · /stop to interrupt`**: your message arrived while the agent was still running. It is kept and, together with any other queued messages, runs as one follow-up turn when the run ends. To change course instead, `/stop` and then send the new instruction.
+- **`[harness] dropped N queued message(s) — the run did not end cleanly`**: the run ended in a failed state, so the queued follow-up was not started. Send the message again. Queued messages are also dropped (logged only) when the container shuts down.
+- **`[stopped] stopped by user`** (Discord: `⏹️ [stopped] stopped by user`): the run was interrupted with `/stop` (or the web **Stop** button). The agent's process group was killed and queued messages were dropped; the reply lists them (`dropped 1 queued message: "…"`). The session accepts the next message. Check that nothing survived: `docker exec bob-the-agent sh -c 'ps -eo pid,args | grep -E "[o]pencode|[h]ermes"'`.
+- **`the run in session ABCD2345 is already finishing`**: the agent had already produced its final answer when `/stop` arrived; nothing was cancelled.
+- **`nothing running in session ABCD2345`**: the run ended before `/stop` arrived.
+- **`session busy: agent_running (run owned by the task loop)`** (web 409; Discord adds ` — /new to start a fresh conversation`) and **`this run is owned by the task loop — not stoppable from chat`**: the session is being run by the task loop or scheduler, not by a chat turn. It can be resumed and read, but messages cannot be queued and it cannot be stopped from chat. Wait for the task to finish, or start a fresh conversation with `/new`.
+- **`/stop is not available in terminal — run /stop from the web UI or Discord`**: the terminal CLI is a separate process with no handle on the run; `docker exec bob-the-agent bob-harness session <id>` still shows its progress (from `sessions/<ID>/run.json`).
+- **Web banner stays after the run ended**: the page refreshes the run every 15 s and after a stream reconnect; reload the page if it persists. A `run.json` left by a crashed process is removed at the next start.
 
 #### `/clear` Says Busy
 
