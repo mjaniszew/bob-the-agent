@@ -369,3 +369,16 @@ def test_supervisor_serve_wires_session_manager() -> None:
     assert "ready_line" in source
     assert "aclose" in source  # bus closed after uvicorn exits
     assert "Bus()" in source
+
+
+async def test_replay_clears_stale_run_json(tmp_volume: Path, cfg) -> None:
+    builder = SessionManager(cfg)
+    running = await builder.get_or_create()
+    await _drive_to(builder, running, ("routing", "agent_running"))
+    stale = running.meta_path.parent / "run.json"
+    stale.write_text(json.dumps({"agent": "hermes", "owned": True}) + "\n", encoding="utf-8")
+
+    SessionManager(cfg).replay()
+    assert not stale.exists()
+    meta = json.loads(running.meta_path.read_text(encoding="utf-8"))
+    assert meta["state"] == "agent_failed"

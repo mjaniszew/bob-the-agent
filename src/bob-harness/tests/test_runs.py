@@ -266,3 +266,11 @@ def test_clear_stale_removes_run_json(tmp_path: Path) -> None:
 def test_clear_stale_missing_root_is_noop(tmp_path: Path) -> None:
     RunRegistry(tmp_path / "nope").clear_stale()
     assert not (tmp_path / "nope").exists()
+
+
+def test_manager_exposes_runs(cfg) -> None:
+    from bob_harness.session_manager import SessionManager
+
+    manager = SessionManager(cfg)
+    assert isinstance(manager.runs, RunRegistry)
+    assert manager.runs.sessions_root == manager.sessions_root

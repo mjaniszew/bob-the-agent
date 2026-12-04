@@ -70,6 +70,7 @@ from bob_harness.config import HarnessConfig
 from bob_harness.errors import SessionBusyError
 from bob_harness.persist import AtomicCounter, JsonlWriter, append_text, read_jsonl
 from bob_harness.pipelines.runner import mark_running_runs_interrupted
+from bob_harness.runs import RunRegistry
 from bob_harness.session import BUSY_STATES, META_KEYS, Session, new_session_id
 
 __all__ = ["SessionManager"]
@@ -108,6 +109,8 @@ class SessionManager:
         self._root = Path(cfg.storage.data_dir) / _SESSION_ROOT
         self._trash_root = Path(cfg.storage.data_dir) / "state" / "trash"
         self._sessions: dict[str, Session] = {}
+        # Live gateway-owned runs, shared by web + Discord (fix-blocked-sessions).
+        self.runs = RunRegistry(self._root)
 
     @property
     def sessions_root(self) -> Path:
@@ -336,10 +339,12 @@ class SessionManager:
         line (warning). Kill-mid-run sessions (last line ``agent_running``/
         ``relaying``) get the F6 note + ``agent_failed`` marking. Every
         per-session :class:`OSError` is warn-and-continue — boot never
-        crashes on replay."""
+        crashes on replay. Stale ``run.json`` snapshots are removed first."""
         counts: dict[str, int] = {"sessions": 0, "recovered_failed": 0, "torn_skipped": 0}
         if not self._root.is_dir():
             return counts
+        # A run.json left by the previous process describes a run that is gone.
+        self.runs.clear_stale()
         for directory in sorted(self._root.iterdir()):
             if not directory.is_dir():
                 continue
