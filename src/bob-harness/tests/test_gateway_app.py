@@ -1366,6 +1366,52 @@ def test_stop_during_routing_spawns_nothing(
 # ----------------------------------------------------------------------
 # fix-blocked-sessions Task 8: queue messages sent to a running session (D1)
 # ----------------------------------------------------------------------
+class GatedAdapter:
+    """Test adapter: one chunk, then waits for the test to ``release()`` the
+    current run (thread-safe), then a final. No timing assumptions."""
+
+    def __init__(self) -> None:
+        import threading
+
+        self.specs: list[RunSpec] = []
+        self._gates: list[threading.Event] = []
+        self._lock = threading.Lock()
+
+    def release(self, index: int = 0) -> None:
+        import threading
+
+        with self._lock:
+            while len(self._gates) <= index:
+                self._gates.append(threading.Event())
+            self._gates[index].set()
+
+    def release_all(self) -> None:
+        for index in range(8):
+            self.release(index)
+
+    async def run(self, spec: RunSpec) -> AsyncIterator[StreamEvent]:
+        import threading
+
+        index = len(self.specs)
+        self.specs.append(spec)
+        with self._lock:
+            while len(self._gates) <= index:
+                self._gates.append(threading.Event())
+            gate = self._gates[index]
+        yield StreamEvent(kind="chunk", text="working")
+        while not gate.is_set():
+            await asyncio.sleep(0.01)
+        yield StreamEvent(kind="final", final_text="done")
+
+
+def _gated_app(cfg: HarnessConfig, **kwargs) -> tuple:
+    adapter = GatedAdapter()
+    app, _unused, bus, manager = make_app(
+        cfg, adapters={"opencode": adapter, "hermes": adapter}, **kwargs
+    )
+    return app, adapter, bus, manager
+
+
 _QUEUED_NOTE = "queued ({pos}) — runs when the current agent run finishes · /stop to interrupt"
 
 
@@ -1375,7 +1421,7 @@ def _users(cfg: HarnessConfig, sid: str) -> list[dict]:
 
 def test_chat_busy_session_queues_message(tmp_volume: Path, cfg: HarnessConfig) -> None:
     del tmp_volume
-    app, adapter, bus, manager = make_app(cfg, delay_s=0.4)
+    app, adapter, bus, manager = _gated_app(cfg)
     queue = bus.subscribe("test-queue")
     with TestClient(app) as client:
         sid = _start_running(client, "first")
@@ -1384,8 +1430,11 @@ def test_chat_busy_session_queues_message(tmp_volume: Path, cfg: HarnessConfig) 
         )
         assert busy.status_code == 200
         assert busy.json() == {"queued": True, "position": 1, "session_id": sid}
-        assert _wait_for(lambda: len(adapter.specs) == 2, timeout_s=8)
-        assert _wait_for(lambda: manager.runs.snapshot(sid) is None, timeout_s=8)
+        assert len(adapter.specs) == 1
+        adapter.release(0)
+        assert _wait_for(lambda: len(adapter.specs) == 2, timeout_s=5)
+        adapter.release(1)
+        assert _wait_for(lambda: manager.runs.snapshot(sid) is None, timeout_s=5)
         assert wait_idle(client, sid) == "idle"
     assert _users(cfg, sid) == [{"text": "first"}, {"text": "too soon", "queued": True}]
     notes = [
@@ -1398,21 +1447,21 @@ def test_chat_busy_session_queues_message(tmp_volume: Path, cfg: HarnessConfig) 
     assert "too soon" in adapter.specs[1].prompt
     assert [f["text"] for f in _finals(cfg, sid)] == ["done", "done"]
 
-
 def test_chat_two_queued_messages_run_as_one_turn(tmp_volume: Path, cfg: HarnessConfig) -> None:
     del tmp_volume
-    app, adapter, _bus, manager = make_app(cfg, delay_s=0.4)
+    app, adapter, _bus, manager = _gated_app(cfg)
     with TestClient(app) as client:
         sid = _start_running(client, "first")
         one = client.post("/api/chat", json={"text": "second", "session_id": sid}, headers=HEADERS)
         two = client.post("/api/chat", json={"text": "third", "session_id": sid}, headers=HEADERS)
         assert one.json()["position"] == 1 and two.json()["position"] == 2
-        assert _wait_for(lambda: len(adapter.specs) == 2, timeout_s=8)
-        assert _wait_for(lambda: manager.runs.snapshot(sid) is None, timeout_s=8)
-        time.sleep(0.2)
+        adapter.release(0)
+        assert _wait_for(lambda: len(adapter.specs) == 2, timeout_s=5)
+        adapter.release(1)
+        assert _wait_for(lambda: manager.runs.snapshot(sid) is None, timeout_s=5)
+        assert wait_idle(client, sid) == "idle"
     assert len(adapter.specs) == 2
     assert "second\n\nthird" in adapter.specs[1].prompt
-
 
 def test_stop_drops_queue_no_followup_run(tmp_volume: Path, cfg: HarnessConfig) -> None:
     del tmp_volume
@@ -1487,30 +1536,44 @@ def test_message_in_idle_flush_window_is_queued_into_continuation(
 def test_shutting_down_never_flushes_queue(tmp_volume: Path, cfg: HarnessConfig) -> None:
     """R4: with the app shutting down, a queued message starts no run."""
     del tmp_volume
-    app, adapter, _bus, manager = make_app(cfg, delay_s=0.4)
+    app, adapter, _bus, manager = _gated_app(cfg)
     with TestClient(app) as client:
         sid = _start_running(client, "first")
         queued = client.post("/api/chat", json={"text": "later", "session_id": sid}, headers=HEADERS)
         assert queued.json()["queued"] is True
         app.state.shutting_down = True
+        adapter.release(0)
         assert _wait_for(lambda: manager.runs.snapshot(sid) is None, timeout_s=5)
-        time.sleep(0.3)
+        assert wait_idle(client, sid) == "idle"
+        assert not app.state.agent_tasks  # no flush task scheduled
     assert len(adapter.specs) == 1
 
+async def test_lifespan_exit_with_queue_starts_no_run(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    """R4: the lifespan shutdown marks the app; a run ending afterwards (loop
+    still alive) with a non-empty queue never spawns the follow-up run."""
+    import httpx
 
-def test_lifespan_exit_with_queue_starts_no_run(tmp_volume: Path, cfg: HarnessConfig) -> None:
-    """R4: leaving the app (lifespan shutdown) mid-run with a non-empty queue
-    never spawns the follow-up run."""
     del tmp_volume
-    app, adapter, _bus, _manager = make_app(cfg, delay_s=0.4)
-    with TestClient(app) as client:
-        sid = _start_running(client, "first")
-        queued = client.post("/api/chat", json={"text": "later", "session_id": sid}, headers=HEADERS)
-        assert queued.json()["queued"] is True
-    assert app.state.shutting_down is True
-    time.sleep(1.5)
+    app, adapter, _bus, manager = _gated_app(cfg)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        async with app.router.lifespan_context(app):
+            assert app.state.shutting_down is False
+            first = await client.post("/api/chat", json={"text": "first"}, headers=HEADERS)
+            sid = first.json()["session_id"]
+            queued = await client.post(
+                "/api/chat", json={"text": "later", "session_id": sid}, headers=HEADERS
+            )
+            assert queued.json()["queued"] is True
+        assert app.state.shutting_down is True
+        adapter.release(0)
+        for _ in range(500):
+            if not app.state.agent_tasks:
+                break
+            await asyncio.sleep(0.01)
+        assert not app.state.agent_tasks
+    assert manager.runs.snapshot(sid) is None
     assert len(adapter.specs) == 1
-
 
 def test_message_during_routing_is_queued(
     tmp_volume: Path, cfg: HarnessConfig, monkeypatch
@@ -1781,3 +1844,198 @@ def test_chat_clear_current_already_deleted_elsewhere_unpins(
         assert body["new_session"] is True and body["session_id"] is None
         assert body["data"] == {"cleared": [], "status": None}
     assert not (manager.sessions_root / sid).exists()
+
+
+# ----------------------------------------------------------------------
+# fix-blocked-sessions chunk 3 review fixes
+# ----------------------------------------------------------------------
+def test_turn_failing_after_routing_ends_failed_not_stuck(
+    tmp_volume: Path, cfg: HarnessConfig
+) -> None:
+    """Review 1: a 503 (no adapter wired) after routing leaves the session
+    ``failed`` (never stuck in routing) and the entry dropped."""
+    del tmp_volume
+    adapter = GatedAdapter()
+    app, _a, _bus, manager = make_app(
+        cfg,
+        outputs=[
+            {"agent": "opencode", "task_title": "t"},
+            {"agent": "hermes", "task_title": "t"},
+        ],
+        adapters={"hermes": adapter},
+    )
+    with TestClient(app) as client:
+        first = client.post("/api/chat", json={"text": "hello"}, headers=HEADERS)
+        assert first.status_code == 503
+        rows = client.get("/api/sessions", headers=HEADERS).json()
+        assert len(rows) == 1
+        sid = rows[0]["session_id"]
+        assert rows[0]["state"] == "failed"
+        assert not manager.runs.active(sid)
+        adapter.release_all()
+        again = client.post("/api/chat", json={"text": "again", "session_id": sid}, headers=HEADERS)
+        assert again.status_code == 200 and "queued" not in again.json()
+        assert wait_idle(client, sid) == "idle"
+    assert len(adapter.specs) == 1
+
+
+def test_route_crash_ends_failed_not_stuck(
+    tmp_volume: Path, cfg: HarnessConfig, monkeypatch
+) -> None:
+    del tmp_volume
+    original_route = RouterBrain.route_async
+    calls = {"n": 0}
+
+    async def crashing_route(self, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("router exploded")
+        return await original_route(self, *args, **kwargs)
+
+    monkeypatch.setattr(RouterBrain, "route_async", crashing_route)
+    app, adapter, _bus, manager = _gated_app(cfg)
+    adapter.release_all()
+    with TestClient(app, raise_server_exceptions=False) as client:
+        first = client.post("/api/chat", json={"text": "hello"}, headers=HEADERS)
+        assert first.status_code == 500
+        sid = client.get("/api/sessions", headers=HEADERS).json()[0]["session_id"]
+        assert _state(client, sid) == "failed"
+        assert not manager.runs.active(sid)
+        again = client.post("/api/chat", json={"text": "again", "session_id": sid}, headers=HEADERS)
+        assert again.status_code == 200 and "queued" not in again.json()
+        assert wait_idle(client, sid) == "idle"
+
+
+def test_user_line_crash_drops_placeholder(
+    tmp_volume: Path, cfg: HarnessConfig, monkeypatch
+) -> None:
+    """Review 2: any exception after register_pending drops the entry."""
+    from bob_harness.session import Session
+
+    del tmp_volume
+    app, adapter, _bus, manager = _gated_app(cfg)
+    adapter.release_all()
+    with TestClient(app, raise_server_exceptions=False) as client:
+        sid = client.post("/api/chat", json={"text": "first"}, headers=HEADERS).json()[
+            "session_id"
+        ]
+        assert wait_idle(client, sid) == "idle"
+        original_append = Session.append_event
+
+        async def failing_append(self, kind, data=None, *args, **kwargs):
+            if kind == "user":
+                raise RuntimeError("disk gremlin")
+            return await original_append(self, kind, data, *args, **kwargs)
+
+        monkeypatch.setattr(Session, "append_event", failing_append)
+        response = client.post(
+            "/api/chat", json={"text": "boom", "session_id": sid}, headers=HEADERS
+        )
+        assert response.status_code == 500
+        assert not manager.runs.active(sid)
+
+
+def test_unclean_end_drops_queue_honestly(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    """Review 3: queued messages dropped because the run did not end idle are
+    announced (bus chunk + transcript system note)."""
+    from bob_harness.errors import SessionFSMError
+
+    del tmp_volume
+    app, adapter, bus, manager = _gated_app(cfg)
+    queue = bus.subscribe("test-drop")
+    original_move = manager.move
+
+    async def broken_move(session, state):
+        if state == "relaying":
+            raise SessionFSMError(session.id, session.state, state)
+        await original_move(session, state)
+
+    manager.move = broken_move  # type: ignore[method-assign]
+    note = "[harness] dropped 1 queued message(s) — the run did not end cleanly"
+    with TestClient(app) as client:
+        sid = _start_running(client, "first")
+        queued = client.post("/api/chat", json={"text": "later", "session_id": sid}, headers=HEADERS)
+        assert queued.json()["queued"] is True
+        adapter.release(0)
+        assert _wait_for(lambda: manager.runs.snapshot(sid) is None, timeout_s=5)
+    assert len(adapter.specs) == 1
+    notes = [
+        r["data"].get("note")
+        for r in transcript_records(cfg, sid)
+        if r.get("kind") == "system"
+    ]
+    assert note in notes
+    chunks = [
+        payload["text"]
+        for topic, payload in _drain(queue)
+        if topic == "reply.chunk" and payload.get("source") == "system"
+    ]
+    assert note in chunks
+
+
+def test_flush_failure_lands_on_transcript(tmp_volume: Path, cfg: HarnessConfig) -> None:
+    """Review 4: a queued turn that cannot start writes a failed agent_final."""
+    del tmp_volume
+    adapter = GatedAdapter()
+    app, _a, _bus, manager = make_app(
+        cfg,
+        outputs=[
+            {"agent": "opencode", "task_title": "t"},
+            {"agent": "hermes", "task_title": "t"},
+        ],
+        adapters={"opencode": adapter},
+    )
+    with TestClient(app) as client:
+        sid = _start_running(client, "first")
+        queued = client.post("/api/chat", json={"text": "later", "session_id": sid}, headers=HEADERS)
+        assert queued.json()["queued"] is True
+        adapter.release(0)
+        assert _wait_for(lambda: manager.runs.snapshot(sid) is None, timeout_s=5)
+        assert _wait_for(lambda: len(_finals(cfg, sid)) == 2, timeout_s=5)
+        assert _state(client, sid) == "failed"
+    finals = _finals(cfg, sid)
+    assert finals[1]["text"].startswith("[run failed] queued messages not run: ")
+    assert finals[1]["meta"]["failed"] is True
+    assert len(adapter.specs) == 1
+
+
+def test_handoff_registers_child_before_routing(
+    tmp_volume: Path, cfg: HarnessConfig, monkeypatch
+) -> None:
+    """Review 6: the handoff child holds a placeholder while routing, and an
+    early exit (503: no adapter wired) drops it."""
+    del tmp_volume
+    seen: list[bool] = []
+    original_route = RouterBrain.route_async
+    hermes = GatedAdapter()
+    hermes.release_all()
+    app, _a, _bus, manager = make_app(
+        cfg,
+        outputs=[
+            {"agent": "hermes", "task_title": "parent"},
+            {"agent": "opencode", "task_title": "child"},
+        ],
+        adapters={"hermes": hermes},
+    )
+
+    async def recording_route(self, text, *, session=None, **kwargs):
+        if session is not None and session.parent_session:
+            seen.append(manager.runs.active(session.id))
+        return await original_route(self, text, session=session, **kwargs)
+
+    monkeypatch.setattr(RouterBrain, "route_async", recording_route)
+    with TestClient(app) as client:
+        parent = client.post("/api/chat", json={"text": "start"}, headers=HEADERS).json()[
+            "session_id"
+        ]
+        assert wait_idle(client, parent) == "idle"
+        block = "```HANDOFF\nAGENT: opencode\nPROMPT: finish the follow-up\n```"
+        response = client.post(
+            "/api/handoff", json={"session_id": parent, "text": block}, headers=HEADERS
+        )
+        assert response.status_code == 503
+    assert seen == [True]
+    children = [
+        d.name for d in manager.sessions_root.iterdir() if d.is_dir() and d.name != parent
+    ]
+    assert len(children) == 1 and not manager.runs.active(children[0])

@@ -45,6 +45,7 @@ __all__ = [
     "RUN_FILENAME",
     "RunInfo",
     "RunRegistry",
+    "STALE_PENDING_S",
     "read_run_snapshot",
 ]
 
@@ -55,6 +56,10 @@ RUN_FILENAME = "run.json"
 FINISHING: Literal["finishing"] = "finishing"
 # Long enough for adapters' process-group kill (grace_s=5) to complete.
 CANCEL_TIMEOUT_S = 15.0
+# Backstop: a task-less entry (placeholder / continuation) older than this is
+# presumed orphaned (its turn starter died without finishing it); cancel()
+# drops it instead of only recording the reason.
+STALE_PENDING_S = 600.0
 
 
 def _iso(ts: float) -> str:
@@ -222,7 +227,9 @@ class RunRegistry:
 
         Returns the dropped messages; :data:`FINISHING` when the run is already
         settling (nothing is cancelled); ``None`` without a run. A placeholder
-        (no task) only records ``reason`` for the turn starter to honour. A
+        (no task) only records ``reason`` for the turn starter to honour —
+        unless it is older than :data:`STALE_PENDING_S` (orphaned), in which
+        case the entry is dropped (backstop against a leaked entry). A
         real task is cancelled and awaited (up to :data:`CANCEL_TIMEOUT_S`) so
         the adapter's process-group kill completes before the reply.
         """
@@ -235,6 +242,9 @@ class RunRegistry:
         dropped, info.queue = info.queue, []
         task = info.task
         if task is None:
+            if self._clock() - info.started > STALE_PENDING_S:
+                _LOG.warning("runs: dropping stale task-less entry for %s", session_id)
+                self.finish(session_id, None)
             return dropped
         task.cancel()
         if task is not asyncio.current_task():

@@ -345,3 +345,29 @@ def test_manager_exposes_runs(cfg) -> None:
     manager = SessionManager(cfg)
     assert isinstance(manager.runs, RunRegistry)
     assert manager.runs.sessions_root == manager.sessions_root
+
+
+async def test_cancel_stale_placeholder_drops_entry(tmp_path: Path) -> None:
+    """Backstop: a task-less entry older than STALE_PENDING_S (its turn starter
+    vanished) is dropped by cancel() instead of lingering forever."""
+    from bob_harness.runs import STALE_PENDING_S
+
+    _session_dir(tmp_path)
+    now = [1000.0]
+    reg = RunRegistry(tmp_path, clock=lambda: now[0])
+    reg.register_pending(SID, surface="web")
+    reg.enqueue(SID, "a")
+    now[0] += STALE_PENDING_S + 1
+    assert await reg.cancel(SID, reason="stopped by user") == ["a"]
+    assert not reg.active(SID)
+    assert not (tmp_path / SID / "run.json").exists()
+
+
+async def test_cancel_fresh_placeholder_keeps_entry(tmp_path: Path) -> None:
+    _session_dir(tmp_path)
+    now = [1000.0]
+    reg = RunRegistry(tmp_path, clock=lambda: now[0])
+    reg.register_pending(SID, surface="web")
+    now[0] += 60
+    assert await reg.cancel(SID, reason="stopped by user") == []
+    assert reg.active(SID) and reg.cancel_reason(SID) == "stopped by user"

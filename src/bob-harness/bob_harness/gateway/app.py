@@ -517,7 +517,12 @@ def create_app(
                 raise  # shutdown: unchanged
             current = asyncio.current_task()
             if current is not None:
-                current.uncancel()  # R8: a user stop is handled, not propagated
+                # R8: a user stop is handled, not propagated. Known limit: a
+                # second cancel() landing before this point (e.g. shutdown
+                # racing a /stop) leaves cancelling() > 0 after one uncancel;
+                # it is then delivered at the next await (in _final or the
+                # settle) and ends the task as a shutdown would.
+                current.uncancel()
             await _final(f"[stopped] {reason}", failed=True, stopped=True)
         except Exception as exc:  # noqa: BLE001 — honest terminal, never crash
             _LOG.exception("agent run failed for session %s", session.id)
@@ -555,6 +560,7 @@ def create_app(
                 elif session.state != "idle":
                     _LOG.warning("session %s ended %s: %d queued message(s) dropped",
                                  session.id, session.state, len(queued))
+                    await _announce_dropped(session, len(queued))
                 else:
                     runs.continue_(session.id)
                     flushing = True
@@ -562,6 +568,19 @@ def create_app(
         finally:
             if not flushing:
                 runs.finish(session.id, task)
+
+    async def _announce_dropped(session: Session, count: int) -> None:
+        """Tell the user (bus + transcript note) that queued messages were
+        dropped because the run did not end cleanly; best effort."""
+        note = f"[harness] dropped {count} queued message(s) — the run did not end cleanly"
+        try:
+            await bus.publish(
+                "reply.chunk",
+                {"session_id": session.id, "seq": None, "text": note, "source": "system"},
+            )
+            await session.append_event("system", {"note": note})
+        except Exception as exc:  # noqa: BLE001 — never break the settle
+            _LOG.warning("session %s drop note not written: %s", session.id, exc)
 
     def _reap_unstarted(session: Session, route: Route, task: asyncio.Task) -> None:
         """Done callback: a task cancelled before its first step never ran its
@@ -818,8 +837,26 @@ def create_app(
                 None if run.pipeline else ref_key(cfg, route),
                 pipeline=run.pipeline,
             )
-        except BaseException:
-            manager.runs.finish(session.id, None)  # early exit: drop the entry
+        except BaseException as exc:
+            # Early exit: never leave the session stuck mid-turn (a busy state
+            # without an entry reads as "owned by the task loop") — except at
+            # shutdown (a cancel without a stop reason), where it propagates
+            # untouched. Then drop the entry.
+            try:
+                shutdown = (
+                    isinstance(exc, asyncio.CancelledError)
+                    and manager.runs.cancel_reason(session.id) is None
+                )
+                if not shutdown and session.state in ("routing", "agent_running"):
+                    try:
+                        await manager.move(session, "failed")
+                    except Exception as move_exc:  # noqa: BLE001 — best effort
+                        _LOG.warning(
+                            "session %s not moved to failed after %r: %s",
+                            session.id, exc, move_exc,
+                        )
+            finally:
+                manager.runs.finish(session.id, None)
             raise
         return {
             "session_id": session.id,
@@ -843,14 +880,14 @@ def create_app(
                 detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
                 _LOG.exception("queued turn for session %s not started", session.id)
                 final = f"[run failed] queued messages not run: {detail}"
-                await bus.publish(
-                    "reply.final",
-                    {
-                        "session_id": session.id,
-                        "text": final,
-                        "meta": with_split({"agent": None, "failed": True}, final),
-                    },
-                )
+                meta = with_split({"agent": None, "cost": None, "failed": True}, final)
+                try:
+                    await bus.publish(
+                        "reply.final", {"session_id": session.id, "text": final, "meta": meta}
+                    )
+                    await session.append_event("agent_final", {"text": final, "meta": meta})
+                except Exception as note_exc:  # noqa: BLE001 — best effort
+                    _LOG.warning("session %s flush failure not recorded: %s", session.id, note_exc)
 
         task = asyncio.create_task(_flush())
         app.state.agent_tasks.add(task)
@@ -943,9 +980,11 @@ def create_app(
         runs.register_pending(session.id, surface="web")
         try:
             await session.append_event("user", {"text": text})
-        except OSError as exc:
-            runs.finish(session.id, None)
-            raise _storage_failure() from exc
+        except BaseException as exc:
+            runs.finish(session.id, None)  # any failure drops the placeholder
+            if isinstance(exc, OSError):
+                raise _storage_failure() from exc
+            raise
         return JSONResponse(await _start_turn(session, text, created_new=created_new))
 
     # ------------------------------------------------------------------
@@ -1377,30 +1416,42 @@ def create_app(
         except SessionFSMError as exc:
             raise HTTPException(status_code=409, detail=f"illegal session transition: {exc}") from exc
         prompt = str(parsed.get("prompt") or "")
-        try:
-            # Handoff children never run pipelines: keep the LLM's agent/profile.
-            route = await brain.route_async(
-                prompt, session=child, session_manager=manager, finalize_pipeline=False
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        adapter = _resolve_adapter(route.agent)
-        route_line = f"[routed to {route.agent}] {route.task_title}"
-        await bus.publish(
-            "reply.chunk",
-            {"session_id": child.id, "seq": 0, "text": route_line, "source": "router"},
-        )
-        await child.append_event("router", {"agent": route.agent, "task_title": route.task_title})
-        await manager.move(child, "agent_running")
-        spec = RunSpec(
-            prompt=_assemble_prompt(child, route, prompt),
-            profile=resolve_run_profile(cfg, route.agent, route.profile),
-            workdir=opencode_workdir(cfg, child.id) if route.agent == "opencode" else None,
-            resume_ref=lookup_agent_ref(cfg, child.agents_refs, route.agent, route.profile),
-            timeout_s=getattr(cfg.agents, route.agent).timeout_s,
-        )
+        # The child holds a placeholder through routing (queue / stop work);
+        # every early exit drops it.
         manager.runs.register_pending(child.id, surface="web")
-        _spawn(child, adapter, spec, route, ref_key(cfg, route))
+        try:
+            try:
+                # Handoff children never run pipelines: keep the LLM's agent/profile.
+                route = await brain.route_async(
+                    prompt, session=child, session_manager=manager, finalize_pipeline=False
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            adapter = _resolve_adapter(route.agent)
+            route_line = f"[routed to {route.agent}] {route.task_title}"
+            await bus.publish(
+                "reply.chunk",
+                {"session_id": child.id, "seq": 0, "text": route_line, "source": "router"},
+            )
+            await child.append_event(
+                "router", {"agent": route.agent, "task_title": route.task_title}
+            )
+            await manager.move(child, "agent_running")
+            spec = RunSpec(
+                prompt=_assemble_prompt(child, route, prompt),
+                profile=resolve_run_profile(cfg, route.agent, route.profile),
+                workdir=opencode_workdir(cfg, child.id) if route.agent == "opencode" else None,
+                resume_ref=lookup_agent_ref(cfg, child.agents_refs, route.agent, route.profile),
+                timeout_s=getattr(cfg.agents, route.agent).timeout_s,
+            )
+            reason = manager.runs.cancel_reason(child.id)
+            if reason is not None:
+                await _stop_before_spawn(child, route.agent, reason)
+            else:
+                _spawn(child, adapter, spec, route, ref_key(cfg, route))
+        except BaseException:
+            manager.runs.finish(child.id, None)
+            raise
         return JSONResponse(
             {
                 "session_id": child.id,
