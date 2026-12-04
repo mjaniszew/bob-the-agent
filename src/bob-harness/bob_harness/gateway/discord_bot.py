@@ -117,6 +117,7 @@ _ALLOWED_STATES = ACCEPTS_USER_MESSAGE  # shared with the web chat gate
 # Private pump-queue item (never published on the bus): drop a stale
 # session->channel mapping after the run's final was delivered (R7).
 _UNMAP_TOPIC = "discord.unmap"
+_UNMAP_RETRY_S = 1.0  # pump queue full: retry the unmap item after this delay
 
 
 Reply = Callable[[str], Awaitable[None]]
@@ -412,7 +413,11 @@ class DiscordBot:
             runs.finish(session.id, None)  # any failure drops the placeholder
             raise
         self._session_channels[session.id] = channel.id
-        await self._start_turn(session, text, fresh=fresh)
+        try:
+            await self._start_turn(session, text, fresh=fresh)
+        except OSError as exc:  # the turn already ended failed (``_abort_turn``)
+            self._log.warning("discord chat: storage error for %s: %s", session.id, exc)
+            await self._send(channel, f"[run failed] storage error: {exc}")
 
     async def _start_turn(self, session: Session, text: str, *, fresh: bool = False) -> None:
         """Route + spawn one chat turn for ``text`` (the ``user`` line is
@@ -522,6 +527,7 @@ class DiscordBot:
                     )
         finally:
             self._manager.runs.finish(session.id, None)
+            self._release_channel(session)
 
     async def _write_stopped(self, session: Session, agent: str | None, reason: str) -> None:
         """The ``[stopped] <reason>`` final of a run stopped before its task ran."""
@@ -546,6 +552,7 @@ class DiscordBot:
                 self._log.warning("session %s stop before spawn: %s", session.id, exc)
         finally:
             self._manager.runs.finish(session.id, None)
+            self._release_channel(session)
 
     def _spawn(
         self,
@@ -588,11 +595,14 @@ class DiscordBot:
         )
 
     async def _settle_unstarted(self, session: Session, route: Route, reason: str) -> None:
-        await self._write_stopped(session, route.agent, reason)
         try:
-            await self._manager.move(session, "failed")
-        except SessionFSMError as exc:
-            self._log.warning("session %s unstarted run not settled: %s", session.id, exc)
+            await self._write_stopped(session, route.agent, reason)
+            try:
+                await self._manager.move(session, "failed")
+            except SessionFSMError as exc:
+                self._log.warning("session %s unstarted run not settled: %s", session.id, exc)
+        finally:
+            self._release_channel(session)
 
     def _spawn_flush(self, session: Session, text: str) -> None:
         """Run the queued messages as the next turn (their ``user`` lines were
@@ -808,22 +818,27 @@ class DiscordBot:
         channel_id = self._session_channels.get(session.id)
         if channel_id is None or session.channel == f"discord:{channel_id}":
             return
-        payload = {"session_id": session.id, "channel": channel_id}
-        if self._bus_queue is not None and not self._stopping:
-            try:
-                self._bus_queue.put_nowait((_UNMAP_TOPIC, payload))
-                return
-            except asyncio.QueueFull:
-                pass
-        self._unmap(payload)
+        self._queue_unmap({"session_id": session.id, "channel": channel_id})
+
+    def _queue_unmap(self, payload: Mapping) -> None:
+        """Put the unmap item behind the pending finals; a full queue retries
+        after :data:`_UNMAP_RETRY_S` (never unmaps ahead of the pump)."""
+        if self._bus_queue is None or self._stopping:
+            return  # shutting down: a stale entry is harmless
+        try:
+            self._bus_queue.put_nowait((_UNMAP_TOPIC, payload))
+        except asyncio.QueueFull:
+            self._log.info("discord pump queue full: unmap of %s deferred", payload)
+            asyncio.get_running_loop().call_later(_UNMAP_RETRY_S, self._queue_unmap, payload)
 
     def _unmap(self, payload: Mapping) -> None:
         session_id = str(payload.get("session_id") or "")
         channel_id = payload.get("channel")
         if self._session_channels.get(session_id) != channel_id:
             return  # remapped meanwhile
-        if self._manager.runs.active(session_id):
-            return  # a new run (flush) still streams here
+        snapshot = self._manager.runs.snapshot(session_id)
+        if snapshot is not None and snapshot.get("surface") == "discord":
+            return  # a Discord run (e.g. a flush) still streams here
         if self._meta_channel(session_id) == f"discord:{channel_id}":
             return  # bound back to this channel
         self._session_channels.pop(session_id, None)
@@ -916,9 +931,13 @@ class DiscordBot:
         """/new: archive an idle session (a ``failed`` one is refused), bind
         the new one to a fresh thread (or the same channel when threads are
         unavailable), note the link and acknowledge. A running session is
-        left unarchived and keeps streaming into this channel (D5). ``reply`` answers the invoker (channel
-        send for messages, followup for interactions); ``announce_thread``
-        also tells the invoker where the new thread is (interactions)."""
+        left unarchived and keeps streaming into this channel (D5): with a
+        thread it also stays bound to this channel (the new session takes
+        the thread); without threads the new session takes the channel over
+        and the running one only keeps its output mapping. ``reply`` answers
+        the invoker (channel send for messages, followup for interactions);
+        ``announce_thread`` also tells the invoker where the new thread is
+        (interactions)."""
         handle = f"discord:{channel.id}"
         try:
             existing = await self._manager.get_or_create(channel_handle=handle)

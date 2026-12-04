@@ -2049,3 +2049,183 @@ async def test_discord_stale_channel_map_popped_after_run(
     fresh = manager.find_by_channel("discord:5100")
     assert fresh is not None and fresh.id != running.id
     assert bot._session_channels[fresh.id] == 5100
+
+
+# ----------------------------------------------------------------------
+# Chunk 4 review fixes: unmap edge cases, storage error reply, race tests
+# ----------------------------------------------------------------------
+async def _unbound_mapped(bot: DiscordBot, manager: SessionManager, cid: int = 5100):
+    """A session no longer bound to ``cid`` but still mapped to it (switched away)."""
+    session = await manager.get_or_create(title="switched away")
+    bot._session_channels[session.id] = cid
+    return session
+
+
+async def test_unmap_ignores_a_web_run_on_the_session(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, _gated, _client = await _gated_bot(cfg, monkeypatch)
+    session = await _unbound_mapped(bot, manager)
+    manager.runs.register(session.id, None, agent="hermes", pipeline=None, surface="web")
+    bot._unmap({"session_id": session.id, "channel": 5100})
+    assert session.id not in bot._session_channels  # a web run never streams to Discord
+
+
+async def test_unmap_keeps_mapping_for_a_discord_run(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, _gated, _client = await _gated_bot(cfg, monkeypatch)
+    session = await _unbound_mapped(bot, manager)
+    manager.runs.register(session.id, None, agent="hermes", pipeline=None, surface="discord")
+    bot._unmap({"session_id": session.id, "channel": 5100})
+    assert bot._session_channels[session.id] == 5100
+
+
+async def test_early_exits_release_a_stale_channel_mapping(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, _gated, _client = await _gated_bot(cfg, monkeypatch)
+    aborted = await _unbound_mapped(bot, manager)
+    await bot._abort_turn(aborted, RuntimeError("boom"))
+    stopped = await _unbound_mapped(bot, manager, 5200)
+    await manager.move(stopped, "routing")
+    await bot._stop_before_spawn(stopped, "opencode", "stopped by user")
+    unstarted = await _unbound_mapped(bot, manager, 5300)
+    await manager.move(unstarted, "routing")
+    await manager.move(unstarted, "agent_running")
+    from bob_harness.router import Route
+
+    await bot._settle_unstarted(unstarted, Route(agent="opencode", task_title="t"), "stopped by user")
+    await settle(1.0)
+    for session in (aborted, stopped, unstarted):
+        assert session.id not in bot._session_channels
+
+
+async def test_release_channel_retries_when_pump_queue_full(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bob_harness.gateway import discord_bot as module
+
+    monkeypatch.setattr(module, "_UNMAP_RETRY_S", 0.01)
+    bot, _bus, manager, _gated, _client = await _gated_bot(cfg, monkeypatch)
+    session = await _unbound_mapped(bot, manager)
+    queue = bot._bus_queue
+    real_put = queue.put_nowait
+    calls: list[int] = []
+
+    def full_once(item: object) -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            raise asyncio.QueueFull
+        real_put(item)
+
+    monkeypatch.setattr(queue, "put_nowait", full_once)
+    bot._release_channel(session)
+    assert bot._session_channels[session.id] == 5100  # not dropped ahead of the pump
+    await asyncio.sleep(0.05)
+    await settle(1.0)
+    assert len(calls) == 2
+    assert session.id not in bot._session_channels
+
+
+async def test_chat_storage_error_is_answered(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bob_harness.session import Session
+
+    bot, _bus, manager, gated, client = await _gated_bot(cfg, monkeypatch)
+    real_append = Session.append_event
+
+    async def broken(self: Session, kind: str, data: dict) -> None:
+        if kind == "router":
+            raise OSError("disk full")
+        await real_append(self, kind, data)
+
+    monkeypatch.setattr(Session, "append_event", broken)
+    await _send(bot, client, "hello")
+    assert client.sent_to[5100][-1] == "[run failed] storage error: disk full"
+    session = manager.find_by_channel("discord:5100")
+    assert session.state == "failed"
+    assert manager.runs.active(session.id) is False and gated.specs == []
+
+
+def _hold_settle(bot: DiscordBot, *, after_moves: bool) -> tuple[asyncio.Event, asyncio.Event]:
+    """Gate the post-run moves: ``held`` is set when the settle reached the
+    gate (before or after the relaying->idle moves); ``go`` releases it."""
+    held, go = asyncio.Event(), asyncio.Event()
+    real = bot._post_run_moves
+
+    async def gated_moves(session: object) -> None:
+        if after_moves:
+            await real(session)
+        held.set()
+        await go.wait()
+        if not after_moves:
+            await real(session)
+
+    bot._post_run_moves = gated_moves  # type: ignore[method-assign]
+    return held, go
+
+
+async def test_discord_stop_while_settling_answers_already_finishing(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, gated, client = await _gated_bot(cfg, monkeypatch)
+    held, go = _hold_settle(bot, after_moves=False)
+    await _send(bot, client, "long job")
+    await gated.entered(0)
+    session = manager.find_by_channel("discord:5100")
+    gated.release(0)
+    await asyncio.wait_for(held.wait(), 5)  # final published, settle pending
+    await _send(bot, client, "/stop")
+    assert client.sent_to[5100][-1] == f"the run in session {session.id} is already finishing"
+    go.set()
+    await bot.wait_turns()
+    finals = [r for r in transcript_records(cfg, session.id) if r["kind"] == "agent_final"]
+    assert [final["data"]["text"] for final in finals] == ["done 0"]
+    assert session.state == "idle" and manager.runs.active(session.id) is False
+
+
+async def test_discord_message_in_idle_to_flush_window_is_queued(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, gated, client = await _gated_bot(cfg, monkeypatch)
+    held, go = _hold_settle(bot, after_moves=True)
+    await _send(bot, client, "long job")
+    await gated.entered(0)
+    session = manager.find_by_channel("discord:5100")
+    gated.release(0)
+    await asyncio.wait_for(held.wait(), 5)
+    assert session.state == "idle" and manager.runs.active(session.id)
+    await _send(bot, client, "one more")
+    assert client.sent_to[5100][-1] == _QUEUED_1
+    go.set()
+    await gated.entered(1)
+    gated.release(1)
+    await bot.wait_turns()
+    assert len(gated.specs) == 2 and "one more" in gated.specs[1].prompt
+    assert manager.runs.active(session.id) is False
+
+
+async def test_discord_switch_from_running_then_chat_starts_target_turn(
+    cfg: HarnessConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _bus, manager, gated, client = await _gated_bot(cfg, monkeypatch, users="5101")
+    await _send(bot, client, "long job")
+    await gated.entered(0)
+    running = manager.find_by_channel("discord:5100")
+    target = await _web_session(manager)
+    await _send(bot, client, f"/session {target.id}")
+    await _send(bot, client, "work on B")
+    await gated.entered(1)  # B's own turn started (not queued onto A)
+    assert manager.runs.snapshot(running.id)["queued"] == 0
+    users = [r for r in transcript_records(cfg, target.id) if r["kind"] == "user"]
+    assert users[-1]["data"] == {"text": "work on B", "source": "discord"}
+    gated.release(0)
+    gated.release(1)
+    await bot.wait_turns()
+    await settle(1.0)
+    shown = _shown(client, 5100)
+    assert "done 0" in shown and "done 1" in shown  # both finals land in X
+    assert running.id not in bot._session_channels  # A's stale mapping dropped
+    assert bot._session_channels[target.id] == 5100
