@@ -160,17 +160,22 @@ def write_json_atomic(path: str | os.PathLike, obj: object) -> None:
     The data goes to ``<path>.tmp`` (write -> flush -> fsync), is installed
     with ``os.replace``, and the parent directory fd is fsynced so the rename
     is durable. Readers observe either the old or the new content, never a
-    mix. Parent directories are created lazily. :class:`OSError` propagates.
+    mix. Parent directories are created lazily. On failure the ``.tmp`` file
+    is removed and the exception (e.g. :class:`OSError`) propagates.
     """
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.with_name(target.name + ".tmp")
     data = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-    with open(tmp_path, "wb") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp_path, target)
+    try:
+        with open(tmp_path, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)  # never leave a stray .tmp behind
+        raise
     dir_fd = os.open(target.parent, os.O_RDONLY)
     try:
         os.fsync(dir_fd)

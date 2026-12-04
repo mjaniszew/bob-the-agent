@@ -15,9 +15,12 @@ gateway-owned agent run of a session:
 
 A ``run.json`` snapshot in the session directory lets the out-of-process
 terminal CLI read the run status (:func:`read_run_snapshot`). It is written on
-register/attach and on milestone status lines only (periodic ticks update
-memory only), removed on :meth:`RunRegistry.finish`, and wiped at boot by
-:meth:`RunRegistry.clear_stale`. Writing it never raises: an :class:`OSError`
+register/attach/continue and on milestone status lines only (periodic ticks
+update memory only), removed on :meth:`RunRegistry.finish`, and wiped at boot
+by :meth:`RunRegistry.clear_stale`. ``mark_settling``, ``cancel``,
+``enqueue`` and ``take_queue`` do not rewrite it either, so the on-disk
+``queued`` count (and the in-memory-only settling flag) may be stale until the
+next milestone; in-process callers use :meth:`RunRegistry.snapshot`. Writing it never raises: an :class:`OSError`
 is logged.
 """
 
@@ -99,7 +102,13 @@ class RunRegistry:
         pipeline: str | None,
         surface: str | None,
     ) -> RunInfo:
-        """Track a run (replacing any previous entry) and write ``run.json``."""
+        """Track a run (replacing any previous entry) and write ``run.json``.
+
+        Replacing an entry whose task is still running is logged as a warning
+        (that task is no longer tracked or stoppable)."""
+        previous = self._runs.get(session_id)
+        if previous is not None and previous.task is not None and not previous.task.done():
+            _LOG.warning("runs: register for %s replaces a live run task", session_id)
         info = RunInfo(
             session_id=session_id,
             task=task,

@@ -206,3 +206,17 @@ def test_write_json_atomic_replaces_whole_file_without_tmp_leftovers(
     assert target.read_text(encoding="utf-8").endswith("\n")
     assert sorted(p.name for p in target.parent.iterdir()) == ["run.json"]
     assert fsync_calls  # durable: file (and directory) fsynced
+
+
+def test_write_json_atomic_removes_tmp_on_failure(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "run.json"
+
+    def _boom(src: object, dst: object) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(bob_harness.persist.os, "replace", _boom)
+    with pytest.raises(OSError, match="replace failed"):
+        write_json_atomic(target, {"a": 1})
+    assert list(tmp_path.iterdir()) == []
