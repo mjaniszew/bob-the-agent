@@ -1076,24 +1076,69 @@ def test_chat_command_registry_injectable(tmp_volume: Path, cfg: HarnessConfig) 
     assert adapter.specs == []
 
 
-def test_chat_session_command_refuses_busy_target(tmp_volume: Path, cfg: HarnessConfig) -> None:
+def _wait_for(predicate, timeout_s: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def _state(client: TestClient, sid: str) -> str:
+    return client.get(f"/api/session/{sid}", headers=HEADERS).json().get("state", "")
+
+
+def test_chat_session_command_resumes_busy_target(tmp_volume: Path, cfg: HarnessConfig) -> None:
     del tmp_volume
     app, adapter, _bus, _manager = make_app(cfg, delay_s=0.5)
     with TestClient(app) as client:
         sid = client.post("/api/chat", json={"text": "hello"}, headers=HEADERS).json()[
             "session_id"
         ]
+        assert _wait_for(lambda: _state(client, sid) == "agent_running")
         body = client.post("/api/chat", json={"text": f"/session {sid}"}, headers=HEADERS).json()
-        assert body["ok"] is False and body["command"] == "session"
-        assert re.fullmatch(
-            r"busy \((routing|agent_running|relaying)\) — try again when the run finishes",
-            body["text"],
-        )
-        assert body["session_id"] is None  # no switch intent applied
+        assert body["ok"] is True and body["command"] == "session"
+        assert body["session_id"] == sid
+        assert body["data"]["state"] in {"routing", "agent_running", "relaying"}
+        assert "run" in body["data"]
         form = client.post("/api/chat", data={"text": f"/session {sid}"}, headers=HEADERS).json()
-        assert form["ok"] is False and form["session_id"] is None
+        assert form["ok"] is True and form["session_id"] == sid
+        detail = client.get(f"/api/session/{sid}", headers=HEADERS).json()
+        assert "user" in [event["kind"] for event in detail["events"]]
+        assert "run" in detail
+        rows = {row["session_id"]: row for row in client.get("/api/sessions", headers=HEADERS).json()}
+        assert rows[sid]["running"] is True
         assert wait_idle(client, sid) == "idle"
+        idle = client.get(f"/api/session/{sid}", headers=HEADERS).json()
+        assert idle["run"] is None
+        rows = {row["session_id"]: row for row in client.get("/api/sessions", headers=HEADERS).json()}
+        assert rows[sid]["running"] is False and rows[sid]["stoppable"] is False
     assert len(adapter.specs) == 1
+
+
+def test_session_run_falls_back_to_run_json_when_unowned(
+    tmp_volume: Path, cfg: HarnessConfig
+) -> None:
+    """A busy session without a registry entry (task loop) reads run.json."""
+    del tmp_volume
+    app, _adapter, _bus, manager = make_app(cfg, delay_s=0)
+    with TestClient(app) as client:
+        sid = client.post("/api/chat", json={"text": "hello"}, headers=HEADERS).json()[
+            "session_id"
+        ]
+        assert wait_idle(client, sid) == "idle"
+        directory = manager.sessions_root / sid
+        meta = json.loads((directory / "meta.json").read_text())
+        meta["state"] = "agent_running"
+        (directory / "meta.json").write_text(json.dumps(meta))
+        (directory / "run.json").write_text(
+            json.dumps({"agent": "hermes", "started_at": "2026-12-04T00:00:00Z", "owned": True})
+        )
+        detail = client.get(f"/api/session/{sid}", headers=HEADERS).json()
+        assert detail["run"]["agent"] == "hermes"
+        rows = {row["session_id"]: row for row in client.get("/api/sessions", headers=HEADERS).json()}
+        assert rows[sid]["running"] is True and rows[sid]["stoppable"] is False
 
 
 def test_chat_busy_session_409_writes_no_user_line(tmp_volume: Path, cfg: HarnessConfig) -> None:

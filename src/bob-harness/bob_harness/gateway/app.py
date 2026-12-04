@@ -129,7 +129,8 @@ from bob_harness.router import (
     resolve_run_profile,
     validate_handoff_block,
 )
-from bob_harness.session import ACCEPTS_USER_MESSAGE, Session
+from bob_harness.runs import read_run_snapshot
+from bob_harness.session import ACCEPTS_USER_MESSAGE, BUSY_STATES, Session
 from bob_harness.session_manager import SessionManager
 from bob_harness.skills import SkillsEngine
 from bob_harness.tasks import TaskSchemaError, TaskStore
@@ -210,22 +211,11 @@ class AnswerIn(BaseModel):
     text: str
 
 
-# /session targets (agent_failed = restart-interrupted, resumable)
-_SWITCHABLE_STATES = frozenset({"created", "idle", "failed", "agent_failed"})
-
-
 def _command_response(result: CommandResult, raw_session_id: str | None) -> Response:
     """Answer a harness command as JSON: ``session_id`` is the session the
     web UI pins next (``None`` with ``new_session`` = unpin). A switch to a
-    session whose reported ``data["state"]`` is mid-run is refused (same
-    text as Discord)."""
-    state = result.data.get("state")
-    if result.switch_session and state is not None and state not in _SWITCHABLE_STATES:
-        result = CommandResult(
-            text=f"busy ({state}) — try again when the run finishes",
-            ok=False,
-            command=result.command,
-        )
+    running session is allowed (fix-blocked-sessions): its ``data`` carries
+    the state and the live ``run`` snapshot."""
     session_id = result.switch_session or (None if result.new_session else raw_session_id)
     return JSONResponse(
         {
@@ -639,7 +629,11 @@ def create_app(
         command_result = await commands.dispatch(
             text,
             CommandContext(
-                cfg=cfg, manager=manager, surface="web", current_session_id=raw_session_id
+                cfg=cfg,
+                manager=manager,
+                surface="web",
+                current_session_id=raw_session_id,
+                runs=manager.runs,
             ),
         )
         if command_result is not None:
@@ -833,8 +827,10 @@ def create_app(
         return JSONResponse(rows)
 
     def _meta_row(directory: Path, fallback_id: str) -> dict | None:
-        """Meta-only row ``{session_id, state, title, created, updated, archived}``;
-        ``None`` when meta.json is missing/unreadable/non-mapping."""
+        """Meta-only row ``{session_id, state, title, created, updated, archived,
+        running, stoppable}`` (``running``: a mid-run state; ``stoppable``: the
+        run is gateway-owned, so ``/stop`` works); ``None`` when meta.json is
+        missing/unreadable/non-mapping."""
         try:
             meta = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -848,6 +844,8 @@ def create_app(
             "created": meta.get("created"),
             "updated": meta.get("updated"),
             "archived": bool(meta.get("archived")),
+            "running": meta.get("state") in BUSY_STATES,
+            "stoppable": manager.runs.active(str(meta.get("session_id") or fallback_id)),
         }
 
     @app.get("/api/session/{session_id}", dependencies=[Depends(require_auth)])
@@ -880,6 +878,9 @@ def create_app(
                     dict(meta_in) if isinstance(meta_in, dict) else {},
                     str(data.get("text") or ""),
                 )
+        run = None
+        if meta["running"]:
+            run = manager.runs.snapshot(session_id) or read_run_snapshot(directory)
         return JSONResponse(
             {
                 "session_id": session_id,
@@ -887,6 +888,7 @@ def create_app(
                 "state": meta["state"],
                 "events": events,
                 "pipeline": load_pipeline_state(directory) or None,
+                "run": run,
             }
         )
 
