@@ -808,6 +808,7 @@ async def test_stop_cancels_running_task_and_drops_queue(cfg) -> None:
     )
     assert result.data == {"session_id": sid, "dropped": ["later"]}
     assert manager.runs.cancel_reason(sid) == "stopped by user"
+    manager.runs.finish(sid, task)
 
 
 async def test_stop_lists_several_dropped_messages_and_uses_ctx_runs(cfg) -> None:
@@ -834,6 +835,7 @@ async def test_stop_without_queue_has_no_dropped_line(cfg) -> None:
     result = await default_registry().dispatch("/stop", ctx(cfg, manager, current=sid))
     assert result.text == f"stopped the running agent in session {sid}"
     assert result.data == {"session_id": sid, "dropped": []}
+    manager.runs.finish(sid, task)
 
 
 async def test_stop_settling_run_is_already_finishing(cfg) -> None:
@@ -864,10 +866,29 @@ async def test_stop_task_loop_owned_run(cfg) -> None:
 async def test_stop_not_on_terminal(cfg) -> None:
     assert "stop" not in {c.name for c in default_registry().commands_for("terminal")}
     result = await default_registry().dispatch("/stop", ctx(cfg, SessionManager(cfg), "terminal"))
-    assert result.ok is False and result.text == "/stop is not available in terminal"
+    assert result.ok is False
+    assert result.text == (
+        "/stop is not available in terminal — run /stop from the web UI or Discord"
+    )
 
 
 async def test_help_lists_stop_on_web_and_discord(cfg) -> None:
     for surface in ("web", "discord"):
         result = await default_registry().dispatch("/help", ctx(cfg, SessionManager(cfg), surface))
         assert "/stop" in result.text
+
+
+async def test_stop_truncates_dropped_messages_in_text_only(cfg) -> None:
+    manager = SessionManager(cfg)
+    sid = await make_session(manager, "Long run")
+    set_state(manager, sid, "agent_running")
+    task = asyncio.create_task(_sleeper())
+    manager.runs.register(sid, task, agent="hermes", pipeline=None, surface="web")
+    long = "word " * 30
+    manager.runs.enqueue(sid, "two\n  lines\there")
+    manager.runs.enqueue(sid, long)
+    result = await default_registry().dispatch("/stop", ctx(cfg, manager, current=sid))
+    manager.runs.finish(sid, task)
+    shown = " ".join(long.split())[:60] + "…"
+    assert result.text.splitlines()[1] == f'dropped 2 queued messages: "two lines here", "{shown}"'
+    assert result.data["dropped"] == ["two\n  lines\there", long]

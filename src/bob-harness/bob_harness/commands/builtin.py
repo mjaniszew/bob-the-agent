@@ -127,13 +127,20 @@ def _history_event(event: dict) -> bool:
     return not is_status_tick(str(data.get("note", "")))
 
 
-def _run_snapshot(ctx: CommandContext, session_id: str) -> dict | None:
+def _run_snapshot(ctx: CommandContext, session_id: str, meta: dict | None = None) -> dict | None:
     """Live run of a session: the in-process registry, else the ``run.json``
-    snapshot (the terminal CLI is another process)."""
+    snapshot (the terminal CLI is another process) — the latter only while
+    the session's meta state is busy (a leftover file is ignored). ``meta``
+    is read from disk when not given."""
     snapshot = ctx.run_registry().snapshot(session_id)
-    if snapshot is None:
-        snapshot = read_run_snapshot(ctx.manager.sessions_root / session_id)
-    return snapshot
+    if snapshot is not None:
+        return snapshot
+    directory = ctx.manager.sessions_root / session_id
+    if meta is None:
+        meta = _read_meta(directory / "meta.json")
+    if meta is None or meta.get("state") not in BUSY_STATES:
+        return None
+    return read_run_snapshot(directory)
 
 
 def _render_event(event: dict) -> str:
@@ -180,7 +187,7 @@ async def _session(ctx: CommandContext, args: str) -> CommandResult:
     events = events[-ctx.history_limit :] if ctx.history_limit > 0 else []
     title = meta.get("title")
     state = meta.get("state")
-    run = _run_snapshot(ctx, session_id) if state in BUSY_STATES else None
+    run = _run_snapshot(ctx, session_id, meta) if state in BUSY_STATES else None
     lines = [f"resumed session {session_id} — {title or _UNTITLED} ({state})"]
     if run is not None:
         lines.append(run_line(run))
@@ -343,12 +350,7 @@ def _current_run(ctx: CommandContext) -> tuple[str, dict] | None:
     session_id = ctx.current_session_id
     if not session_id or _SESSION_ID_RE.fullmatch(session_id) is None:
         return None
-    snapshot = ctx.run_registry().snapshot(session_id)
-    if snapshot is None:
-        meta = _read_meta(ctx.manager.sessions_root / session_id / "meta.json")
-        if meta is None or meta.get("state") not in BUSY_STATES:
-            return None
-        snapshot = read_run_snapshot(ctx.manager.sessions_root / session_id)
+    snapshot = _run_snapshot(ctx, session_id)
     return (session_id, snapshot) if snapshot is not None else None
 
 
@@ -362,6 +364,13 @@ async def _status(ctx: CommandContext, args: str) -> CommandResult:
 
 
 _STOP_REASON = "stopped by user"
+_DROPPED_SHOWN_CHARS = 60
+
+
+def _short(text: str) -> str:
+    """One-line preview of a dropped message (whitespace collapsed, 60 chars + …)."""
+    flat = " ".join(text.split())
+    return flat if len(flat) <= _DROPPED_SHOWN_CHARS else flat[:_DROPPED_SHOWN_CHARS] + "…"
 
 
 async def _stop(ctx: CommandContext, args: str) -> CommandResult:
@@ -392,7 +401,7 @@ async def _stop(ctx: CommandContext, args: str) -> CommandResult:
     lines = [f"stopped the running agent in session {session_id}"]
     if dropped:
         noun = "message" if len(dropped) == 1 else "messages"
-        quoted = ", ".join(f'"{text}"' for text in dropped)
+        quoted = ", ".join(f'"{_short(text)}"' for text in dropped)
         lines.append(f"dropped {len(dropped)} queued {noun}: {quoted}")
     return CommandResult(
         text="\n".join(lines), data={"session_id": session_id, "dropped": dropped}
@@ -446,5 +455,6 @@ def default_registry() -> CommandRegistry:
         usage="/stop",
         summary="stop the agent running in the current session (drops queued messages)",
         surfaces=frozenset({"web", "discord"}),
+        unavailable_hint="run /stop from the web UI or Discord",
     )
     return registry

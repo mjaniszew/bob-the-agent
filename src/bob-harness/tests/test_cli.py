@@ -202,4 +202,7 @@ def test_stop_is_not_a_terminal_command(
     cfg: HarnessConfig, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert main(["stop"]) == 1
-    assert "/stop is not available in terminal" in capsys.readouterr().out
+    assert (
+        "/stop is not available in terminal — run /stop from the web UI or Discord"
+        in capsys.readouterr().out
+    )

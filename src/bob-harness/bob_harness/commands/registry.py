@@ -99,6 +99,8 @@ class Command:
     summary: str
     surfaces: frozenset[str] = SURFACES
     params: tuple[Param, ...] = ()
+    # appended to "/<name> is not available in <surface>" on other surfaces
+    unavailable_hint: str | None = None
 
 
 class CommandRegistry:
@@ -116,12 +118,13 @@ class CommandRegistry:
         summary: str,
         surfaces: frozenset[str] = SURFACES,
         params: tuple[Param, ...] = (),
+        unavailable_hint: str | None = None,
     ) -> None:
         key = name.lower().lstrip("/")
         if key in self._commands:
             raise ValueError(f"command /{key} already registered")
         self._commands[key] = Command(
-            key, handler, usage, summary, frozenset(surfaces), tuple(params)
+            key, handler, usage, summary, frozenset(surfaces), tuple(params), unavailable_hint
         )
 
     def commands_for(self, surface: str) -> list[Command]:
@@ -146,8 +149,9 @@ class CommandRegistry:
                 text=f"unknown command /{name} — try /help", ok=False, command=name
             )
         if ctx.surface not in command.surfaces:
-            return CommandResult(
-                text=f"/{name} is not available in {ctx.surface}", ok=False, command=name
-            )
+            text = f"/{name} is not available in {ctx.surface}"
+            if command.unavailable_hint:
+                text += f" — {command.unavailable_hint}"
+            return CommandResult(text=text, ok=False, command=name)
         result = await command.handler(ctx, args)
         return result if result.command else dataclasses.replace(result, command=name)
